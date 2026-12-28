@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod report;
 mod surface;
 
 use std::io::{self, Write};
@@ -16,7 +17,8 @@ fn main() -> Result<()> {
             surface::apply_deviations(&mut results)?;
             serde_json::to_string(&results)?
         }
-        _ => return Err("usage: qtile-parity dump | compare --actual FILE".into()),
+        [cmd, rest @ ..] if cmd == "report" => return report::run(rest),
+        _ => return Err("usage: qtile-parity dump | compare --actual FILE | report MODE".into()),
     };
     writeln!(io::stdout().lock(), "{json}")?;
     Ok(())

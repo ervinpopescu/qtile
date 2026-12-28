@@ -44,6 +44,42 @@ print('Simulated push and pull_request filters: all paths passed')
 PY
 }
 
+parity() {
+    local base history
+    case "${GITHUB_EVENT_NAME:-}" in
+        pull_request|push)
+            base=$(python3 - <<'PY'
+import json
+import os
+
+with open(os.environ['GITHUB_EVENT_PATH']) as stream:
+    event = json.load(stream)
+print(event['pull_request']['base']['sha'] if os.environ['GITHUB_EVENT_NAME'] == 'pull_request'
+      else event['before'])
+PY
+            ) ;;
+        '') base=$(git rev-parse HEAD^) ;;
+        *) echo 'Unsupported parity event' >&2; return 1 ;;
+    esac
+    [[ $base =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid comparison SHA' >&2; return 1; }
+    git cat-file -e "$base^{commit}"
+    [[ $(git rev-parse --is-shallow-repository) == false ]] || {
+        echo 'Parity needs full history' >&2; return 1
+    }
+    ./tools/reference surface --check
+    ./tools/reference behavior --check
+    # A deletion is not a second chance to bootstrap.
+    history=$(git log --full-history -1 --format=%H "$base" -- contracts/results.json PARITY.md)
+    local check=(cargo run --locked -q -p qtile-parity -- report --check)
+    if [[ -z $history ]]; then
+        echo "First parity report: no report in history at $base"
+        "${check[@]}"
+    else
+        echo "Checking committed results at $base"
+        git show "$base:rust/contracts/results.json" | "${check[@]}" --base-stdin
+    fi
+}
+
 case "${1:-}" in
     portable)
         for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
@@ -69,10 +105,11 @@ case "${1:-}" in
         ;;
     reference)
         ./tools/test-reference.sh
-        python3 -B -m pytest -p no:cacheprovider -q tools/test_record.py tools/test_normalize.py
+        python3 -B -m pytest -p no:cacheprovider -q tools
         ./tools/reference pilot
-        ./tools/reference behavior --check
+        parity
         ;;
+    parity) parity ;;
     workflow)
         check_paths
         actionlint ../.github/workflows/{ci,flake-check,pre_commit,rust}.yml
@@ -96,5 +133,5 @@ DOCKER
         tar -cf - Cargo.toml Cargo.lock rust-toolchain.toml crates tools/ci |
             docker run --rm --init -i "$image" bash -ec 'tar -xf -; rustup toolchain install; ./tools/ci linux'
         ;;
-    *) echo 'usage: tools/ci portable|linux|dependencies|reference|workflow' >&2; exit 2 ;;
+    *) echo 'usage: tools/ci portable|linux|dependencies|reference|parity|workflow' >&2; exit 2 ;;
 esac
