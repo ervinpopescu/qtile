@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from normalize import encode, normalize
+from surface import compare as compare_contract
 
 BASE = "621e266cf0440fee2d7ceb4e52ae6f59fe26924d"
 TOOLS = Path(__file__).resolve().parent
@@ -101,6 +103,9 @@ def pilot(mode):
                 "bash",
                 "-euc",
                 """
+                if [[ $2 == declarations ]]; then
+                    exec python3.14 -I /tools/surface.py "$3"
+                fi
                 uv sync --python 3.14 --all-extras
                 uv run --python 3.14 python libqtile/backend/wayland/cffi/build.py --debug
                 {
@@ -137,12 +142,12 @@ def pilot(mode):
                 "pilot",
                 " or ".join(names),
                 mode,
-                *cases,
+                *([BASE] if mode == "declarations" else cases),
             ],
             check=True,
             timeout=540,
         )
-    if mode == "corpus":
+    if mode in {"corpus", "declarations"}:
         return out
     nodes = check_results(ET.parse(out / "tests.xml"), cases)
     (out / "nodes.txt").write_text("\n".join(nodes) + "\n")
@@ -150,6 +155,15 @@ def pilot(mode):
 
 
 CONTRACTS = TOOLS.parent / "contracts"
+
+
+def contracts(mode, operation):
+    generated = pilot(mode) / "declarations.json"
+    target = CONTRACTS / generated.name
+    if operation == "--write":
+        shutil.copyfile(generated, target)
+    compare_contract(target, generated)
+    print(f"Verified {target.name} at {BASE}")
 
 
 def corpus():
@@ -210,11 +224,13 @@ if __name__ == "__main__":
         match sys.argv[1:]:
             case ["pilot"] | ["record", "max-updown"]:
                 pilot(sys.argv[1])
+            case ["declarations", "--write" | "--check"]:
+                contracts(*sys.argv[1:])
             case ["twice"] | ["behavior", "--write" | "--check"]:
                 twice(sys.argv[-1])
             case _:
                 sys.exit(
-                    "usage: reference pilot | record max-updown | twice | behavior --write|--check"
+                    "usage: reference pilot | record max-updown | twice | {behavior,declarations} --write|--check"
                 )
     except subprocess.CalledProcessError as error:
         sys.exit(f"{error.cmd[0]} exited {error.returncode}")
