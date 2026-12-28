@@ -22,19 +22,20 @@ def verify_revision(revision):
         raise ValueError(f"expected archive {BASE}, got {revision}")
 
 
-def check_results(suite):
+def check_results(suite, expected=PILOT):
     nodes = []
     for case in suite.iter("testcase"):
         node = f"{case.get('file')}::{case.get('name')}"
         if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
             raise ValueError(f"did not pass: {node}")
         nodes.append(node)
-    if not nodes or sorted(nodes) != sorted(PILOT):
+    if not nodes or sorted(nodes) != sorted(expected):
         raise ValueError(f"unexpected Wayland cases: {nodes}")
     return nodes
 
 
-def pilot():
+def pilot(record):
+    cases = [node for node in PILOT if "::test_max_updown[" in node] if record else PILOT
     scratch = TOOLS.parent / "tmp"
     scratch.mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="pilot-", dir=scratch))
@@ -65,7 +66,7 @@ def pilot():
             .strip()
         )
         (out / "source.txt").write_text(f"{BASE}\n{image}\n")
-        names = dict.fromkeys(node.split("::")[1].split("[")[0] for node in PILOT)
+        names = dict.fromkeys(node.split("::")[1].split("[")[0] for node in cases)
         subprocess.run(
             [
                 "docker",
@@ -103,25 +104,33 @@ def pilot():
                     cat /etc/fedora-release
                     rpm -q wlroots wayland-devel
                 } > /out/versions.txt
+                if [[ $2 == record ]]; then
+                    export PYTHONPATH=/tools
+                    export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -p record --record-dir=/out"
+                fi
                 uv run --python 3.14 python -m pytest --backend=wayland -q \
                     test/layouts/test_max.py test/layouts/test_columns.py -k "$1"
+                if [[ $2 == record ]]; then
+                    uv run --python 3.14 python /tools/test_record.py /out
+                fi
             """,
                 "pilot",
                 " or ".join(names),
+                "record" if record else "pilot",
             ],
             check=True,
             timeout=540,
         )
-    nodes = check_results(ET.parse(out / "tests.xml"))
+    nodes = check_results(ET.parse(out / "tests.xml"), cases)
     (out / "nodes.txt").write_text("\n".join(nodes) + "\n")
-    print(f"Verified {len(nodes)} cases at {BASE}")
+    print(f"Verified cases: {len(nodes)} at {BASE}")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["pilot"]:
-        sys.exit("usage: reference pilot")
+    if sys.argv[1:] not in (["pilot"], ["record", "max-updown"]):
+        sys.exit("usage: reference pilot | reference record max-updown")
     try:
-        pilot()
+        pilot(record=sys.argv[1] == "record")
     except subprocess.CalledProcessError as error:
         sys.exit(f"{error.cmd[0]} exited {error.returncode}")
     except (ValueError, OSError, ET.ParseError, subprocess.TimeoutExpired) as error:
