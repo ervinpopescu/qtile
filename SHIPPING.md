@@ -1,0 +1,127 @@
+# Verify a Rust port change
+
+Start with [AUTHORING.md](AUTHORING.md). Use its `base` for the whole card.
+Local work ends at a signed commit and a local note. No automatic publishing,
+release or deployment. Only the owner can authorize remote actions.
+
+## Review the exact tree
+
+- Verify `git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT` use
+  `ervinpopescu` and the personal address. Sign Conventional Commits. Explain
+  trade-offs in the body. Wrap at 72 columns. Use plain hyphens. No agent
+  co-authors, private identifiers, screenshots or screenshot capture code.
+- Check atomic history before review, after fixes and before merge. Keep an
+  already correct SHA. Before any rewrite save a local backup ref. Fold tests,
+  documentation and in-scope fixes into the owning commit. Each commit must
+  build and pass its tests. Verify `git diff --exit-code "$backup" HEAD`.
+- Run `git diff --shortstat "$base"`, `git diff --check "$base"..HEAD` and
+  `git diff --name-only "$base"..HEAD`. Check scope and generated output.
+  Review the final diff, callers and tests without editing. Check all debt
+  markers for an upgrade trigger. Require empty `git status --porcelain`.
+- Fix blockers and real user faults. Defer minor points with evidence.
+  Review only changes and unresolved issues on later passes. Stop after three
+  rounds, or five for permissions, secrets, money, data loss, migrations or
+  concurrency. Stop if fixes grow the diff by both over 30% and over 150
+  lines. A limit is not approval. After two identical failures get a fresh
+  review. After three stop. Never bypass a check.
+
+## Verification
+
+Run all matching rows on the final SHA. Repeat after a tree change. Use the
+root for docs and workflows. Run other commands in `rust/`. Rows start when
+their named target lands. Add each card's exact check here with its tool.
+
+| Change | Required check | End-to-end evidence |
+| --- | --- | --- |
+| Playbooks | `test -s AUTHORING.md && test -s SHIPPING.md && gh pr create --help` | Walk a layout change and a workflow change through this table. Text alone has no runtime gate. |
+| Portable crates, including layouts | On Linux and macOS: `cargo build --locked && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings` | `cargo tree --locked -p qtile-core` must exclude Smithay. From S03 use `cargo run --locked -p qtile-parity -- replay --layout max` or the corresponding Columns case. |
+| Workspace, Linux backend or dependencies | On Linux: `cargo fmt --all -- --check && cargo build --locked --workspace && cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets -- -D warnings` | Run the two renderer checks below. Inspect `cargo tree --locked -e features -p qtile-wayland`. From F05 run `cargo deny --locked check`. |
+| Reference tooling | Run the card's tests and `./tools/reference pilot` in the baseline container. | Compare real Wayland cases twice with `./tools/reference twice` from F04. Reject missing cases and nondeterminism. |
+| Contract changes | Generate with `./tools/reference declarations --write`, `./tools/reference surface --write`, `./tools/reference behavior --write` for accepted traces and `cargo run --locked -p qtile-parity -- report --write` as applicable. | Run the corresponding `--check` commands and `./tools/ci parity`. Reject regressions and stale deviations. |
+| `.github/workflows/**` | `actionlint .github/workflows/*.yml` | From F05, `cd rust && ./tools/ci workflow` in a disposable environment. Verify real events on the authorized SHA. Always require human review. |
+
+From F01 on Linux, verify both colors without a display. On
+a Linux machine with a Wayland session, inspect the nested pattern, resize the window and close it.
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY cargo run --locked -p qtile-wayland --example probe -- headless
+env -u DISPLAY cargo run --locked -p qtile-wayland --example probe -- nested
+```
+
+### Card checks
+
+Run the card's row as well as the path checks. F00 uses the playbook row
+and F01 uses both renderer checks. `p` means `cargo run --locked -q -p
+qtile-parity --`. `q` means `cargo run --locked -q -p qtile --bin qtile-rs --`.
+Commands below are acceptance targets, not tools available on the baseline.
+
+| Card | Real check and expected observation |
+| --- | --- |
+| F02 | `./tools/reference pilot`: six passing Wayland cases. |
+| F03 | `./tools/reference record max-updown`: six mutations with states. |
+| F04 | `./tools/reference twice && diff -ru tmp/run1 tmp/run2`: equal traces. Stop on unreliable capture or when manual ports cost less. |
+| F05 | `./tools/ci portable` on both platforms. Run `./tools/ci linux` and the workflow row on Linux. |
+| F06 | `./tools/reference declarations --check`: reproduce raw declarations. |
+| F07 | `./tools/reference surface --check`: reproduce exported behavior and defaults. |
+| F08 | `mkdir -p tmp && p dump > tmp/actual.json && p compare --actual tmp/actual.json`: expose open items. |
+| F09 | `p report --check && ./tools/ci parity`: no drift or regression. |
+| S01 | `q check --config fixtures/slice.toml` exits 0. `q check --config fixtures/bad.toml` exits 2. |
+| S02 | `p drive fixtures/lifecycle.jsonl`: focus returns after removal. |
+| S03 | `p drive fixtures/max.jsonl && p replay --layout max`: match each state. |
+| S04 | `p drive fixtures/columns.jsonl`: verify order and margins. |
+| S05 | `p drive fixtures/switch.jsonl && p replay --layout columns`: preserve clients. |
+| S06 | `p drive fixtures/groups.jsonl`: moving and closing leave no stale focus. |
+| S07 | `cargo build --locked -p qtile && ./tools/reference ipc`: real JSON round trip. |
+| S08 | `./tools/session headless registry`: two clean client connections. |
+| S09 | `./tools/session headless globals`: verify terminal globals and versions. |
+| S10 | `./tools/session headless map`: one map and one removal. |
+| S11 | `./tools/session headless pixels`: client colors change. |
+| S12 | `./tools/session nested resize`: redraw, resize and close. |
+| S13 | `./tools/session headless ipc` and `./tools/session nested qticc`: independent clients. |
+| S14 | `./tools/session headless route`: commands change membership and focus. |
+| S15 | Repeat S01 with includes and check source lines. |
+| S16 | `./tools/session nested keys`: physical keys spawn and move terminals. `./tools/session headless keys` simulates input only. |
+| S17 | `./tools/session headless reload` and `./tools/session nested reload`: retain clients and good bindings. |
+| S18 | `./tools/session headless events`: a stalled subscriber cannot block another. |
+| S19 | `./tools/session headless acceptance` and `./tools/session nested acceptance`: complete both flows and repeat CI. |
+
+Use portable checks on Linux and macOS. Run reference checks in the pinned
+Linux container and nested checks on a Linux machine with a Wayland session.
+If F04 stops, run the pilot and `cargo test --locked -p qtile-core --test max`
+or `--test columns` for manual ports. Keep missing coverage visible. Never hand-write a trace.
+
+Use the headless probe on later cards until S08. Then run
+`./tools/session headless registry`, adding `./tools/session headless pixels`
+from S11. Test the changed path too. Use real terminals, sockets and input.
+Do not substitute unit tests for end-to-end evidence. Limit checks to ten
+minutes. Keep local notes specific to the card, SHA, host, commands, results
+and gaps. Confirm the note only after verifying the signed, clean tree.
+
+## Publication and holds
+
+Only after explicit permission, use the fork and the `rust` base. Prepare a
+result title and a body under 2,500 characters. Start with the user problem
+and solution. Add issues, closed IDs, tests kept, commands and results, SHA,
+host, actual observations and simulations. End with `Not checked:`, limits
+and review triggers with file and line. Use `Tests kept: none` with evidence
+when appropriate. Keep the PR in draft until verification passes.
+
+```sh
+gh pr create --draft --repo ervinpopescu/qtile --base rust --head "$branch" --title "$title" --body-file "$body"
+gh pr checks "$pr" --repo ervinpopescu/qtile --required
+```
+
+Require green checks on the final SHA. Hold for human review on workflow,
+infrastructure, release, trust boundary, major dependency, breaking contract
+or policy changes. Hold on skipped, simulated or overridden checks, more
+than two disputed fix cycles or a trade-off. Get independent review for
+sensitive work. Record each reason and retain the branch and worktree.
+Approval must cover the exact green SHA. Recheck after every rewrite.
+
+The active planning scope is phase 0, then phase 1. Verify the active release
+milestone before landing. Hold backlog work. The owner must
+confirm the merge method and milestone. Serialize merges. Check no other
+merge is in progress and recheck base and head under that lock. Require
+`--match-head-commit` for the approved SHA. Fast-forward only the dedicated
+`rust` checkout after merge. Repeat the matching smoke checks there before
+cleanup. There is no deployment in these phases.
