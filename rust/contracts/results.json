@@ -7672,8 +7672,8 @@
     },
     "layout:Columns": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:71"
     },
     "layout:Floating": {
@@ -8218,8 +8218,8 @@
     },
     "option:libqtile.layout.columns.Columns.border_on_single": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:125"
     },
     "option:libqtile.layout.columns.Columns.border_width": {
@@ -8272,8 +8272,8 @@
     },
     "option:libqtile.layout.columns.Columns.single_border_width": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:124"
     },
     "option:libqtile.layout.columns.Columns.split": {

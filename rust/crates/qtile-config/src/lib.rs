@@ -21,13 +21,37 @@ pub struct Group {
     pub layout_index: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum Layout {
     Max(Max),
     Columns(Columns),
 }
 
-#[derive(Debug, PartialEq, Deserialize, Serialize)]
+impl Layout {
+    pub fn build(&self) -> qtile_core::layout::Layout {
+        use qtile_core::layout::Layout as Runtime;
+        match self {
+            Self::Max(m) => Runtime::max(m.only_focused, m.border_width, m.margin.sides()),
+            Self::Columns(c) => {
+                let single = if c.border_on_single {
+                    c.single_border_width.unwrap_or(c.border_width)
+                } else {
+                    0
+                };
+                Runtime::columns(
+                    c.num_columns,
+                    c.border_width,
+                    single,
+                    c.margin.sides(),
+                    c.margin_on_single.unwrap_or(c.margin).sides(),
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(
     untagged,
     expecting = "a nonnegative margin or four nonnegative margins [N, E, S, W]"
@@ -35,6 +59,15 @@ pub enum Layout {
 pub enum Margin {
     All(u32),
     Sides([u32; 4]),
+}
+
+impl Margin {
+    fn sides(self) -> [u32; 4] {
+        match self {
+            Self::All(n) => [n; 4],
+            Self::Sides(sides) => sides,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -62,6 +95,8 @@ pub struct Columns {
     pub margin_on_single: Option<Margin>,
     pub border_width: u32,
     pub num_columns: NonZeroU32,
+    pub border_on_single: bool,
+    pub single_border_width: Option<u32>,
 }
 
 impl Default for Columns {
@@ -70,6 +105,8 @@ impl Default for Columns {
             margin: Margin::All(0),
             margin_on_single: None,
             border_width: 2,
+            border_on_single: false,
+            single_border_width: None,
             num_columns: const { NonZeroU32::new(2).unwrap() },
         }
     }

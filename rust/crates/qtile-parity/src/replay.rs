@@ -1,5 +1,5 @@
 use crate::{drive, report, surface::Result};
-use qtile_config::{Config, Layout, Margin};
+use qtile_config::{Config, Layout};
 use qtile_core::{Core, Event, WindowId};
 use serde_json::Value::String as Text;
 use serde_json::{Value, json};
@@ -36,11 +36,12 @@ fn snapshot(core: &Core, cfg: &Config) -> Result<Value> {
             "floating":false,"fullscreen":false,"maximized":false,"minimized":false,"opacity":1.0,
             "float_info":{"height":100,"width":100,"x":p.x,"y":p.y},"shell":"XDG","wm_class":["TestWindow"]}));
     }
+    let order = core.layout().clients();
     let mut groups = BTreeMap::new();
     for g in &cfg.groups {
         let active = g.name == *group;
         let ids = |list: &[WindowId]| if active { titles(list) } else { vec![] };
-        let clients = ids(core.layout().clients());
+        let clients = ids(&order);
         let current = clients.iter().position(|n| *n == focus).unwrap_or(0);
         let mut tiled = ids(core.members());
         tiled.sort();
@@ -91,17 +92,8 @@ pub fn verify(header: &Value, mut lines: std::str::Lines<'_>, steps: usize) -> R
     if !cfg.layouts.iter().all(|l| matches!(l, Layout::Max(_))) {
         return Err("expected Max only".into());
     }
-    let Some(Layout::Max(m)) = cfg.layouts.get(index) else {
-        return Err("missing Max".into());
-    };
-    let margins = match m.margin {
-        Margin::All(n) => [n; 4],
-        Margin::Sides(v) => v,
-    };
-    let mut core = Core::with_layout(
-        *size,
-        qtile_core::layout::Layout::max(m.only_focused, m.border_width, margins),
-    );
+    let layout = cfg.layouts.get(index).ok_or("missing Max")?;
+    let mut core = Core::with_layout(*size, layout.build());
     for step in 1..=steps {
         let line = lines.next().ok_or("missing action")?;
         let drive::Step::Do(action) = serde_json::from_str::<drive::Step<Vec<Value>>>(line)?;

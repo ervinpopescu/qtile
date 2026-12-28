@@ -96,6 +96,7 @@ pub struct Outcome {
 pub fn dump() -> Result<Contract<Descriptor>> {
     let mut contract = Contract::new();
     contract.items.insert("layout:Max".into(), Map::new());
+    contract.items.insert("layout:Columns".into(), Map::new());
     for (name, _) in qtile_core::layout::MAX_COMMANDS {
         let args = serde_json::json!({"arguments":[],"async":false,"returns":null});
         contract.items.insert(
