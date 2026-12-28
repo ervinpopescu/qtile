@@ -1,0 +1,6 @@
+{"do":["open_window","terminal"]}
+{"do":["open_window","terminal"]}
+{"do":["focus_window",1]}
+{"do":["kill_window",1]}
+{"do":["kill_window",1]}
+{"do":["kill_window",2]}
