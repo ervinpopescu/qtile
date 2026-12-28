@@ -1,0 +1,2 @@
+# One approved difference per contract ID, with a kind and a nonempty reason.
+# Kinds: replaced, not_applicable, baseline_fault, later_phase.

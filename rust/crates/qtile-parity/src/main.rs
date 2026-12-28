@@ -1,0 +1,23 @@
+#![forbid(unsafe_code)]
+
+mod surface;
+
+use std::io::{self, Write};
+use std::{env, fs};
+use surface::{Contract, Result};
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let json = match args.as_slice() {
+        [cmd] if cmd == "dump" => serde_json::to_string(&surface::dump())?,
+        [cmd, flag, path] if cmd == "compare" && flag == "--actual" => {
+            let actual = Contract::parse(&fs::read(path)?)?;
+            let mut results = surface::compare(actual)?;
+            surface::apply_deviations(&mut results)?;
+            serde_json::to_string(&results)?
+        }
+        _ => return Err("usage: qtile-parity dump | compare --actual FILE".into()),
+    };
+    writeln!(io::stdout().lock(), "{json}")?;
+    Ok(())
+}

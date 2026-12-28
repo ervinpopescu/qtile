@@ -1,0 +1,166 @@
+use serde::de::{DeserializeOwned, Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::{fmt, fs};
+
+const BASE: &str = "621e266cf0440fee2d7ceb4e52ae6f59fe26924d";
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Descriptor = Map<String, Value>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
+pub struct Contract<T> {
+    schema: u32,
+    baseline: String,
+    #[serde(deserialize_with = "unique")]
+    pub items: BTreeMap<String, T>,
+}
+
+impl<T: DeserializeOwned> Contract<T> {
+    pub fn new() -> Self {
+        Self {
+            schema: 1,
+            baseline: BASE.into(),
+            items: BTreeMap::new(),
+        }
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let contract: Self = serde_json::from_slice(bytes)?;
+        if contract.schema != 1 || contract.baseline != BASE {
+            return Err(format!("expected schema 1 and baseline {BASE}").into());
+        }
+        Ok(contract)
+    }
+}
+
+// A normal map silently replaces an earlier result with the same ID.
+fn unique<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> std::result::Result<BTreeMap<String, T>, D::Error> {
+    struct Items<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Items<T> {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("unique contract IDs")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut items = BTreeMap::new();
+            while let Some(id) = map.next_key::<String>()? {
+                if id.trim().is_empty() || items.contains_key(&id) {
+                    return Err(A::Error::custom(format!("empty or duplicate ID: {id}")));
+                }
+                items.insert(id, map.next_value()?);
+            }
+            Ok(items)
+        }
+    }
+    input.deserialize_map(Items(PhantomData))
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Passed,
+    Open,
+    Deviation,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outcome {
+    pub status: Status,
+    pub reason: String,
+    pub source: String,
+}
+
+pub fn dump() -> Contract<Descriptor> {
+    // OutputSize is internal. The first public descriptors come from config.
+    Contract::new()
+}
+
+fn semantics(mut row: Descriptor) -> Descriptor {
+    // Implementation names and source locations are evidence, not behavior.
+    for key in ["source", "line", "owner", "method", "expression"] {
+        row.remove(key);
+    }
+    row
+}
+
+pub fn compare(mut actual: Contract<Descriptor>) -> Result<Contract<Outcome>> {
+    let reference = Contract::<Descriptor>::parse(&fs::read("contracts/surface.json")?)?;
+    if reference.items.is_empty() {
+        return Err("empty reference surface".into());
+    }
+    let mut results = Contract::new();
+    for (id, row) in reference.items {
+        let file = row
+            .get("source")
+            .and_then(Value::as_str)
+            .ok_or("missing source")?;
+        let line = row
+            .get("line")
+            .and_then(Value::as_u64)
+            .ok_or("missing line")?;
+        let source = format!("{file}:{line}");
+        let (status, reason) = if let Some(reason) = row.get("unresolved").and_then(Value::as_str) {
+            (Status::Open, reason.to_owned())
+        } else if let Some(found) = actual.items.remove(&id) {
+            if semantics(row) == semantics(found) {
+                (Status::Passed, "matches".into())
+            } else {
+                (Status::Open, "descriptor differs".into())
+            }
+        } else {
+            (Status::Open, "not registered".into())
+        };
+        results.items.insert(
+            id,
+            Outcome {
+                status,
+                reason,
+                source,
+            },
+        );
+    }
+    Ok(results)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Deviation {
+    kind: String,
+    reason: String,
+}
+
+pub fn apply_deviations(results: &mut Contract<Outcome>) -> Result<()> {
+    let rules: BTreeMap<String, Deviation> =
+        toml::from_str(&fs::read_to_string("contracts/deviations.toml")?)?;
+    for (id, rule) in rules {
+        let row = results
+            .items
+            .get_mut(&id)
+            .ok_or_else(|| format!("unknown deviation: {id}"))?;
+        if row.status == Status::Passed {
+            return Err(format!("stale deviation: {id}").into());
+        }
+        if rule.reason.trim().is_empty()
+            || !matches!(
+                rule.kind.as_str(),
+                "replaced" | "not_applicable" | "baseline_fault" | "later_phase"
+            )
+        {
+            return Err(format!("invalid deviation: {id}").into());
+        }
+        row.status = Status::Deviation;
+        row.reason = format!("{}: {}", rule.kind, rule.reason);
+    }
+    Ok(())
+}
