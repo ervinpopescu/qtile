@@ -1,0 +1,14 @@
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["Apache-2.0", "ISC", "MIT", "Unicode-3.0"]
+
+[bans]
+wildcards = "deny"
+# Unpublished workspace crates use local paths, not registry version ranges.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

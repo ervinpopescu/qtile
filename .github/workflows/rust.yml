@@ -1,0 +1,82 @@
+name: Rust port
+
+# Path filters see at most 300 files. For larger or indeterminate diffs,
+# require both suites before merge. A skipped job is not a passing check.
+on:
+  push:
+    branches: [rust]
+    paths: ['rust/**', '.github/workflows/rust.yml']
+  pull_request:
+    branches: [rust]
+    paths: ['rust/**', '.github/workflows/rust.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: rust
+    shell: bash
+
+jobs:
+  portable:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: ./tools/ci portable
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check workflow routing and run the Linux workspace in a clean container
+        run: |
+          curl -fsSL --max-time 60 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          python3 -m venv "$RUNNER_TEMP/routing"
+          "$RUNNER_TEMP/routing/bin/pip" install PyYAML==6.0.3
+          PATH="$RUNNER_TEMP:$RUNNER_TEMP/routing/bin:$PATH" ./tools/ci workflow
+
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check locked licenses, sources and advisories
+        run: |
+          curl -fsSL --max-time 60 -o "$RUNNER_TEMP/deny.tar.gz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 \
+            cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
+          PATH="$RUNNER_TEMP:$PATH" ./tools/ci dependencies
+
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the reference pilot and regenerate both runs
+        run: |
+          python3 -m venv "$RUNNER_TEMP/reference"
+          "$RUNNER_TEMP/reference/bin/pip" install pytest==9.2.0 pytest-timeout==2.4.0
+          PATH="$RUNNER_TEMP/reference/bin:$PATH" ./tools/ci reference
