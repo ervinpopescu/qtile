@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Check the Rust port against the pinned Python test suite."""
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+BASE = "621e266cf0440fee2d7ceb4e52ae6f59fe26924d"
+TOOLS = Path(__file__).resolve().parent
+PILOT = [
+    line
+    for line in (TOOLS / "pilot.txt").read_text().splitlines()
+    if line and not line.startswith("#")
+]
+
+
+def verify_revision(revision):
+    if revision != BASE:
+        raise ValueError(f"expected archive {BASE}, got {revision}")
+
+
+def check_results(suite):
+    nodes = []
+    for case in suite.iter("testcase"):
+        node = f"{case.get('file')}::{case.get('name')}"
+        if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+            raise ValueError(f"did not pass: {node}")
+        nodes.append(node)
+    if not nodes or sorted(nodes) != sorted(PILOT):
+        raise ValueError(f"unexpected Wayland cases: {nodes}")
+    return nodes
+
+
+def pilot():
+    scratch = TOOLS.parent / "tmp"
+    scratch.mkdir(exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix="pilot-", dir=scratch))
+    print(f"Results: {out.relative_to(TOOLS.parent)}", flush=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as work:
+        tree = Path(work) / "source"
+        tree.mkdir()
+        archive = Path(work) / "baseline.tar"
+        subprocess.run(
+            ["git", "--no-replace-objects", "archive", f"--output={archive}", BASE],
+            cwd=TOOLS.parent.parent,
+            check=True,
+        )
+        with archive.open("rb") as stream:
+            verify_revision(
+                subprocess.check_output(["git", "get-tar-commit-id"], stdin=stream)
+                .decode()
+                .strip()
+            )
+        subprocess.run(["tar", "-xf", archive, "-C", tree], check=True)
+        image = (
+            subprocess.check_output(
+                ["docker", "build", "-q", "-"],
+                input=(tree / "Dockerfile").read_bytes(),
+                timeout=540,
+            )
+            .decode()
+            .strip()
+        )
+        (out / "source.txt").write_text(f"{BASE}\n{image}\n")
+        names = dict.fromkeys(node.split("::")[1].split("[")[0] for node in PILOT)
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--init",
+                "--mount",
+                f"type=bind,src={tree},dst=/workspace",
+                "--mount",
+                f"type=bind,src={TOOLS},dst=/tools,readonly",
+                "--mount",
+                f"type=bind,src={out},dst=/out",
+                "-e",
+                f"USER_UID={os.getuid()}",
+                "-e",
+                f"USER_GID={os.getgid()}",
+                "-e",
+                "HOME=/workspace",
+                "-e",
+                "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_QTILE=0.0.0",
+                "-e",
+                "PYTEST_ADDOPTS=--junitxml=/out/tests.xml -o junit_family=xunit1",
+                image,
+                "timeout",
+                "480",
+                "bash",
+                "-euc",
+                """
+                uv sync --python 3.14 --all-extras
+                uv run --python 3.14 python libqtile/backend/wayland/cffi/build.py --debug
+                {
+                    uv --version
+                    uv run --python 3.14 python -V
+                    uv run --python 3.14 python -m pytest --version
+                    cat /etc/fedora-release
+                    rpm -q wlroots wayland-devel
+                } > /out/versions.txt
+                uv run --python 3.14 python -m pytest --backend=wayland -q \
+                    test/layouts/test_max.py test/layouts/test_columns.py -k "$1"
+            """,
+                "pilot",
+                " or ".join(names),
+            ],
+            check=True,
+            timeout=540,
+        )
+    nodes = check_results(ET.parse(out / "tests.xml"))
+    (out / "nodes.txt").write_text("\n".join(nodes) + "\n")
+    print(f"Verified {len(nodes)} cases at {BASE}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["pilot"]:
+        sys.exit("usage: reference pilot")
+    try:
+        pilot()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"{error.cmd[0]} exited {error.returncode}")
+    except (ValueError, OSError, ET.ParseError, subprocess.TimeoutExpired) as error:
+        sys.exit(str(error))

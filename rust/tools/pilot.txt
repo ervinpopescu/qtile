@@ -1,0 +1,9 @@
+# Port estimate before the recorder trial: 3-4 hours for six direct Rust tests.
+# Allow 1 hour for shared fixtures and 20-30 minutes per case for the
+# 24 actions, assertions and comparison with the Python run. Exclude layout code.
+test/layouts/test_max.py::test_max_simple[1-wayland-MaxConfig]
+test/layouts/test_max.py::test_max_updown[1-wayland-MaxConfig]
+test/layouts/test_max.py::test_max_remove[1-wayland-MaxConfig]
+test/layouts/test_max.py::test_max_remove[1-wayland-MaxLayeredConfig]
+test/layouts/test_columns.py::test_columns_margins_single[1-wayland-ColumnsConfig]
+test/layouts/test_columns.py::test_columns_swap_column_left[1-wayland-ColumnsConfig]
