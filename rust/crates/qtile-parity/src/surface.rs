@@ -93,9 +93,26 @@ pub struct Outcome {
     pub source: String,
 }
 
-pub fn dump() -> Contract<Descriptor> {
-    // OutputSize is internal. The first public descriptors come from config.
-    Contract::new()
+pub fn dump() -> Result<Contract<Descriptor>> {
+    let mut contract = Contract::new();
+    for (owner, defaults) in [
+        (
+            "max.Max",
+            serde_json::to_value(qtile_config::Max::default())?,
+        ),
+        (
+            "columns.Columns",
+            serde_json::to_value(qtile_config::Columns::default())?,
+        ),
+    ] {
+        for (key, value) in defaults.as_object().ok_or("expected layout options")? {
+            contract.items.insert(
+                format!("option:libqtile.layout.{owner}.{key}"),
+                Map::from_iter([("default".into(), serde_json::json!({"value": value}))]),
+            );
+        }
+    }
+    Ok(contract)
 }
 
 fn semantics(mut row: Descriptor) -> Descriptor {
