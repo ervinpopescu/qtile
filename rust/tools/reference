@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Check the Rust port against the pinned Python test suite."""
 
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
+from normalize import encode, normalize
 
 BASE = "621e266cf0440fee2d7ceb4e52ae6f59fe26924d"
 TOOLS = Path(__file__).resolve().parent
@@ -34,8 +38,10 @@ def check_results(suite, expected=PILOT):
     return nodes
 
 
-def pilot(record):
-    cases = [node for node in PILOT if "::test_max_updown[" in node] if record else PILOT
+def pilot(mode):
+    cases = (
+        [node for node in PILOT if "::test_max_updown[" in node] if mode == "record" else PILOT
+    )
     scratch = TOOLS.parent / "tmp"
     scratch.mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="pilot-", dir=scratch))
@@ -104,6 +110,20 @@ def pilot(record):
                     cat /etc/fedora-release
                     rpm -q wlroots wayland-devel
                 } > /out/versions.txt
+                if [[ $2 == corpus ]]; then
+                    shift 2
+                    export PYTHONPATH=/tools PYTEST_ADDOPTS='-o junit_family=xunit1'
+                    index=0
+                    for node in "$@"; do
+                        dir=/out/$index
+                        mkdir "$dir"
+                        echo "Recording $node"
+                        uv run --python 3.14 python -m pytest --backend=wayland -q -p record \
+                            --junitxml="$dir/tests.xml" --record-dir="$dir" "$node"
+                        index=$((index + 1))
+                    done
+                    exit 0
+                fi
                 if [[ $2 == record ]]; then
                     export PYTHONPATH=/tools
                     export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -p record --record-dir=/out"
@@ -116,21 +136,86 @@ def pilot(record):
             """,
                 "pilot",
                 " or ".join(names),
-                "record" if record else "pilot",
+                mode,
+                *cases,
             ],
             check=True,
             timeout=540,
         )
+    if mode == "corpus":
+        return out
     nodes = check_results(ET.parse(out / "tests.xml"), cases)
     (out / "nodes.txt").write_text("\n".join(nodes) + "\n")
     print(f"Verified cases: {len(nodes)} at {BASE}")
 
 
+CONTRACTS = TOOLS.parent / "contracts"
+
+
+def corpus():
+    spec = tomllib.loads((CONTRACTS / "pilot.toml").read_text())
+    raw = pilot("corpus")
+    traces = {}
+    for index, node in enumerate(PILOT):
+        case = raw / str(index)
+        check_results(ET.parse(case / "tests.xml"), [node])
+        config = (case / "config.toml").read_text()
+        tomllib.loads(config)
+        header = {"schema": spec["schema"], "baseline": BASE, "node": node, "config": config}
+        name, params = node.split("::")[1].rstrip("]").split("[")
+        try:
+            lines = [json.loads(line) for line in (case / "steps.jsonl").read_text().splitlines()]
+            body = normalize(lines, spec["steps"][name])
+        except (ValueError, KeyError) as error:
+            raise ValueError(f"{node}: {error}") from error
+        traces[f"{name}-{params}.jsonl"] = (encode(header) + body).encode()
+    if len(traces) != 6:
+        raise ValueError("expected six distinct pilot records")
+    return traces
+
+
+def compare(left, right):
+    if left.keys() != right.keys():
+        raise ValueError(f"missing or extra records: {left.keys() ^ right.keys()}")
+    for name, data in left.items():
+        if data != right[name]:
+            node = json.loads(data.splitlines()[0])["node"]
+            raise ValueError(f"{node}: byte mismatch in {name}")
+
+
+def save(directory, traces):
+    directory.mkdir(exist_ok=True)
+    for name, data in traces.items():
+        (directory / name).write_bytes(data)
+
+
+def twice(operation):
+    first = corpus()
+    second = corpus()
+    if operation == "twice":
+        save(TOOLS.parent / "tmp/run1", first)
+        save(TOOLS.parent / "tmp/run2", second)
+    compare(first, second)
+    print("All six traces agree byte for byte across two fresh runs")
+    target = CONTRACTS / "behavior"
+    if operation == "--write":
+        save(target, first)
+    if operation != "twice":
+        compare(first, {p.name: p.read_bytes() for p in target.iterdir()})
+        print("Verified the generated behavior corpus")
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] not in (["pilot"], ["record", "max-updown"]):
-        sys.exit("usage: reference pilot | reference record max-updown")
     try:
-        pilot(record=sys.argv[1] == "record")
+        match sys.argv[1:]:
+            case ["pilot"] | ["record", "max-updown"]:
+                pilot(sys.argv[1])
+            case ["twice"] | ["behavior", "--write" | "--check"]:
+                twice(sys.argv[-1])
+            case _:
+                sys.exit(
+                    "usage: reference pilot | record max-updown | twice | behavior --write|--check"
+                )
     except subprocess.CalledProcessError as error:
         sys.exit(f"{error.cmd[0]} exited {error.returncode}")
     except (ValueError, OSError, ET.ParseError, subprocess.TimeoutExpired) as error:

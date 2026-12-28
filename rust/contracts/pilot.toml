@@ -1,0 +1,9 @@
+schema = 1
+
+# Count mutations, not introspection. Each removal parameter is a separate case.
+[steps]
+test_max_simple = 2
+test_max_updown = 6
+test_max_remove = 3
+test_columns_margins_single = 3
+test_columns_swap_column_left = 7
