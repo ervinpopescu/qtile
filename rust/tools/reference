@@ -48,6 +48,8 @@ def pilot(mode):
     scratch.mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="pilot-", dir=scratch))
     print(f"Results: {out.relative_to(TOOLS.parent)}", flush=True)
+    if mode == "surface":
+        shutil.copyfile(CONTRACTS / "defaults.toml", out / "defaults.toml")
     with tempfile.TemporaryDirectory(dir=scratch) as work:
         tree = Path(work) / "source"
         tree.mkdir()
@@ -103,8 +105,10 @@ def pilot(mode):
                 "bash",
                 "-euc",
                 """
-                if [[ $2 == declarations ]]; then
-                    exec python3.14 -I /tools/surface.py "$3"
+                if [[ $2 == declarations || $2 == surface ]]; then
+                    python3.14 -I /tools/surface.py "$3"
+                    if [[ $2 == declarations ]]; then exit 0; fi
+                    python3.14 -B /tools/resolve.py "$3"
                 fi
                 uv sync --python 3.14 --all-extras
                 uv run --python 3.14 python libqtile/backend/wayland/cffi/build.py --debug
@@ -115,6 +119,12 @@ def pilot(mode):
                     cat /etc/fedora-release
                     rpm -q wlroots wayland-devel
                 } > /out/versions.txt
+                if [[ $2 == surface ]]; then
+                    export PYTHONPATH=/tools
+                    uv run --python 3.14 python -m pytest --backend=wayland -p resolve \
+                        --collect-only -q test
+                    export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -p resolve -s"
+                fi
                 if [[ $2 == corpus ]]; then
                     shift 2
                     export PYTHONPATH=/tools PYTEST_ADDOPTS='-o junit_family=xunit1'
@@ -142,7 +152,7 @@ def pilot(mode):
                 "pilot",
                 " or ".join(names),
                 mode,
-                *([BASE] if mode == "declarations" else cases),
+                *([BASE] if mode in {"declarations", "surface"} else cases),
             ],
             check=True,
             timeout=540,
@@ -152,18 +162,23 @@ def pilot(mode):
     nodes = check_results(ET.parse(out / "tests.xml"), cases)
     (out / "nodes.txt").write_text("\n".join(nodes) + "\n")
     print(f"Verified cases: {len(nodes)} at {BASE}")
+    return out
 
 
 CONTRACTS = TOOLS.parent / "contracts"
 
 
 def contracts(mode, operation):
-    generated = pilot(mode) / "declarations.json"
-    target = CONTRACTS / generated.name
-    if operation == "--write":
-        shutil.copyfile(generated, target)
-    compare_contract(target, generated)
-    print(f"Verified {target.name} at {BASE}")
+    out = pilot(mode)
+    files = ["declarations.json"]
+    if mode == "surface":
+        files.extend(["surface.json", "inventory.json"])
+    for name in files:
+        target = CONTRACTS / name
+        if operation == "--write" and (mode == "declarations" or name != "declarations.json"):
+            shutil.copyfile(out / name, target)
+        compare_contract(target, out / name)
+        print(f"Verified {name} at {BASE}")
 
 
 def corpus():
@@ -224,13 +239,13 @@ if __name__ == "__main__":
         match sys.argv[1:]:
             case ["pilot"] | ["record", "max-updown"]:
                 pilot(sys.argv[1])
-            case ["declarations", "--write" | "--check"]:
+            case ["declarations" | "surface", "--write" | "--check"]:
                 contracts(*sys.argv[1:])
             case ["twice"] | ["behavior", "--write" | "--check"]:
                 twice(sys.argv[-1])
             case _:
                 sys.exit(
-                    "usage: reference pilot | record max-updown | twice | {behavior,declarations} --write|--check"
+                    "usage: reference pilot | record max-updown | twice | {behavior,declarations,surface} --write|--check"
                 )
     except subprocess.CalledProcessError as error:
         sys.exit(f"{error.cmd[0]} exited {error.returncode}")

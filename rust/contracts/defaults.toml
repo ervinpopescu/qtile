@@ -1,0 +1,29 @@
+# These inputs describe source semantics, not defaults sampled on the build machine.
+"option:libqtile.layout.columns.Columns.align" = { expression = "_right", value = 1 }
+"option:libqtile.layout.ratiotile.RatioTile.ratio" = { expression = "GOLDEN_RATIO", value = 1.618 }
+"option:libqtile.layout.screensplit.ScreenSplit.splits" = { expression = "[{'name': 'top', 'rect': (0, 0, 1, 0.5), 'layout': Max()}, {'name': 'bottom', 'rect': (0, 0.5, 1, 0.5), 'layout': Columns()}]", symbol = "top-half:Max,bottom-half:Columns" }
+"option:libqtile.layout.slice.Slice.fallback" = { expression = "Max()", symbol = "layout:Max" }
+"option:libqtile.layout.spiral.Spiral.ratio" = { expression = "1 / GOLDEN_RATIO", value = 0.6180469715698392 }
+"option:libqtile.layout.xmonad.MonadTall.align" = { expression = "_left", value = 0 }
+"option:libqtile.widget.backlight.Backlight.backlight_name" = { expression = "find_default_backlight()", symbol = "first-backlight-or-QTILE_BACKLIGHT_NOT_FOUND" }
+"option:libqtile.widget.battery.BatteryIcon.theme_path" = { expression = "default_icon_path()", symbol = "package:resources/battery-icons" }
+"option:libqtile.widget.check_updates.CheckUpdates.custom_command_modify" = { expression = "lambda x: x", symbol = "identity" }
+"option:libqtile.widget.chord.Chord.name_transform" = { expression = "lambda txt: txt", symbol = "identity" }
+"option:libqtile.widget.countdown.Countdown.date" = { expression = "datetime.now()", symbol = "local-time-at-import" }
+"option:libqtile.widget.crypto_ticker.CryptoTicker.currency" = { expression = "_DEFAULT_CURRENCY.strip()", symbol = "locale:int_curr_symbol:trim" }
+"option:libqtile.widget.crypto_ticker.CryptoTicker.symbol" = { expression = "_DEFAULT_SYMBOL", symbol = "locale:currency_symbol" }
+"option:libqtile.widget.mpd2widget.Mpd2.command" = { expression = "default_cmd", symbol = "callable:return-none" }
+"option:libqtile.widget.mpd2widget.Mpd2.format_fns" = { expression = "format_fns", symbol = "all:html.escape" }
+"option:libqtile.widget.mpd2widget.Mpd2.idle_format" = { expression = "default_idle_format", value = "{play_status} {idle_message}[{repeat}{random}{single}{consume}{updating_db}]" }
+"option:libqtile.widget.mpd2widget.Mpd2.idle_message" = { expression = "default_idle_message", value = "MPD IDLE" }
+"option:libqtile.widget.mpd2widget.Mpd2.mouse_buttons" = { expression = "keys", symbol = "buttons:1=toggle,3=stop,4=previous,5=next" }
+"option:libqtile.widget.mpd2widget.Mpd2.play_states" = { expression = "play_states", value = { play = "▶", pause = "⏸", stop = "■" } }
+"option:libqtile.widget.mpd2widget.Mpd2.prepare_status" = { expression = "status_dict", value = { repeat = "r", random = "z", single = "1", consume = "c", updating_db = "U" } }
+"option:libqtile.widget.mpd2widget.Mpd2.status_format" = { expression = "default_format", value = "{play_status} {artist}/{title} [{repeat}{random}{single}{consume}{updating_db}]" }
+"option:libqtile.widget.mpd2widget.Mpd2.undefined_value" = { expression = "default_undefined_status_value", value = "Undefined" }
+"option:libqtile.widget.open_weather.OpenWeather.app_key" = { expression = "DEFAULT_APP_ID", symbol = "provider-default-app-id" }
+"option:libqtile.widget.open_weather.OpenWeather.weather_symbols" = { expression = "dict()", value = {} }
+"option:libqtile.widget.redshift.Redshift.redshift_path" = { expression = "which('redshift')", symbol = "executable:redshift" }
+"option:libqtile.widget.swaync.SwayNC.swaync_client" = { expression = "shutil.which('swaync-client')", symbol = "executable:swaync-client" }
+"option:libqtile.widget.widgetbox.WidgetBox.widgets" = { expression = "list()", value = [] }
+"option:libqtile.widget.windowtabs.WindowTabs.parse_text" = { expression = "lambda window_name: window_name", symbol = "identity" }
