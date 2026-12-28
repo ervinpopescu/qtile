@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+check_paths() {
+    python3 - <<'PY'
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+import yaml
+
+root = Path('../.github/workflows')
+legacy = {'ci', 'flake-check', 'pre_commit'}
+workflows = {p.stem: yaml.load(p.read_text(), Loader=yaml.BaseLoader)['on']
+             for p in root.glob('*.yml') if p.stem in legacy | {'rust'}}
+
+
+def selected(filters, files, branch):
+    filters = filters or {}
+    if 'branches' in filters and branch not in filters['branches']:
+        return False
+    paths = filters.get('paths', ['**'])
+    ignored = filters.get('paths-ignore', [])
+    return any(any(fnmatchcase(path, pat) for pat in paths) and
+               not any(fnmatchcase(path, pat) for pat in ignored) for path in files)
+
+
+cases = [
+    (['rust/crates/qtile-core/src/lib.rs'], {'rust'}),
+    (['docs/superpowers/specs/design.md'], set()),
+    (['libqtile/group.py'], legacy),
+    (['rust/Cargo.lock', 'libqtile/group.py'], legacy | {'rust'}),
+    (['.github/workflows/rust.yml'], {'rust'}),
+    (['.github/workflows/ci.yml'], legacy),
+]
+for event in ('push', 'pull_request'):
+    for files, expected in cases:
+        actual = {k for k, spec in workflows.items() if selected(spec[event], files, 'rust')}
+        if actual != expected:
+            raise SystemExit(f'{event} {files}: expected {expected}, got {actual}')
+    if selected(workflows['rust'][event], ['rust/Cargo.toml'], 'feature'):
+        raise SystemExit(f'{event}: Rust workflow must target rust only')
+print('Simulated push and pull_request filters: all paths passed')
+PY
+}
+
+case "${1:-}" in
+    portable)
+        for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            graph=$(cargo tree --locked --target "$target" --prefix none --format '{p}')
+            if grep -Eq '^(smithay|qtile-wayland) ' <<<"$graph"; then
+                echo "Linux renderer in portable graph for $target" >&2
+                exit 1
+            fi
+        done
+        cargo build --locked
+        cargo test --locked
+        cargo clippy --locked --all-targets -- -D warnings
+        ;;
+    linux)
+        cargo fmt --all -- --check
+        cargo build --locked --workspace
+        cargo clippy --locked --workspace --all-targets -- -D warnings
+        cargo test --locked --workspace
+        env -u DISPLAY -u WAYLAND_DISPLAY cargo run --locked -p qtile-wayland --example probe -- headless
+        ;;
+    dependencies)
+        cargo deny --locked check
+        ;;
+    reference)
+        ./tools/test-reference.sh
+        python3 -B -m pytest -p no:cacheprovider -q tools/test_record.py tools/test_normalize.py
+        ./tools/reference pilot
+        ./tools/reference behavior --check
+        ;;
+    workflow)
+        check_paths
+        actionlint ../.github/workflows/{ci,flake-check,pre_commit,rust}.yml
+        shellcheck tools/ci tools/test-reference.sh
+        # Install the pinned toolchain inside Ubuntu, independent of the host loader.
+        image=$(docker build -q - <<'DOCKER'
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl gcc libc6-dev pkg-config libpixman-1-dev libxkbcommon-dev \
+    libwayland-dev wayland-protocols libegl-dev libgles-dev
+WORKDIR /work
+RUN chown ubuntu:ubuntu /work
+USER ubuntu
+ENV HOME=/work PATH=/work/.cargo/bin:/usr/bin:/bin
+RUN curl -fsSL --max-time 90 -o rustup-init \
+    https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init && \
+    echo 'dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  rustup-init' | sha256sum -c - && \
+    chmod +x rustup-init && ./rustup-init -y --no-modify-path --default-toolchain none
+DOCKER
+        )
+        tar -cf - Cargo.toml Cargo.lock rust-toolchain.toml crates tools/ci |
+            docker run --rm --init -i "$image" bash -ec 'tar -xf -; rustup toolchain install; ./tools/ci linux'
+        ;;
+    *) echo 'usage: tools/ci portable|linux|dependencies|reference|workflow' >&2; exit 2 ;;
+esac
