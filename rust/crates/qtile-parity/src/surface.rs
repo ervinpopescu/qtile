@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::{fmt, fs};
 
-const BASE: &str = "621e266cf0440fee2d7ceb4e52ae6f59fe26924d";
+pub const BASE: &str = "621e266cf0440fee2d7ceb4e52ae6f59fe26924d";
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Descriptor = Map<String, Value>;
 
@@ -71,11 +71,23 @@ pub enum Status {
     Passed,
     Open,
     Deviation,
+    NotCovered,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Suite {
+    Surface,
+    Behavior,
+    Widget,
+    Protocol,
+    Extra,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Outcome {
+    pub suite: Suite,
     pub status: Status,
     pub reason: String,
     pub source: String,
@@ -124,6 +136,7 @@ pub fn compare(mut actual: Contract<Descriptor>) -> Result<Contract<Outcome>> {
         results.items.insert(
             id,
             Outcome {
+                suite: Suite::Surface,
                 status,
                 reason,
                 source,
@@ -143,7 +156,12 @@ struct Deviation {
 pub fn apply_deviations(results: &mut Contract<Outcome>) -> Result<()> {
     let rules: BTreeMap<String, Deviation> =
         toml::from_str(&fs::read_to_string("contracts/deviations.toml")?)?;
+    // Only the full report can validate test and extra IDs.
+    let surface_only = results.items.values().all(|r| r.suite == Suite::Surface);
     for (id, rule) in rules {
+        if surface_only && (id.starts_with("test/") || id.starts_with("extra:")) {
+            continue;
+        }
         let row = results
             .items
             .get_mut(&id)
