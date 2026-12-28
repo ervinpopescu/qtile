@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/qtile-core", "crates/qtile-wayland"]
+default-members = ["crates/qtile-core"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+undocumented_unsafe_blocks = "deny"
