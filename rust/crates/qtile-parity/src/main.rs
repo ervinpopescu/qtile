@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod drive;
 mod report;
 mod surface;
 
@@ -18,7 +19,13 @@ fn main() -> Result<()> {
             serde_json::to_string(&results)?
         }
         [cmd, rest @ ..] if cmd == "report" => return report::run(rest),
-        _ => return Err("usage: qtile-parity dump | compare --actual FILE | report MODE".into()),
+        [cmd, path] if cmd == "drive" => return drive::run(path),
+        _ => {
+            return Err(
+                "usage: qtile-parity dump | compare --actual FILE | report MODE | drive FILE"
+                    .into(),
+            );
+        }
     };
     writeln!(io::stdout().lock(), "{json}")?;
     Ok(())
