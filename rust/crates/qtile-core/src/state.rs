@@ -1,4 +1,5 @@
 use crate::OutputSize;
+use crate::layout::{Layout, Placement};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -15,13 +16,16 @@ pub enum Event {
     Map(String),
     Focus(WindowId),
     Remove(WindowId),
+    Up,
+    Down,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
     Hide(WindowId),
-    Show(WindowId, OutputSize),
+    Show(WindowId, Placement),
+    Raise(WindowId),
     Focus(Option<WindowId>),
 }
 
@@ -30,6 +34,7 @@ struct Window {
     title: String,
     group: GroupId,
     visible: bool,
+    placement: Placement,
 }
 
 #[derive(Default, Serialize)]
@@ -46,6 +51,7 @@ struct Screen {
 
 #[derive(Serialize)]
 pub struct Core {
+    layout: Layout,
     #[serde(skip)]
     last_id: u64,
     screens: BTreeMap<ScreenId, Screen>,
@@ -55,8 +61,25 @@ pub struct Core {
 
 impl Core {
     pub fn new(size: OutputSize) -> Self {
+        Self::with_layout(size, Layout::max(true, 0, [0; 4]))
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn title(&self, id: WindowId) -> Option<&str> {
+        self.windows.get(&id).map(|w| w.title.as_str())
+    }
+
+    pub fn placement(&self, id: WindowId) -> Option<(Placement, bool)> {
+        self.windows.get(&id).map(|w| (w.placement, w.visible))
+    }
+
+    pub fn with_layout(size: OutputSize, layout: Layout) -> Self {
         let group = GroupId(0);
         Self {
+            layout,
             last_id: 0,
             screens: BTreeMap::from([(ScreenId(0), Screen { group, size })]),
             groups: BTreeMap::from([(group, Group::default())]),
@@ -94,19 +117,26 @@ impl Core {
             return vec![];
         };
         let old = group.focus_history.last().copied();
+        let Layout::Max(max) = &mut self.layout;
         match event {
+            Event::Up | Event::Down => {
+                let next = max.neighbor(old, matches!(event, Event::Up));
+                return next.map_or_else(Vec::new, |id| self.handle(Event::Focus(id)));
+            }
             Event::Map(title) => {
                 let Some(next) = self.last_id.checked_add(1) else {
                     return vec![];
                 };
                 self.last_id = next;
                 let id = WindowId(next);
+                max.add(id, old);
                 self.windows.insert(
                     id,
                     Window {
                         title,
                         group: screen.group,
                         visible: false,
+                        placement: max.place(screen.size),
                     },
                 );
                 group.members.push(id);
@@ -125,6 +155,12 @@ impl Core {
                 }
                 group.members.retain(|&w| w != id);
                 group.focus_history.retain(|&w| w != id);
+                if let Some(next) = max.remove(id)
+                    && old == Some(id)
+                {
+                    group.focus_history.retain(|&w| w != next);
+                    group.focus_history.push(next);
+                }
             }
         }
         let new = group.focus_history.last().copied();
@@ -132,7 +168,8 @@ impl Core {
             return vec![];
         }
         let mut effects = Vec::new();
-        if let Some(id) = old
+        if max.only_focused
+            && let Some(id) = old
             && let Some(win) = self.windows.get_mut(&id)
         {
             win.visible = false;
@@ -141,8 +178,13 @@ impl Core {
         if let Some(id) = new
             && let Some(win) = self.windows.get_mut(&id)
         {
-            win.visible = true;
-            effects.push(Effect::Show(id, screen.size));
+            if !win.visible {
+                win.visible = true;
+                effects.push(Effect::Show(id, win.placement));
+            }
+            if !max.only_focused && group.members.len() > 1 {
+                effects.push(Effect::Raise(id));
+            }
         }
         effects.push(Effect::Focus(new));
         effects
@@ -159,6 +201,7 @@ mod tests {
     fn same_title_is_not_identity_even_after_remap() -> Result<(), &'static str> {
         let size = OutputSize::new(800, 600).ok_or("size")?;
         let mut core = Core::new(size);
+        let size = Placement::inset(size, 0, [0; 4]);
         let map = || Event::Map("same".into());
         let (a, b, c) = (WindowId(1), WindowId(2), WindowId(3));
         assert_eq!(
@@ -237,11 +280,12 @@ mod tests {
                 for effect in core.handle(event) {
                     match effect {
                         Effect::Hide(id) => prop_assert!(visible.remove(&id)),
-                        Effect::Show(id, size) => {
-                            let (width, height) = size.dimensions();
+                        Effect::Show(id, placement) => {
+                            let (width, height) = placement.size.dimensions();
                             prop_assert!(width > 0 && height > 0);
                             prop_assert!(visible.insert(id));
                         }
+                        Effect::Raise(_) => return Err(TestCaseError::fail("unexpected raise")),
                         Effect::Focus(id) => focused = id,
                     }
                 }

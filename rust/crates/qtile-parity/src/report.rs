@@ -1,9 +1,10 @@
+use crate::replay;
 use crate::surface::{self, BASE, Contract, Outcome, Result, Status, Suite};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
-use std::io::{self, BufRead, Read};
+use std::io::{self, Read};
 use std::process::Command;
 
 const JSON: &str = "contracts/results.json";
@@ -25,12 +26,12 @@ struct Case {
     limitation: Option<String>,
 }
 
-fn traces() -> Result<BTreeSet<String>> {
+pub fn traces() -> Result<BTreeSet<String>> {
     let mut nodes = BTreeSet::new();
     for file in fs::read_dir("contracts/behavior")? {
-        let mut header = String::new();
-        io::BufReader::new(fs::File::open(file?.path())?).read_line(&mut header)?;
-        let data: serde_json::Value = serde_json::from_str(&header)?;
+        let trace = fs::read_to_string(file?.path())?;
+        let mut lines = trace.lines();
+        let data: serde_json::Value = serde_json::from_str(lines.next().ok_or("empty trace")?)?;
         let node = data
             .get("node")
             .and_then(|n| n.as_str())
@@ -40,6 +41,15 @@ fn traces() -> Result<BTreeSet<String>> {
             || !nodes.insert(node.to_owned())
         {
             return Err(format!("invalid or duplicate trace: {node}").into());
+        }
+        if let Some(case) = node.strip_prefix(replay::MAX) {
+            let spec: toml::Table = toml::from_str(&fs::read_to_string("contracts/pilot.toml")?)?;
+            let name = case.split_once('[').ok_or("bad pilot node")?.0;
+            let steps = spec.get("steps").and_then(|s| s.get(name));
+            let n = steps
+                .and_then(toml::Value::as_integer)
+                .ok_or("no step count")?;
+            replay::verify(&data, lines, usize::try_from(n)?)?;
         }
     }
     Ok(nodes)
@@ -58,6 +68,10 @@ fn collect() -> Result<Contract<Outcome>> {
         }
         let (status, reason) = match (case.recorded, case.reason) {
             (false, Some(reason)) if !reason.trim().is_empty() => (Status::NotCovered, reason),
+            (true, None) if id.starts_with(replay::MAX) => (
+                Status::Passed,
+                format!("Wayland replay; {}", case.limitation.unwrap_or_default()),
+            ),
             (true, None) => {
                 let mut reason = String::from("Recorded, not replayed");
                 if let Some(limit) = case.limitation {

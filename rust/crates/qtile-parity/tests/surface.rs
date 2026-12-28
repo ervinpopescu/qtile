@@ -53,7 +53,11 @@ fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> 
         .get("items")
         .and_then(Value::as_object)
         .ok_or("missing defaults")?;
-    assert_eq!(defaults.len(), 7);
+    assert_eq!(defaults.len(), 12);
+    for cmd in ["up", "down", "previous", "next"] {
+        assert!(defaults.contains_key(&format!("command:layout.Max.{cmd}")));
+    }
+    assert!(defaults.contains_key("layout:Max"));
     for (key, value) in [
         ("max.Max.only_focused", json!(true)),
         ("columns.Columns.margin_on_single", Value::Null),

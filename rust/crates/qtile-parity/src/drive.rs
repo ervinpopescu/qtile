@@ -7,14 +7,23 @@ use std::io::{self, BufRead, BufReader, Write};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Step {
-    Do(String, Value),
+pub enum Step<T> {
+    Do(T),
+}
+
+pub fn command(name: &str) -> Result<Event> {
+    qtile_core::layout::MAX_COMMANDS
+        .into_iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, event)| event)
+        .ok_or_else(|| format!("unknown Max command: {name}").into())
 }
 
 fn event(line: &str) -> Result<Event> {
-    let Step::Do(name, arg) = serde_json::from_str(line)?;
+    let Step::Do((name, arg)): Step<(String, Value)> = serde_json::from_str(line)?;
     match (name.as_str(), arg) {
         ("open_window", Value::String(title)) => Ok(Event::Map(title)),
+        ("layout", Value::String(name)) => command(&name),
         ("focus_window" | "kill_window", value) => {
             let id = WindowId(
                 value
