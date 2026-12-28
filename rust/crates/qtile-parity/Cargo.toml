@@ -1,0 +1,16 @@
+[package]
+name = "qtile-parity"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
