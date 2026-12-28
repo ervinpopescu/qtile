@@ -39,7 +39,7 @@ fn read(output: Output) -> Result<Value> {
 }
 
 #[test]
-fn dump_needs_no_baseline_file_and_claims_no_support() -> Result<()> {
+fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let dump = read(
         Command::new(env!("CARGO_BIN_EXE_qtile-parity"))
@@ -47,8 +47,24 @@ fn dump_needs_no_baseline_file_and_claims_no_support() -> Result<()> {
             .arg("dump")
             .output()?,
     )?;
-    assert_eq!(dump, json!({"schema":1, "baseline":BASE, "items":{}}));
-    let rows = read(compare(&dump.to_string(), "")?)?;
+    assert_eq!(dump.get("schema"), Some(&json!(1)));
+    assert_eq!(dump.get("baseline"), Some(&json!(BASE)));
+    let defaults = dump
+        .get("items")
+        .and_then(Value::as_object)
+        .ok_or("missing defaults")?;
+    assert_eq!(defaults.len(), 7);
+    for (key, value) in [
+        ("max.Max.only_focused", json!(true)),
+        ("columns.Columns.margin_on_single", Value::Null),
+        ("columns.Columns.num_columns", json!(2)),
+    ] {
+        assert_eq!(
+            defaults.get(&format!("option:libqtile.layout.{key}")),
+            Some(&json!({"default":{"value":value}}))
+        );
+    }
+    let rows = read(compare(&contract(""), "")?)?;
     let items = rows
         .get("items")
         .and_then(Value::as_object)

@@ -46,7 +46,7 @@ fn traces() -> Result<BTreeSet<String>> {
 }
 
 fn collect() -> Result<Contract<Outcome>> {
-    let mut results = surface::compare(surface::dump())?;
+    let mut results = surface::compare(surface::dump()?)?;
     let inventory = Contract::<Case>::parse(&fs::read("contracts/inventory.json")?)?;
     let mut recorded = traces()?;
     if inventory.items.is_empty() {

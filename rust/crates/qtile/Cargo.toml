@@ -1,0 +1,19 @@
+[package]
+name = "qtile"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "qtile-rs"
+path = "src/main.rs"
+
+[dependencies]
+qtile-config = { path = "../qtile-config" }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

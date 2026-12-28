@@ -1038,6 +1038,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "qtile"
+version = "0.0.0"
+dependencies = [
+ "qtile-config",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "qtile-config"
+version = "0.0.0"
+dependencies = [
+ "qtile-core",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "qtile-core"
 version = "0.0.0"
 
@@ -1045,6 +1063,7 @@ version = "0.0.0"
 name = "qtile-parity"
 version = "0.0.0"
 dependencies = [
+ "qtile-config",
  "serde",
  "serde_json",
  "tempfile",

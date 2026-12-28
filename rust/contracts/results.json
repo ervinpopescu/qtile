@@ -8224,8 +8224,8 @@
     },
     "option:libqtile.layout.columns.Columns.border_width": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:123"
     },
     "option:libqtile.layout.columns.Columns.fair": {
@@ -8254,20 +8254,20 @@
     },
     "option:libqtile.layout.columns.Columns.margin": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:126"
     },
     "option:libqtile.layout.columns.Columns.margin_on_single": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:127"
     },
     "option:libqtile.layout.columns.Columns.num_columns": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:133"
     },
     "option:libqtile.layout.columns.Columns.single_border_width": {
@@ -8374,20 +8374,20 @@
     },
     "option:libqtile.layout.max.Max.border_width": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/max.py:20"
     },
     "option:libqtile.layout.max.Max.margin": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/max.py:17"
     },
     "option:libqtile.layout.max.Max.only_focused": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/max.py:21"
     },
     "option:libqtile.layout.plasma.Plasma.border_focus": {

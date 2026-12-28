@@ -1,0 +1,16 @@
+[[screen]]
+width = 800
+height = 600
+
+[[group]]
+name = "a"
+layout_index = 0
+
+[[group]]
+name = "b"
+
+[[layout]]
+type = "max"
+
+[[layout]]
+type = "columns"
