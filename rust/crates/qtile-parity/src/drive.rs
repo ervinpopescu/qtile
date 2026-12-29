@@ -11,29 +11,35 @@ pub enum Step<T> {
     Do(T),
 }
 
-pub fn command(name: &str) -> Result<Event> {
-    qtile_core::layout::MAX_COMMANDS
-        .into_iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, event)| event)
-        .ok_or_else(|| format!("unknown Max command: {name}").into())
+pub fn command(core: &Core, target: &str, name: &str) -> Result<Event> {
+    match (target, name) {
+        ("root", "next_layout") => Some(Event::NextLayout),
+        ("root", "prev_layout") => Some(Event::PrevLayout),
+        ("layout", _) => core.layout().and_then(|l| l.command(name)),
+        _ => None,
+    }
+    .ok_or_else(|| format!("unknown command: {target}.{name}").into())
 }
 
 fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec<Effect>> {
     let Step::Do((name, arg)): Step<(String, Value)> = serde_json::from_str(line)?;
     if name == "configure" {
         let size = initial.ok_or("configure must be first")?;
-        let layout: qtile_config::Layout = serde_json::from_value(arg)?;
-        *core = Core::with_layout(size, layout.build());
+        let list: Vec<qtile_config::Layout> = match arg {
+            Value::Array(_) => serde_json::from_value(arg)?,
+            _ => vec![serde_json::from_value(arg)?],
+        };
+        *core = Core::with_layouts(
+            size,
+            list.iter().map(qtile_config::Layout::build).collect(),
+            0,
+        )
+        .ok_or("empty layout list")?;
         return Ok(Vec::new());
     }
     match (name.as_str(), arg) {
         ("open_window", Value::String(title)) => Ok(Event::Map(title)),
-        ("layout", Value::String(name))
-            if matches!(core.layout(), qtile_core::layout::Layout::Max(_)) =>
-        {
-            command(&name)
-        }
+        (target @ ("layout" | "root"), Value::String(name)) => command(core, target, &name),
         ("focus_window" | "kill_window", value) => {
             let id = WindowId(
                 value
@@ -54,6 +60,7 @@ fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec
 
 #[derive(Serialize)]
 struct State<'a> {
+    layout: Option<&'a qtile_core::layout::Layout>,
     focus: Option<WindowId>,
     #[serde(flatten)]
     core: &'a Core,
@@ -80,6 +87,7 @@ fn drive(path: &str, input: impl BufRead, mut out: impl Write) -> Result<()> {
         let effects = apply(&line?, &mut core, (index == 0).then_some(size))
             .map_err(|e| format!("{path}:{}: {e}", index + 1))?;
         let state = State {
+            layout: core.layout(),
             focus: core.focus(),
             core: &core,
         };

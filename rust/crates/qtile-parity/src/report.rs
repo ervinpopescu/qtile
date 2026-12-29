@@ -42,7 +42,7 @@ pub fn traces() -> Result<BTreeSet<String>> {
         {
             return Err(format!("invalid or duplicate trace: {node}").into());
         }
-        if let Some(case) = node.strip_prefix(replay::MAX) {
+        if let Some(case) = replay::case(node) {
             let spec: toml::Table = toml::from_str(&fs::read_to_string("contracts/pilot.toml")?)?;
             let name = case.split_once('[').ok_or("bad pilot node")?.0;
             let steps = spec.get("steps").and_then(|s| s.get(name));
@@ -68,7 +68,7 @@ fn collect() -> Result<Contract<Outcome>> {
         }
         let (status, reason) = match (case.recorded, case.reason) {
             (false, Some(reason)) if !reason.trim().is_empty() => (Status::NotCovered, reason),
-            (true, None) if id.starts_with(replay::MAX) => (
+            (true, None) if replay::case(&id).is_some() => (
                 Status::Passed,
                 format!("Wayland replay; {}", case.limitation.unwrap_or_default()),
             ),

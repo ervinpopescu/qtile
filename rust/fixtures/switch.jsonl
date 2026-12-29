@@ -1,0 +1,9 @@
+{"do":["configure",[{"type":"max"},{"type":"columns"}]]}
+{"do":["open_window","one"]}
+{"do":["open_window","two"]}
+{"do":["open_window","three"]}
+{"do":["root","next_layout"]}
+{"do":["layout","toggle_split"]}
+{"do":["layout","down"]}
+{"do":["layout","swap_column_right"]}
+{"do":["root","prev_layout"]}

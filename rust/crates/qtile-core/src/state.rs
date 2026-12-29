@@ -18,6 +18,13 @@ pub enum Event {
     Remove(WindowId),
     Up,
     Down,
+    Left,
+    Right,
+    ToggleSplit,
+    SwapColumnLeft,
+    SwapColumnRight,
+    NextLayout,
+    PrevLayout,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -35,11 +42,13 @@ struct Window {
     title: String,
     group: GroupId,
     visible: bool,
-    placement: Placement,
+    placement: Option<Placement>,
 }
 
 #[derive(Default, Serialize)]
 struct Group {
+    layouts: Vec<Layout>,
+    layout_index: usize,
     members: Vec<WindowId>,
     focus_history: Vec<WindowId>,
 }
@@ -52,7 +61,6 @@ struct Screen {
 
 #[derive(Serialize)]
 pub struct Core {
-    layout: Layout,
     #[serde(skip)]
     last_id: u64,
     screens: BTreeMap<ScreenId, Screen>,
@@ -65,8 +73,16 @@ impl Core {
         Self::with_layout(size, Layout::max(true, 0, [0; 4]))
     }
 
-    pub fn layout(&self) -> &Layout {
-        &self.layout
+    pub fn layouts(&self) -> &[Layout] {
+        self.active_group().map_or(&[], |g| &g.layouts)
+    }
+
+    pub fn layout_index(&self) -> usize {
+        self.active_group().map_or(0, |g| g.layout_index)
+    }
+
+    pub fn layout(&self) -> Option<&Layout> {
+        self.layouts().get(self.layout_index())
     }
 
     pub fn title(&self, id: WindowId) -> Option<&str> {
@@ -74,16 +90,30 @@ impl Core {
     }
 
     pub fn placement(&self, id: WindowId) -> Option<(Placement, bool)> {
-        self.windows.get(&id).map(|w| (w.placement, w.visible))
+        let w = self.windows.get(&id)?;
+        Some((w.placement?, w.visible))
     }
 
     pub fn with_layout(size: OutputSize, layout: Layout) -> Self {
+        Self::start(size, vec![layout], 0)
+    }
+
+    pub fn with_layouts(size: OutputSize, layouts: Vec<Layout>, index: usize) -> Option<Self> {
+        layouts.get(index)?;
+        Some(Self::start(size, layouts, index))
+    }
+
+    fn start(size: OutputSize, layouts: Vec<Layout>, layout_index: usize) -> Self {
         let group = GroupId(0);
+        let state = Group {
+            layouts,
+            layout_index,
+            ..Group::default()
+        };
         Self {
-            layout,
             last_id: 0,
             screens: BTreeMap::from([(ScreenId(0), Screen { group, size })]),
-            groups: BTreeMap::from([(group, Group::default())]),
+            groups: BTreeMap::from([(group, state)]),
             windows: BTreeMap::new(),
         }
     }
@@ -118,13 +148,14 @@ impl Core {
             return vec![];
         };
         let old = group.focus_history.last().copied();
+        let previous_layout = group.layout_index;
         match event {
-            Event::Up | Event::Down => {
-                let Layout::Max(max) = &self.layout else {
-                    return vec![];
-                };
-                let next = max.neighbor(old, matches!(event, Event::Up));
-                return next.map_or_else(Vec::new, |id| self.handle(Event::Focus(id)));
+            Event::NextLayout | Event::PrevLayout => {
+                group.layout_index = crate::layout::cycle(
+                    group.layout_index,
+                    group.layouts.len(),
+                    matches!(event, Event::PrevLayout),
+                );
             }
             Event::Map(title) => {
                 let Some(next) = self.last_id.checked_add(1) else {
@@ -132,23 +163,16 @@ impl Core {
                 };
                 self.last_id = next;
                 let id = WindowId(next);
-                let placement = match &mut self.layout {
-                    Layout::Max(max) => {
-                        max.add(id, old);
-                        max.place(screen.size)
-                    }
-                    Layout::Columns(cols) => {
-                        cols.add(id);
-                        Placement::inset(screen.size, 0, [0; 4])
-                    }
-                };
+                for layout in &mut group.layouts {
+                    layout.add(id, old);
+                }
                 self.windows.insert(
                     id,
                     Window {
                         title,
                         group: screen.group,
                         visible: false,
-                        placement,
+                        placement: None,
                     },
                 );
                 group.members.push(id);
@@ -157,9 +181,6 @@ impl Core {
             Event::Focus(id) => {
                 if Some(id) == old || !self.windows.contains_key(&id) {
                     return vec![];
-                }
-                if let Layout::Columns(cols) = &mut self.layout {
-                    cols.focus(id);
                 }
                 group.focus_history.retain(|&w| w != id);
                 group.focus_history.push(id);
@@ -170,62 +191,63 @@ impl Core {
                 }
                 group.members.retain(|&w| w != id);
                 group.focus_history.retain(|&w| w != id);
-                let fallback = match &mut self.layout {
-                    Layout::Max(max) => max.remove(id),
-                    Layout::Columns(cols) => cols.remove(id),
-                };
-                if let Some(next) = fallback
-                    && old == Some(id)
+                for (i, layout) in group.layouts.iter_mut().enumerate() {
+                    if let Some(next) = layout.remove(id)
+                        && i == group.layout_index
+                        && old == Some(id)
+                    {
+                        group.focus_history.retain(|&w| w != next);
+                        group.focus_history.push(next);
+                    }
+                }
+            }
+            command => {
+                if let Some(id) = group
+                    .layouts
+                    .get_mut(group.layout_index)
+                    .and_then(|l| l.navigate(old, command))
                 {
-                    group.focus_history.retain(|&w| w != next);
-                    group.focus_history.push(next);
+                    return self.handle(Event::Focus(id));
                 }
             }
         }
         let new = group.focus_history.last().copied();
-        let mut effects = Vec::new();
-        let max = match &self.layout {
-            Layout::Max(max) => max,
-            Layout::Columns(cols) => {
-                cols.arrange(screen.size, |id, p| {
-                    if let Some(win) = self.windows.get_mut(&id) {
-                        if !win.visible {
-                            effects.push(Effect::Show(id, p));
-                        } else if win.placement != p {
-                            effects.push(Effect::Place(id, p));
-                        }
-                        win.placement = p;
-                        win.visible = true;
-                    }
-                });
-                if old != new {
-                    effects.push(Effect::Focus(new));
-                }
-                return effects;
+        if let Some(id) = new.filter(|_| old != new) {
+            for layout in &mut group.layouts {
+                layout.focus(id);
             }
+        }
+        let Some(layout) = group.layouts.get(group.layout_index) else {
+            return vec![];
         };
-        if old == new {
-            return effects;
+        let plan = layout.arrange(screen.size, new);
+        let mut effects = Vec::new();
+        // Hide old surfaces first. A hidden client keeps its last geometry.
+        for (&id, win) in &mut self.windows {
+            if win.visible && !plan.visible.contains_key(&id) {
+                win.visible = false;
+                effects.push(Effect::Hide(id));
+            }
         }
-        if max.only_focused
-            && let Some(id) = old
-            && let Some(win) = self.windows.get_mut(&id)
-        {
-            win.visible = false;
-            effects.push(Effect::Hide(id));
-        }
-        if let Some(id) = new
-            && let Some(win) = self.windows.get_mut(&id)
-        {
-            if !win.visible {
+        for (id, p) in plan.visible {
+            if let Some(win) = self.windows.get_mut(&id) {
+                if !win.visible {
+                    effects.push(Effect::Show(id, p));
+                } else if win.placement != Some(p) {
+                    effects.push(Effect::Place(id, p));
+                }
+                win.placement = Some(p);
                 win.visible = true;
-                effects.push(Effect::Show(id, win.placement));
-            }
-            if !max.only_focused && group.members.len() > 1 {
-                effects.push(Effect::Raise(id));
             }
         }
-        effects.push(Effect::Focus(new));
+        if let Some(id) = plan.raise
+            && (old != new || group.layout_index != previous_layout)
+        {
+            effects.push(Effect::Raise(id));
+        }
+        if old != new {
+            effects.push(Effect::Focus(new));
+        }
         effects
     }
 }

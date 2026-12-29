@@ -1,17 +1,29 @@
 use crate::{drive, report, surface::Result};
-use qtile_config::{Config, Layout};
+use qtile_config::{Config, Layout as Spec};
+use qtile_core::layout::Layout;
 use qtile_core::{Core, Event, WindowId};
 use serde_json::Value::String as Text;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs};
 
-pub const MAX: &str = "test/layouts/test_max.py::";
+const MAX: &str = "test/layouts/test_max.py::";
+const COLUMNS: &str = "test/layouts/test_columns.py::";
 
-pub fn run() -> Result<()> {
+pub fn case(node: &str) -> Option<&str> {
+    node.strip_prefix(MAX)
+        .or_else(|| node.strip_prefix(COLUMNS))
+}
+
+pub fn run(layout: &str) -> Result<()> {
+    let prefix = match layout {
+        "max" => MAX,
+        "columns" => COLUMNS,
+        _ => return Err("unknown layout".into()),
+    };
     let traces = report::traces()?;
     let pilot = fs::read_to_string("tools/pilot.txt")?;
-    let mut cases = pilot.lines().filter(|n| n.starts_with(MAX)).peekable();
-    cases.peek().ok_or("no Max cases")?;
+    let mut cases = pilot.lines().filter(|n| n.starts_with(prefix)).peekable();
+    cases.peek().ok_or("no pilot cases")?;
     for node in cases {
         if !traces.contains(node) {
             return Err(format!("missing {node}").into());
@@ -36,19 +48,39 @@ fn snapshot(core: &Core, cfg: &Config) -> Result<Value> {
             "floating":false,"fullscreen":false,"maximized":false,"minimized":false,"opacity":1.0,
             "float_info":{"height":100,"width":100,"x":p.x,"y":p.y},"shell":"XDG","wm_class":["TestWindow"]}));
     }
-    let order = core.layout().clients();
+    let empty: Vec<_> = cfg.layouts.iter().map(Spec::build).collect();
     let mut groups = BTreeMap::new();
     for g in &cfg.groups {
         let active = g.name == *group;
         let ids = |list: &[WindowId]| if active { titles(list) } else { vec![] };
-        let clients = ids(&order);
-        let current = clients.iter().position(|n| *n == focus).unwrap_or(0);
+        let (layouts, index) = if active {
+            (core.layouts(), core.layout_index())
+        } else {
+            (empty.as_slice(), g.layout_index)
+        };
+        let layouts: Vec<_> = layouts.iter().map(|l| {
+            let clients = ids(&l.clients());
+            match l {
+                Layout::Max(_) => {
+                    let current = clients.iter().position(|n| *n == focus).unwrap_or(0);
+                    json!({"clients":clients,"current":current,"group":g.name,"name":"max"})
+                }
+                Layout::Columns(c) => {
+                    let (current, cols) = c.snapshot();
+                    let columns: Vec<_> = cols.iter().map(|col| json!({"clients":ids(&col.clients),
+                        "current":col.current,"heights":col.heights,"split":col.split})).collect();
+                    json!({"clients":clients,"current":current,"group":g.name,"name":"columns","columns":columns})
+                }
+            }
+        }).collect();
+        let name = layouts
+            .get(index)
+            .and_then(|l| l.get("name"))
+            .ok_or("layout")?;
         let mut tiled = ids(core.members());
         tiled.sort();
-        // All Max instances receive identical insertions and focus, independent of insets.
-        let layout = json!({"clients":clients,"current":current,"group":g.name,"name":"max"});
-        groups.insert(&g.name, json!({"name":g.name,"label":g.name,"layout":"max","layout_index":g.layout_index,
-            "layouts":vec![layout;cfg.layouts.len()],"windows":ids(core.members()),"tiled_windows":tiled,
+        groups.insert(&g.name, json!({"name":g.name,"label":g.name,"layout":name,"layout_index":index,
+            "layouts":layouts,"windows":ids(core.members()),"tiled_windows":tiled,
             "focus":focus.filter(|_|active),"focus_history":ids(core.focus_history()),"screen":active.then_some(0),
             "floating_info":{"name":"floating","clients":[]}}));
     }
@@ -88,12 +120,17 @@ pub fn verify(header: &Value, mut lines: std::str::Lines<'_>, steps: usize) -> R
     let [size] = cfg.screens.as_slice() else {
         return Err("expected one screen".into());
     };
-    let index = cfg.groups.first().ok_or("group")?.layout_index;
-    if !cfg.layouts.iter().all(|l| matches!(l, Layout::Max(_))) {
-        return Err("expected Max only".into());
+    if steps == 0
+        || !cfg.layouts.iter().all(|l| match l {
+            Spec::Max(_) => node.starts_with(MAX),
+            Spec::Columns(_) => node.starts_with(COLUMNS),
+        })
+    {
+        return Err(format!("{node}: invalid pilot configuration or step count").into());
     }
-    let layout = cfg.layouts.get(index).ok_or("missing Max")?;
-    let mut core = Core::with_layout(*size, layout.build());
+    let index = cfg.groups.first().ok_or("group")?.layout_index;
+    let layouts = cfg.layouts.iter().map(Spec::build).collect();
+    let mut core = Core::with_layouts(*size, layouts, index).ok_or("missing layout")?;
     for step in 1..=steps {
         let line = lines.next().ok_or("missing action")?;
         let drive::Step::Do(action) = serde_json::from_str::<drive::Step<Vec<Value>>>(line)?;
@@ -109,7 +146,10 @@ pub fn verify(header: &Value, mut lines: std::str::Lines<'_>, steps: usize) -> R
             [_, Text(cmd), ..]
                 if json!(action) == json!([[["layout", null]], cmd, [], {}, false]) =>
             {
-                drive::command(cmd)?
+                drive::command(&core, "layout", cmd)?
+            }
+            [_, Text(cmd), ..] if json!(action) == json!([[], cmd, [], {}, false]) => {
+                drive::command(&core, "root", cmd)?
             }
             _ => return Err(format!("{node} step {step}: invalid action {action:?}").into()),
         };
@@ -138,5 +178,25 @@ fn catches_wrong_intermediate_focus() -> Result<()> {
     assert!(error.contains("test_max_updown"), "{error}");
     let diff = r#"step 1.state.focus: expected "two", actual "one""#;
     assert!(error.contains(diff), "{error}");
+    Ok(())
+}
+
+#[test]
+fn replays_each_columns_instance_and_checks_the_intermediate_swap() -> Result<()> {
+    let trace = include_str!(
+        "../../../contracts/behavior/test_columns_swap_column_left-1-wayland-ColumnsConfig.jsonl"
+    );
+    let (header, body) = trace.split_once('\n').ok_or("header")?;
+    let header = serde_json::from_str(header)?;
+    verify(&header, body.lines(), 7)?;
+    let changed = body.replacen("swap_column_left", "swap_column_right", 1);
+    let error = verify(&header, changed.lines(), 7)
+        .err()
+        .ok_or("swap accepted")?
+        .to_string();
+    assert!(
+        error.contains("step 5.state.groups.a.layouts[0]"),
+        "{error}"
+    );
     Ok(())
 }

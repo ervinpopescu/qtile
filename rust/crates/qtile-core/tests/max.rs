@@ -12,7 +12,7 @@ fn wraps_in_layout_order_and_removes_current() -> Result<(), &'static str> {
     assert_eq!(core.focus(), Some(b));
     core.handle(Event::Focus(a));
     core.handle(Event::Map("three".into()));
-    assert_eq!(core.layout().clients(), &[a, c, b]);
+    assert_eq!(core.layout().ok_or("layout")?.clients(), &[a, c, b]);
     core.handle(Event::Focus(b));
     core.handle(Event::Focus(c));
     core.handle(Event::Remove(c));
