@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 mod cmd_obj;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod start;
 
 use std::{env, fs, path::Path, process::ExitCode};
 
-fn check(path: &Path) -> Result<(), String> {
+fn config(path: &Path) -> Result<qtile_config::Config, String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    qtile_config::parse(&text).map(|_| ())
+    qtile_config::parse(&text)
 }
 
 fn main() -> ExitCode {
@@ -14,9 +16,21 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [cmd, flag, file] if cmd == "check" && flag == "--config" => {
             let path = Path::new(file);
-            match check(path) {
-                Ok(()) => return ExitCode::SUCCESS,
+            match config(path) {
+                Ok(_) => return ExitCode::SUCCESS,
                 Err(error) => eprintln!("{}: {error}", path.display()),
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        [cmd, backend, mode, flag, file]
+            if cmd == "start"
+                && backend == "--backend"
+                && mode == "headless"
+                && flag == "--config" =>
+        {
+            match start::headless(Path::new(file)) {
+                Ok(()) => return ExitCode::SUCCESS,
+                Err(error) => eprintln!("start: {error}"),
             }
         }
         [cmd, socket, path, object, root, function, name]
@@ -31,7 +45,11 @@ fn main() -> ExitCode {
                 Err(error) => eprintln!("cmd-obj: {error}"),
             }
         }
-        _ => eprintln!("usage: qtile-rs check --config FILE | cmd-obj -s PATH -o root -f NAME"),
+        _ => {
+            eprintln!("usage: qtile-rs check --config FILE | cmd-obj -s PATH -o root -f NAME");
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            eprintln!("       qtile-rs start --backend headless --config FILE");
+        }
     }
     ExitCode::from(2)
 }

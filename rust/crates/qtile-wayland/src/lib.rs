@@ -3,6 +3,8 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("qtile-wayland requires Linux");
 
+pub mod display;
+
 use qtile_core::OutputSize;
 use smithay::backend::{
     allocator::Fourcc,

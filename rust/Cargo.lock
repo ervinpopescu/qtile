@@ -146,6 +146,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43b32313e937c8721c9d17ee9bf60699a6402b4b7c2cb6ac1bee0ffcaa4b4e5e"
 dependencies = [
  "bitflags 2.13.2",
+ "nix",
  "polling",
  "rustix 1.1.7",
  "tracing",
@@ -687,6 +688,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1086,6 +1099,7 @@ version = "0.0.0"
 dependencies = [
  "qtile-config",
  "qtile-ipc",
+ "qtile-wayland",
  "serde_json",
  "tempfile",
 ]
@@ -1132,7 +1146,9 @@ dependencies = [
 name = "qtile-wayland"
 version = "0.0.0"
 dependencies = [
+ "calloop 0.14.5",
  "qtile-core",
+ "rustix 1.1.7",
  "smithay",
 ]
 

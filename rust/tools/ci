@@ -82,16 +82,17 @@ PY
 
 case "${1:-}" in
     portable)
+        # Exclude the Linux CLI backend, including when this job runs on Linux.
         for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
-            graph=$(cargo tree --locked --target "$target" --prefix none --format '{p}')
+            graph=$(cargo tree --locked --no-default-features --target "$target" --prefix none --format '{p}')
             if grep -Eq '^(smithay|qtile-wayland) ' <<<"$graph"; then
                 echo "Linux renderer in portable graph for $target" >&2
                 exit 1
             fi
         done
-        cargo build --locked
-        cargo test --locked
-        cargo clippy --locked --all-targets -- -D warnings
+        cargo build --locked --no-default-features
+        cargo test --locked --no-default-features
+        cargo clippy --locked --no-default-features --all-targets -- -D warnings
         ;;
     linux)
         cargo fmt --all -- --check
