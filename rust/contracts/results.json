@@ -862,8 +862,8 @@
     },
     "command:layout.Max.down": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/max.py:58"
     },
     "command:layout.Max.eval": {
@@ -892,20 +892,20 @@
     },
     "command:layout.Max.next": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/max.py:58"
     },
     "command:layout.Max.previous": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/max.py:54"
     },
     "command:layout.Max.up": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/max.py:54"
     },
     "command:layout.MonadTall.commands": {
@@ -7690,8 +7690,8 @@
     },
     "layout:Max": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/max.py:7"
     },
     "layout:MonadTall": {
@@ -14362,26 +14362,26 @@
     },
     "test/layouts/test_max.py::test_max_remove[1-wayland-MaxConfig]": {
       "suite": "behavior",
-      "status": "open",
-      "reason": "Recorded, not replayed; assert_z_stack checks X11 only",
+      "status": "passed",
+      "reason": "Wayland replay; assert_z_stack checks X11 only",
       "source": "test/layouts/test_max.py:118"
     },
     "test/layouts/test_max.py::test_max_remove[1-wayland-MaxLayeredConfig]": {
       "suite": "behavior",
-      "status": "open",
-      "reason": "Recorded, not replayed; assert_z_stack checks X11 only",
+      "status": "passed",
+      "reason": "Wayland replay; assert_z_stack checks X11 only",
       "source": "test/layouts/test_max.py:118"
     },
     "test/layouts/test_max.py::test_max_simple[1-wayland-MaxConfig]": {
       "suite": "behavior",
-      "status": "open",
-      "reason": "Recorded, not replayed; assert_z_stack checks X11 only",
+      "status": "passed",
+      "reason": "Wayland replay; assert_z_stack checks X11 only",
       "source": "test/layouts/test_max.py:60"
     },
     "test/layouts/test_max.py::test_max_updown[1-wayland-MaxConfig]": {
       "suite": "behavior",
-      "status": "open",
-      "reason": "Recorded, not replayed; assert_z_stack checks X11 only",
+      "status": "passed",
+      "reason": "Wayland replay; assert_z_stack checks X11 only",
       "source": "test/layouts/test_max.py:80"
     },
     "test/layouts/test_max.py::test_max_window_focus_cycle[1-wayland-MaxConfig]": {

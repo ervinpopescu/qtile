@@ -1,0 +1,6 @@
+{"do":["open_window","one"]}
+{"do":["open_window","two"]}
+{"do":["open_window","three"]}
+{"do":["layout","next"]}
+{"do":["layout","previous"]}
+{"do":["kill_window",3]}

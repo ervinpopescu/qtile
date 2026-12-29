@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod drive;
+mod replay;
 mod report;
 mod surface;
 
@@ -20,9 +21,12 @@ fn main() -> Result<()> {
         }
         [cmd, rest @ ..] if cmd == "report" => return report::run(rest),
         [cmd, path] if cmd == "drive" => return drive::run(path),
+        [cmd, flag, layout] if cmd == "replay" && flag == "--layout" && layout == "max" => {
+            return replay::run();
+        }
         _ => {
             return Err(
-                "usage: qtile-parity dump | compare --actual FILE | report MODE | drive FILE"
+                "usage: qtile-parity dump | compare --actual FILE | report MODE | drive FILE | replay --layout max"
                     .into(),
             );
         }

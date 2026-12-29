@@ -95,6 +95,14 @@ pub struct Outcome {
 
 pub fn dump() -> Result<Contract<Descriptor>> {
     let mut contract = Contract::new();
+    contract.items.insert("layout:Max".into(), Map::new());
+    for (name, _) in qtile_core::layout::MAX_COMMANDS {
+        let args = serde_json::json!({"arguments":[],"async":false,"returns":null});
+        contract.items.insert(
+            format!("command:layout.Max.{name}"),
+            serde_json::from_value(args)?,
+        );
+    }
     for (owner, defaults) in [
         (
             "max.Max",
