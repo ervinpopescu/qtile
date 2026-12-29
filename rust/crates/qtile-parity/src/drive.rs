@@ -1,4 +1,5 @@
 use crate::surface::Result;
+use qtile_config::{Config, Layout};
 use qtile_core::{Core, Effect, Event, OutputSize, WindowId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,25 +22,49 @@ pub fn command(core: &Core, target: &str, name: &str) -> Result<Event> {
     .ok_or_else(|| format!("unknown command: {target}.{name}").into())
 }
 
+pub fn configured(cfg: &Config, size: OutputSize) -> Result<Core> {
+    let groups = cfg.groups.iter().map(|g| {
+        let layouts = cfg.layouts.iter().map(Layout::build).collect();
+        (g.name.clone(), layouts, g.layout_index)
+    });
+    Core::with_groups(size, groups).ok_or_else(|| "invalid groups".into())
+}
+
 fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec<Effect>> {
     let Step::Do((name, arg)): Step<(String, Value)> = serde_json::from_str(line)?;
     if name == "configure" {
         let size = initial.ok_or("configure must be first")?;
-        let list: Vec<qtile_config::Layout> = match arg {
+        if let Value::String(text) = arg {
+            let cfg = qtile_config::parse(&text)?;
+            let size = match cfg.screens.as_slice() {
+                [] => size,
+                [screen] => *screen,
+                _ => return Err("expected one screen".into()),
+            };
+            *core = configured(&cfg, size)?;
+            return Ok(vec![]);
+        }
+        let list: Vec<Layout> = match arg {
             Value::Array(_) => serde_json::from_value(arg)?,
             _ => vec![serde_json::from_value(arg)?],
         };
-        *core = Core::with_layouts(
-            size,
-            list.iter().map(qtile_config::Layout::build).collect(),
-            0,
-        )
-        .ok_or("empty layout list")?;
+        *core = Core::with_layouts(size, list.iter().map(Layout::build).collect(), 0)
+            .ok_or("empty layout list")?;
         return Ok(Vec::new());
     }
     match (name.as_str(), arg) {
         ("open_window", Value::String(title)) => Ok(Event::Map(title)),
         (target @ ("layout" | "root"), Value::String(name)) => command(core, target, &name),
+        ("window.togroup", args @ Value::Object(_)) => {
+            Ok(core.togroup(serde_json::from_value(args)?)?)
+        }
+        (path, args @ Value::Object(_)) => {
+            let group = path
+                .strip_prefix("group[")
+                .and_then(|s| s.strip_suffix("].toscreen"))
+                .ok_or("invalid selector")?;
+            Ok(core.toscreen(group, serde_json::from_value(args)?)?)
+        }
         ("focus_window" | "kill_window", value) => {
             let id = WindowId(
                 value
@@ -152,6 +177,26 @@ mod tests {
     }
 
     #[test]
+    fn moving_and_closing_off_screen_keeps_the_active_client() -> Result<()> {
+        let input = include_bytes!("../../../fixtures/groups.jsonl");
+        let mut output = Vec::new();
+        drive("groups", input.as_slice(), &mut output)?;
+        let line = output.as_slice().lines().last().ok_or("no frame")??;
+        let last: Value = serde_json::from_str(&line)?;
+        for (key, expected) in [
+            ("/state/focus", serde_json::json!(1)),
+            ("/state/groups/1/members", serde_json::json!([])),
+            ("/state/groups/1/layout_index", serde_json::json!(1)),
+            ("/state/groups/0/layout_index", serde_json::json!(0)),
+            ("/effects", serde_json::json!([])),
+        ] {
+            assert_eq!(last.pointer(key), Some(&expected), "{key}");
+        }
+        assert!(last.pointer("/state/windows/2").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn accepts_only_actions_not_expected_state() {
         for line in [
             r#"{"state":{"focus":1}}"#,
@@ -159,6 +204,10 @@ mod tests {
             r#"{"do":["focus_window","one"]}"#,
             r#"{"do":["kill_window",1,2]}"#,
             r#"{"do":["other",1]}"#,
+            r#"{"do":["group[bad].toscreen",{}]}"#,
+            r#"{"do":["group[a].toscreen",{"screen":1}]}"#,
+            r#"{"do":["group[a].toscreen",{"toggel":true}]}"#,
+            r#"{"do":["window.togroup",{}]}"#,
             r#"{"do":["configure",{"type":"columns","num_columns":0}]}"#,
             r#"{"do":["open_window","one"]}
 {"do":["configure",{"type":"columns"}]}"#,

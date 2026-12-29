@@ -400,8 +400,8 @@
     },
     "command:group.toscreen": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/group.py:363"
     },
     "command:group.unminimize_all": {
@@ -7186,8 +7186,8 @@
     },
     "command:window.togroup": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/window.py:589"
     },
     "command:window.toscreen": {

@@ -53,7 +53,10 @@ fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> 
         .get("items")
         .and_then(Value::as_object)
         .ok_or("missing defaults")?;
-    assert_eq!(defaults.len(), 22);
+    assert_eq!(defaults.len(), 24);
+    for cmd in ["group.toscreen", "window.togroup"] {
+        assert!(defaults.contains_key(&format!("command:{cmd}")));
+    }
     assert!(defaults.contains_key("command:layout.Columns.swap_column_left"));
     assert!(defaults.contains_key("layout:Columns"));
     for cmd in ["up", "down", "previous", "next"] {

@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
+pub mod command;
 pub mod layout;
 mod state;
-pub use state::{Core, Effect, Event, GroupId, ScreenId, WindowId};
+pub use state::{Core, Effect, Event, Group, GroupId, ScreenId, WindowId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct OutputSize {
