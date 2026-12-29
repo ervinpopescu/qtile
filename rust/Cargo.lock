@@ -1085,6 +1085,7 @@ name = "qtile"
 version = "0.0.0"
 dependencies = [
  "qtile-config",
+ "qtile-ipc",
  "serde_json",
  "tempfile",
 ]
@@ -1104,6 +1105,15 @@ version = "0.0.0"
 dependencies = [
  "proptest",
  "serde",
+]
+
+[[package]]
+name = "qtile-ipc"
+version = "0.0.0"
+dependencies = [
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
