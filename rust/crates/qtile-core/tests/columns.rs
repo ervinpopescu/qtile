@@ -37,7 +37,10 @@ fn round_offsets_and_extents_separately() -> Result {
     for _ in 0..4 {
         core.handle(Event::Map("same".into()));
     }
-    assert_eq!(core.layout().clients(), [1, 4, 3, 2].map(WindowId));
+    assert_eq!(
+        core.layout().ok_or("layout")?.clients(),
+        [1, 4, 3, 2].map(WindowId)
+    );
     let (p, _) = core.placement(WindowId(2)).ok_or("last row")?;
     assert_eq!((p.x, p.y), (401, 401));
     assert_eq!(p.size.dimensions(), (393, 192));
@@ -50,14 +53,70 @@ fn focus_sets_the_insertion_row_and_tiny_cells_stay_positive() -> Result {
     for _ in 0..4 {
         core.handle(Event::Map("same".into()));
     }
-    assert_eq!(core.layout().clients(), [1, 2, 4, 3].map(WindowId));
+    assert_eq!(
+        core.layout().ok_or("layout")?.clients(),
+        [1, 2, 4, 3].map(WindowId)
+    );
     core.handle(Event::Focus(WindowId(3)));
     core.handle(Event::Map("same".into()));
-    assert_eq!(core.layout().clients(), [1, 2, 4, 5, 3].map(WindowId));
+    assert_eq!(
+        core.layout().ok_or("layout")?.clients(),
+        [1, 2, 4, 5, 3].map(WindowId)
+    );
     for id in core.members() {
         let (p, visible) = core.placement(*id).ok_or("placement")?;
         assert!(visible);
         assert_eq!((p.x, p.y, p.border, p.size.dimensions()), (0, 0, 0, (1, 1)));
     }
+    Ok(())
+}
+
+#[test]
+fn stacked_rows_wrap_and_travel_with_the_column() -> Result {
+    let mut core = columns(800, 600, 3, 0)?;
+    for event in [Event::Up, Event::Right, Event::SwapColumnLeft] {
+        assert!(core.handle(event).is_empty());
+    }
+    for _ in 0..4 {
+        core.handle(Event::Map("same".into()));
+    }
+    let [a, b, c, d] = [1, 2, 3, 4].map(WindowId);
+    core.handle(Event::SwapColumnRight);
+    assert_eq!(core.layout().ok_or("layout")?.clients(), [d, c, b, a]);
+    assert_eq!(core.focus(), Some(d));
+    core.handle(Event::ToggleSplit);
+    assert!(!core.placement(c).ok_or("stack")?.1);
+    let effects = core.handle(Event::Up);
+    let (p, visible) = core.placement(c).ok_or("top")?;
+    assert!(visible && p.size.dimensions().1 == 592);
+    assert_eq!(
+        effects,
+        [Effect::Hide(d), Effect::Show(c, p), Effect::Focus(Some(c))]
+    );
+    for (event, id) in [(Event::Left, a), (Event::Right, c), (Event::Down, d)] {
+        core.handle(event);
+        assert_eq!(core.focus(), Some(id));
+    }
+    core.handle(Event::Remove(a));
+    core.handle(Event::Remove(b));
+    assert_eq!(
+        core.placement(d).ok_or("single")?.0.size.dimensions(),
+        (800, 600)
+    );
+    core.handle(Event::ToggleSplit);
+    assert!(core.placement(c).ok_or("split")?.1);
+    Ok(())
+}
+
+#[test]
+fn switching_to_layered_max_raises_even_without_a_geometry_change() -> Result {
+    let size = OutputSize::new(1, 1).ok_or("size")?;
+    let layouts = vec![Layout::max(false, 0, [0; 4]), Layout::max(false, 1, [0; 4])];
+    let mut core = Core::with_layouts(size, layouts, 0).ok_or("layouts")?;
+    for _ in 0..2 {
+        core.handle(Event::Map("same".into()));
+    }
+    assert_eq!(core.handle(Event::PrevLayout), [Effect::Raise(WindowId(2))]);
+    assert_eq!(core.layout_index(), 1);
     Ok(())
 }

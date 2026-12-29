@@ -97,10 +97,15 @@ pub fn dump() -> Result<Contract<Descriptor>> {
     let mut contract = Contract::new();
     contract.items.insert("layout:Max".into(), Map::new());
     contract.items.insert("layout:Columns".into(), Map::new());
-    for (name, _) in qtile_core::layout::MAX_COMMANDS {
+    use qtile_core::layout::{COLUMNS_COMMANDS, MAX_COMMANDS};
+    for (layout, name) in MAX_COMMANDS
+        .map(|(name, _)| ("Max", name))
+        .into_iter()
+        .chain(COLUMNS_COMMANDS.map(|(name, _)| ("Columns", name)))
+    {
         let args = serde_json::json!({"arguments":[],"async":false,"returns":null});
         contract.items.insert(
-            format!("command:layout.Max.{name}"),
+            format!("command:layout.{layout}.{name}"),
             serde_json::from_value(args)?,
         );
     }

@@ -21,12 +21,12 @@ fn main() -> Result<()> {
         }
         [cmd, rest @ ..] if cmd == "report" => return report::run(rest),
         [cmd, path] if cmd == "drive" => return drive::run(path),
-        [cmd, flag, layout] if cmd == "replay" && flag == "--layout" && layout == "max" => {
-            return replay::run();
+        [cmd, flag, layout] if cmd == "replay" && flag == "--layout" => {
+            return replay::run(layout);
         }
         _ => {
             return Err(
-                "usage: qtile-parity dump | compare --actual FILE | report MODE | drive FILE | replay --layout max"
+                "usage: qtile-parity dump | compare --actual FILE | report MODE | drive FILE | replay --layout max|columns"
                     .into(),
             );
         }

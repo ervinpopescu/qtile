@@ -580,8 +580,8 @@
     },
     "command:layout.Columns.down": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:422"
     },
     "command:layout.Columns.eval": {
@@ -634,8 +634,8 @@
     },
     "command:layout.Columns.left": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:386"
     },
     "command:layout.Columns.next": {
@@ -664,8 +664,8 @@
     },
     "command:layout.Columns.right": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:396"
     },
     "command:layout.Columns.shuffle_down": {
@@ -694,26 +694,26 @@
     },
     "command:layout.Columns.swap_column_left": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:595"
     },
     "command:layout.Columns.swap_column_right": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:601"
     },
     "command:layout.Columns.toggle_split": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:381"
     },
     "command:layout.Columns.up": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:411"
     },
     "command:layout.Floating.commands": {
@@ -13084,8 +13084,8 @@
     },
     "test/layouts/test_columns.py::test_columns_margins_single[1-wayland-ColumnsConfig]": {
       "suite": "behavior",
-      "status": "open",
-      "reason": "Recorded, not replayed",
+      "status": "passed",
+      "reason": "Wayland replay; ",
       "source": "test/layouts/test_columns.py:152"
     },
     "test/layouts/test_columns.py::test_columns_single_border_disabled[1-wayland-ColumnsSingleBorderDisabledConfig]": {
@@ -13108,8 +13108,8 @@
     },
     "test/layouts/test_columns.py::test_columns_swap_column_left[1-wayland-ColumnsConfig]": {
       "suite": "behavior",
-      "status": "open",
-      "reason": "Recorded, not replayed",
+      "status": "passed",
+      "reason": "Wayland replay; ",
       "source": "test/layouts/test_columns.py:85"
     },
     "test/layouts/test_columns.py::test_columns_swap_column_right[1-wayland-ColumnsConfig]": {

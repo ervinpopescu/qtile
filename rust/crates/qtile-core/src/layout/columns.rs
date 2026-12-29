@@ -1,13 +1,24 @@
-use super::{Layout, OutputSize, Placement, WindowId};
+use super::{Arrangement, Layout, OutputSize, Placement, WindowId, cycle};
+use crate::Event;
 use serde::Serialize;
 use std::num::NonZeroU32;
 
+pub const COLUMNS_COMMANDS: [(&str, Event); 7] = [
+    ("up", Event::Up),
+    ("down", Event::Down),
+    ("left", Event::Left),
+    ("right", Event::Right),
+    ("toggle_split", Event::ToggleSplit),
+    ("swap_column_left", Event::SwapColumnLeft),
+    ("swap_column_right", Event::SwapColumnRight),
+];
+
 #[derive(Serialize)]
-struct Column {
-    clients: Vec<WindowId>,
-    heights: Vec<u32>,
-    current: usize,
-    split: bool,
+pub struct Column {
+    pub clients: Vec<WindowId>,
+    pub heights: Vec<u32>,
+    pub current: usize,
+    pub split: bool,
 }
 
 impl Column {
@@ -60,6 +71,35 @@ fn cell(length: i32, before: u128, weight: u128, total: u128) -> (i32, i32) {
 }
 
 impl Columns {
+    pub fn snapshot(&self) -> (usize, &[Column]) {
+        (self.current, &self.columns)
+    }
+
+    pub(super) fn navigate(&mut self, event: Event) -> Option<WindowId> {
+        let col = self.columns.get_mut(self.current)?;
+        let back = matches!(event, Event::Up | Event::Left | Event::SwapColumnLeft);
+        match event {
+            Event::Up | Event::Down if !col.clients.is_empty() => {
+                let row = cycle(col.current, col.clients.len(), back);
+                return col.clients.get(row).copied();
+            }
+            Event::Left | Event::Right => {
+                let next = self
+                    .columns
+                    .get(cycle(self.current, self.columns.len(), back))?;
+                return next.clients.get(next.current).copied();
+            }
+            Event::SwapColumnLeft | Event::SwapColumnRight => {
+                let to = cycle(self.current, self.columns.len(), back);
+                self.columns.swap(self.current, to);
+                self.current = to;
+            }
+            Event::ToggleSplit => col.split = !col.split,
+            _ => (),
+        }
+        None
+    }
+
     pub(super) fn clients(&self) -> Vec<WindowId> {
         self.columns
             .iter()
@@ -67,7 +107,7 @@ impl Columns {
             .collect()
     }
 
-    pub(crate) fn add(&mut self, id: WindowId) {
+    pub(super) fn add(&mut self, id: WindowId) {
         let active = self.columns.get(self.current);
         if self.columns.len() < self.num_columns.get() as usize
             && active.is_some_and(|col| !col.clients.is_empty())
@@ -81,7 +121,7 @@ impl Columns {
         }
     }
 
-    pub(crate) fn focus(&mut self, id: WindowId) {
+    pub(super) fn focus(&mut self, id: WindowId) {
         for (i, col) in self.columns.iter_mut().enumerate() {
             if let Some(row) = col.clients.iter().position(|&w| w == id) {
                 self.current = i;
@@ -91,7 +131,7 @@ impl Columns {
         }
     }
 
-    pub(crate) fn remove(&mut self, id: WindowId) -> Option<WindowId> {
+    pub(super) fn remove(&mut self, id: WindowId) -> Option<WindowId> {
         let i = self.columns.iter().position(|c| c.clients.contains(&id))?;
         let col = self.columns.get_mut(i)?;
         let row = col.clients.iter().position(|&w| w == id)?;
@@ -110,16 +150,24 @@ impl Columns {
         active.clients.get(active.current).copied()
     }
 
-    pub(crate) fn arrange(&self, size: OutputSize, mut place: impl FnMut(WindowId, Placement)) {
+    pub(super) fn arrange(&self, size: OutputSize, plan: &mut Arrangement) {
         let count = self.columns.len();
         for (i, col) in self.columns.iter().enumerate() {
-            let single = count == 1 && col.clients.len() == 1;
+            let single = count == 1 && (col.clients.len() == 1 || !col.split);
             let (border, margin) = if single {
                 (self.single_border, self.single_margin)
             } else {
                 (self.border, self.margin)
             };
             let (x, width) = cell(size.width, i as u128, 1, count as u128);
+            if !col.split {
+                if let Some(&id) = col.clients.get(col.current) {
+                    let mut p = Placement::inset(OutputSize { width, ..size }, border, margin);
+                    p.x += x;
+                    plan.visible.insert(id, p);
+                }
+                continue;
+            }
             let total = col.heights.iter().copied().map(u128::from).sum();
             let mut before = 0;
             for (&id, &weight) in col.clients.iter().zip(&col.heights) {
@@ -128,7 +176,7 @@ impl Columns {
                 let mut p = Placement::inset(OutputSize { width, height }, border, margin);
                 p.x += x;
                 p.y += y;
-                place(id, p);
+                plan.visible.insert(id, p);
             }
         }
     }
