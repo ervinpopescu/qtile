@@ -7,10 +7,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from build_cli import build_cli
 from normalize import encode, normalize
 from surface import compare as compare_contract
 
@@ -40,9 +42,64 @@ def check_results(suite, expected=PILOT):
     return nodes
 
 
+def run_container(command, mode, out):
+    if mode != "ipc":
+        subprocess.run(command, check=True, timeout=540)
+        return
+    # The fixture announces its private socket only after the manager is ready.
+    binary = build_cli()
+    cid = out / "container.id"
+    command = [*command[:2], "--cidfile", str(cid), *command[2:]]
+    with subprocess.Popen(command) as child:
+        try:
+            deadline = time.monotonic() + 180
+            while not (out / "ready").exists():
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    raise ValueError("IPC fixture did not start")
+                time.sleep(0.05)
+            if not (out / "ipc").is_socket():
+                raise ValueError("missing private fixture socket")
+            for name, code, text in [
+                ("status", 0, "OK"),
+                ("unknown_command", 1, "No such command"),
+            ]:
+                result = subprocess.run(
+                    [binary, "cmd-obj", "-s", "ipc", "-o", "root", "-f", name],
+                    cwd=out,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                reply = result.stderr if code else result.stdout
+                if result.returncode != code or reply.strip() != text:
+                    raise ValueError(f"unexpected IPC reply: {result}")
+                print(f"{name}: {code} {text}", flush=True)
+            (out / "done").touch()
+            if child.wait(timeout=60):
+                raise ValueError("IPC fixture failed")
+        finally:
+            if child.poll() is None:
+                try:
+                    container = cid.read_text().strip() if cid.is_file() else ""
+                    if container:
+                        subprocess.run(
+                            ["docker", "stop", "-t", "3", container],
+                            timeout=15,
+                            check=False,
+                        )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+
+
 def pilot(mode):
     cases = (
-        [node for node in PILOT if "::test_max_updown[" in node] if mode == "record" else PILOT
+        [node for node in PILOT if "::test_max_updown[" in node]
+        if mode in {"record", "ipc"}
+        else PILOT
     )
     scratch = TOOLS.parent / "tmp"
     scratch.mkdir(exist_ok=True)
@@ -77,7 +134,7 @@ def pilot(mode):
         )
         (out / "source.txt").write_text(f"{BASE}\n{image}\n")
         names = dict.fromkeys(node.split("::")[1].split("[")[0] for node in cases)
-        subprocess.run(
+        run_container(
             [
                 "docker",
                 "run",
@@ -139,6 +196,10 @@ def pilot(mode):
                     done
                     exit 0
                 fi
+                if [[ $2 == ipc ]]; then
+                    export PYTHONPATH=/tools
+                    export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -p ipc_fixture"
+                fi
                 if [[ $2 == record ]]; then
                     export PYTHONPATH=/tools
                     export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -p record --record-dir=/out"
@@ -154,8 +215,8 @@ def pilot(mode):
                 mode,
                 *([BASE] if mode in {"declarations", "surface"} else cases),
             ],
-            check=True,
-            timeout=540,
+            mode,
+            out,
         )
     if mode in {"corpus", "declarations"}:
         return out
@@ -237,7 +298,7 @@ def twice(operation):
 if __name__ == "__main__":
     try:
         match sys.argv[1:]:
-            case ["pilot"] | ["record", "max-updown"]:
+            case ["pilot"] | ["ipc"] | ["record", "max-updown"]:
                 pilot(sys.argv[1])
             case ["declarations" | "surface", "--write" | "--check"]:
                 contracts(*sys.argv[1:])
@@ -245,7 +306,7 @@ if __name__ == "__main__":
                 twice(sys.argv[-1])
             case _:
                 sys.exit(
-                    "usage: reference pilot | record max-updown | twice | {behavior,declarations,surface} --write|--check"
+                    "usage: reference pilot | ipc | record max-updown | twice | {behavior,declarations,surface} --write|--check"
                 )
     except subprocess.CalledProcessError as error:
         sys.exit(f"{error.cmd[0]} exited {error.returncode}")

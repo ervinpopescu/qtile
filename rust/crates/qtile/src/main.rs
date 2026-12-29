@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod cmd_obj;
+
 use std::{env, fs, path::Path, process::ExitCode};
 
 fn check(path: &Path) -> Result<(), String> {
@@ -17,7 +19,19 @@ fn main() -> ExitCode {
                 Err(error) => eprintln!("{}: {error}", path.display()),
             }
         }
-        _ => eprintln!("usage: qtile-rs check --config FILE"),
+        [cmd, socket, path, object, root, function, name]
+            if cmd == "cmd-obj"
+                && socket == "-s"
+                && object == "-o"
+                && root == "root"
+                && function == "-f" =>
+        {
+            match cmd_obj::run(Path::new(path), name) {
+                Ok(code) => return code,
+                Err(error) => eprintln!("cmd-obj: {error}"),
+            }
+        }
+        _ => eprintln!("usage: qtile-rs check --config FILE | cmd-obj -s PATH -o root -f NAME"),
     }
     ExitCode::from(2)
 }

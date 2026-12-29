@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/qtile", "crates/qtile-config", "crates/qtile-core", "crates/qtile-parity", "crates/qtile-wayland"]
-default-members = ["crates/qtile", "crates/qtile-config", "crates/qtile-core", "crates/qtile-parity"]
+members = ["crates/qtile", "crates/qtile-config", "crates/qtile-core", "crates/qtile-ipc", "crates/qtile-parity", "crates/qtile-wayland"]
+default-members = ["crates/qtile", "crates/qtile-config", "crates/qtile-core", "crates/qtile-ipc", "crates/qtile-parity"]
 
 [workspace.package]
 edition = "2024"
