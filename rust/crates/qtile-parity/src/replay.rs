@@ -35,39 +35,38 @@ pub fn run(layout: &str) -> Result<()> {
 
 // The pilot maps 100x100 XDG test clients on one gapless output.
 fn snapshot(core: &Core, cfg: &Config) -> Result<Value> {
-    let group = &cfg.groups.first().ok_or("group")?.name;
+    let group = &core.active_group().ok_or("group")?.name;
     let (width, height) = cfg.screens.first().ok_or("screen")?.dimensions();
     let focus = core.focus().and_then(|id| core.title(id));
     let titles = |ids: &[WindowId]| ids.iter().map(|&id| core.title(id)).collect::<Vec<_>>();
     let mut windows = BTreeMap::new();
-    for &id in core.members() {
-        let name = core.title(id).ok_or("missing title")?;
-        let (p, visible) = core.placement(id).ok_or("missing mapped client")?;
-        let (w, h) = p.size.dimensions();
-        windows.insert(name, json!({"name":name,"group":group,"visible":visible,"x":p.x,"y":p.y,"width":w,"height":h,
-            "floating":false,"fullscreen":false,"maximized":false,"minimized":false,"opacity":1.0,
-            "float_info":{"height":100,"width":100,"x":p.x,"y":p.y},"shell":"XDG","wm_class":["TestWindow"]}));
-    }
-    let empty: Vec<_> = cfg.layouts.iter().map(Spec::build).collect();
     let mut groups = BTreeMap::new();
-    for g in &cfg.groups {
+    for g in core.groups() {
+        for &id in &g.members {
+            let name = core.title(id).ok_or("missing title")?;
+            if windows.contains_key(name) {
+                return Err("ambiguous window titles".into());
+            }
+            let (p, visible) = core.placement(id).ok_or("missing mapped client")?;
+            let (w, h) = p.size.dimensions();
+            windows.insert(name, json!({"name":name,"group":g.name,"visible":visible,"x":p.x,"y":p.y,"width":w,"height":h,
+                "floating":false,"fullscreen":false,"maximized":false,"minimized":false,"opacity":1.0,
+                "float_info":{"height":100,"width":100,"x":p.x,"y":p.y},"shell":"XDG","wm_class":["TestWindow"]}));
+        }
         let active = g.name == *group;
-        let ids = |list: &[WindowId]| if active { titles(list) } else { vec![] };
-        let (layouts, index) = if active {
-            (core.layouts(), core.layout_index())
-        } else {
-            (empty.as_slice(), g.layout_index)
-        };
-        let layouts: Vec<_> = layouts.iter().map(|l| {
-            let clients = ids(&l.clients());
+        let selected = g.focus_history.last();
+        let index = g.layout_index;
+        let layouts: Vec<_> = g.layouts.iter().map(|l| {
+            let ids = l.clients();
+            let clients = titles(&ids);
             match l {
                 Layout::Max(_) => {
-                    let current = clients.iter().position(|n| *n == focus).unwrap_or(0);
+                    let current = ids.iter().position(|id| Some(id) == selected).unwrap_or(0);
                     json!({"clients":clients,"current":current,"group":g.name,"name":"max"})
                 }
                 Layout::Columns(c) => {
                     let (current, cols) = c.snapshot();
-                    let columns: Vec<_> = cols.iter().map(|col| json!({"clients":ids(&col.clients),
+                    let columns: Vec<_> = cols.iter().map(|col| json!({"clients":titles(&col.clients),
                         "current":col.current,"heights":col.heights,"split":col.split})).collect();
                     json!({"clients":clients,"current":current,"group":g.name,"name":"columns","columns":columns})
                 }
@@ -77,11 +76,11 @@ fn snapshot(core: &Core, cfg: &Config) -> Result<Value> {
             .get(index)
             .and_then(|l| l.get("name"))
             .ok_or("layout")?;
-        let mut tiled = ids(core.members());
+        let mut tiled = titles(&g.members);
         tiled.sort();
         groups.insert(&g.name, json!({"name":g.name,"label":g.name,"layout":name,"layout_index":index,
-            "layouts":layouts,"windows":ids(core.members()),"tiled_windows":tiled,
-            "focus":focus.filter(|_|active),"focus_history":ids(core.focus_history()),"screen":active.then_some(0),
+            "layouts":layouts,"windows":titles(&g.members),"tiled_windows":tiled,
+            "focus":selected.and_then(|&id| core.title(id)),"focus_history":titles(&g.focus_history),"screen":active.then_some(0),
             "floating_info":{"name":"floating","clients":[]}}));
     }
     Ok(
@@ -128,9 +127,7 @@ pub fn verify(header: &Value, mut lines: std::str::Lines<'_>, steps: usize) -> R
     {
         return Err(format!("{node}: invalid pilot configuration or step count").into());
     }
-    let index = cfg.groups.first().ok_or("group")?.layout_index;
-    let layouts = cfg.layouts.iter().map(Spec::build).collect();
-    let mut core = Core::with_layouts(*size, layouts, index).ok_or("missing layout")?;
+    let mut core = drive::configured(&cfg, *size)?;
     for step in 1..=steps {
         let line = lines.next().ok_or("missing action")?;
         let drive::Step::Do(action) = serde_json::from_str::<drive::Step<Vec<Value>>>(line)?;
@@ -197,6 +194,35 @@ fn replays_each_columns_instance_and_checks_the_intermediate_swap() -> Result<()
     assert!(
         error.contains("step 5.state.groups.a.layouts[0]"),
         "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_preserves_hidden_windows_and_group_focus() -> Result<()> {
+    let cfg = qtile_config::parse(include_str!("../../../fixtures/slice.toml"))?;
+    let mut core = drive::configured(&cfg, *cfg.screens.first().ok_or("screen")?)?;
+    core.handle(Event::Map("one".into()));
+    core.handle(Event::Map("two".into()));
+    core.handle(core.toscreen("b", Default::default())?);
+    core.handle(Event::Map("three".into()));
+    let state = snapshot(&core, &cfg)?;
+    for (path, expected) in [
+        ("/windows/one/group", json!("a")),
+        ("/windows/two/group", json!("a")),
+        ("/windows/two/visible", json!(false)),
+        ("/windows/three/group", json!("b")),
+        ("/groups/a/focus", json!("two")),
+        ("/groups/a/layouts/0/current", json!(1)),
+        ("/groups/b/focus", json!("three")),
+        ("/focus", json!("three")),
+    ] {
+        assert_eq!(state.pointer(path), Some(&expected), "{path}");
+    }
+    core.handle(Event::Map("one".into()));
+    assert!(
+        snapshot(&core, &cfg).is_err(),
+        "ambiguous title across groups"
     );
     Ok(())
 }

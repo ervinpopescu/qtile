@@ -1,0 +1,8 @@
+{"do":["configure","group = [{name='a'}, {name='b'}]\nlayout = [{type='max'}, {type='columns'}]"]}
+{"do":["open_window","one"]}
+{"do":["open_window","two"]}
+{"do":["window.togroup",{"group_name":"b"}]}
+{"do":["group[b].toscreen",{}]}
+{"do":["root","next_layout"]}
+{"do":["group[a].toscreen",{}]}
+{"do":["kill_window",2]}

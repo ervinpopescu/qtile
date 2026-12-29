@@ -109,6 +109,29 @@ pub fn dump() -> Result<Contract<Descriptor>> {
             serde_json::from_value(args)?,
         );
     }
+    use qtile_core::command::{ToGroup, ToScreen};
+    let screen = ToScreen::default();
+    let group = ToGroup::default();
+    let arg = |name: &str, value: Value, annotation: Option<&str>| {
+        let mut field = Map::from_iter([
+            ("name".into(), name.into()),
+            ("default".into(), serde_json::json!({"value":value})),
+            ("kind".into(), "positional_or_keyword".into()),
+        ]);
+        if let Some(kind) = annotation {
+            field.insert("annotation".into(), kind.into());
+        }
+        field
+    };
+    contract.items.insert("command:group.toscreen".into(), serde_json::from_value(serde_json::json!({
+        "arguments":[arg("screen",screen.screen.into(),None), arg("toggle",screen.toggle.into(),None)],
+        "async":false,"returns":null
+    }))?);
+    contract.items.insert("command:window.togroup".into(), serde_json::from_value(serde_json::json!({
+        "arguments":[arg("group_name",group.group_name.into(),Some("str | None")),
+            arg("switch_group",group.switch_group.into(),Some("bool")),arg("toggle",group.toggle.into(),Some("bool"))],
+        "async":false,"returns":"None"
+    }))?);
     for (owner, defaults) in [
         (
             "max.Max",

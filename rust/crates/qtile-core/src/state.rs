@@ -16,6 +16,13 @@ pub enum Event {
     Map(String),
     Focus(WindowId),
     Remove(WindowId),
+    ToScreen(GroupId),
+    /// Move a window from the active group. Ignore stale or off-screen sources.
+    ToGroup {
+        window: WindowId,
+        group: GroupId,
+        switch_group: bool,
+    },
     Up,
     Down,
     Left,
@@ -46,17 +53,74 @@ struct Window {
 }
 
 #[derive(Default, Serialize)]
-struct Group {
-    layouts: Vec<Layout>,
-    layout_index: usize,
-    members: Vec<WindowId>,
-    focus_history: Vec<WindowId>,
+pub struct Group {
+    pub name: String,
+    pub layouts: Vec<Layout>,
+    pub layout_index: usize,
+    pub members: Vec<WindowId>,
+    pub focus_history: Vec<WindowId>,
+}
+
+impl Group {
+    fn new(name: String, layouts: Vec<Layout>, layout_index: usize) -> Self {
+        Self {
+            name,
+            layouts,
+            layout_index,
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, id: WindowId) {
+        let old = self.focus_history.last().copied();
+        for layout in &mut self.layouts {
+            layout.add(id, old);
+        }
+        self.members.push(id);
+        self.focus_history.push(id);
+    }
+
+    fn focus(&mut self, id: WindowId) {
+        self.focus_history.retain(|&w| w != id);
+        self.focus_history.push(id);
+        for layout in &mut self.layouts {
+            layout.focus(id);
+        }
+    }
+
+    fn remove(&mut self, id: WindowId) {
+        let focused = self.focus_history.last() == Some(&id);
+        self.members.retain(|&w| w != id);
+        self.focus_history.retain(|&w| w != id);
+        let mut fallback = None;
+        for (i, layout) in self.layouts.iter_mut().enumerate() {
+            if let Some(next) = layout.remove(id)
+                && i == self.layout_index
+                && focused
+            {
+                fallback = Some(next);
+            }
+        }
+        if let Some(next) = fallback {
+            self.focus(next);
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct Screen {
     group: GroupId,
+    previous: Option<GroupId>,
     size: OutputSize,
+}
+
+impl Screen {
+    fn select(&mut self, group: GroupId) {
+        if group != self.group {
+            self.previous = Some(self.group);
+            self.group = group;
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -95,30 +159,63 @@ impl Core {
     }
 
     pub fn with_layout(size: OutputSize, layout: Layout) -> Self {
-        Self::start(size, vec![layout], 0)
+        let group = Group::new("a".into(), vec![layout], 0);
+        Self::start(size, BTreeMap::from([(GroupId(0), group)]))
     }
 
     pub fn with_layouts(size: OutputSize, layouts: Vec<Layout>, index: usize) -> Option<Self> {
-        layouts.get(index)?;
-        Some(Self::start(size, layouts, index))
+        Self::with_groups(size, [("a".into(), layouts, index)])
     }
 
-    fn start(size: OutputSize, layouts: Vec<Layout>, layout_index: usize) -> Self {
-        let group = GroupId(0);
-        let state = Group {
-            layouts,
-            layout_index,
-            ..Group::default()
+    pub fn with_groups(
+        size: OutputSize,
+        specs: impl IntoIterator<Item = (String, Vec<Layout>, usize)>,
+    ) -> Option<Self> {
+        let mut groups = BTreeMap::new();
+        let mut names = std::collections::BTreeSet::new();
+        for (i, (name, layouts, layout_index)) in specs.into_iter().enumerate() {
+            layouts.get(layout_index)?;
+            if name.trim().is_empty() || !names.insert(name.clone()) {
+                return None;
+            }
+            let id = GroupId(u32::try_from(i).ok()?);
+            groups.insert(id, Group::new(name, layouts, layout_index));
+        }
+        (!groups.is_empty()).then(|| Self::start(size, groups))
+    }
+
+    fn start(size: OutputSize, groups: BTreeMap<GroupId, Group>) -> Self {
+        let screen = Screen {
+            group: GroupId(0),
+            previous: None,
+            size,
         };
         Self {
             last_id: 0,
-            screens: BTreeMap::from([(ScreenId(0), Screen { group, size })]),
-            groups: BTreeMap::from([(group, state)]),
+            screens: BTreeMap::from([(ScreenId(0), screen)]),
+            groups,
             windows: BTreeMap::new(),
         }
     }
 
-    fn active_group(&self) -> Option<&Group> {
+    pub(crate) fn target(&self, name: Option<&str>, toggle: bool) -> Result<GroupId, &'static str> {
+        let screen = self.screens.get(&ScreenId(0)).ok_or("no screen")?;
+        let mut id = screen.group;
+        if let Some(name) = name {
+            let found = self.groups.iter().find(|(_, g)| g.name == name);
+            id = *found.ok_or("unknown group")?.0;
+        }
+        if toggle && id == screen.group {
+            return Ok(screen.previous.unwrap_or(id));
+        }
+        Ok(id)
+    }
+
+    pub fn groups(&self) -> impl Iterator<Item = &Group> {
+        self.groups.values()
+    }
+
+    pub fn active_group(&self) -> Option<&Group> {
         let screen = self.screens.get(&ScreenId(0))?;
         self.groups.get(&screen.group)
     }
@@ -141,14 +238,19 @@ impl Core {
     /// A successful map reports the new ID in `Effect::Show`.
     /// Late events for removed windows have no effect. Never reuse a retired ID.
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
-        let Some(screen) = self.screens.get(&ScreenId(0)) else {
+        let Some(screen) = self.screens.get_mut(&ScreenId(0)) else {
             return vec![];
         };
+        if let Event::ToScreen(id) | Event::ToGroup { group: id, .. } = event
+            && !self.groups.contains_key(&id)
+        {
+            return vec![];
+        }
         let Some(group) = self.groups.get_mut(&screen.group) else {
             return vec![];
         };
         let old = group.focus_history.last().copied();
-        let previous_layout = group.layout_index;
+        let previous_layout = (screen.group, group.layout_index);
         match event {
             Event::NextLayout | Event::PrevLayout => {
                 group.layout_index = crate::layout::cycle(
@@ -163,9 +265,7 @@ impl Core {
                 };
                 self.last_id = next;
                 let id = WindowId(next);
-                for layout in &mut group.layouts {
-                    layout.add(id, old);
-                }
+                group.add(id);
                 self.windows.insert(
                     id,
                     Window {
@@ -175,30 +275,43 @@ impl Core {
                         placement: None,
                     },
                 );
-                group.members.push(id);
-                group.focus_history.push(id);
             }
             Event::Focus(id) => {
-                if Some(id) == old || !self.windows.contains_key(&id) {
+                if Some(id) == old || !group.members.contains(&id) {
                     return vec![];
                 }
-                group.focus_history.retain(|&w| w != id);
-                group.focus_history.push(id);
+                group.focus(id);
             }
             Event::Remove(id) => {
-                if self.windows.remove(&id).is_none() {
+                let Some(win) = self.windows.remove(&id) else {
+                    return vec![];
+                };
+                if let Some(owner) = self.groups.get_mut(&win.group) {
+                    owner.remove(id);
+                }
+                if win.group != screen.group {
                     return vec![];
                 }
-                group.members.retain(|&w| w != id);
-                group.focus_history.retain(|&w| w != id);
-                for (i, layout) in group.layouts.iter_mut().enumerate() {
-                    if let Some(next) = layout.remove(id)
-                        && i == group.layout_index
-                        && old == Some(id)
-                    {
-                        group.focus_history.retain(|&w| w != next);
-                        group.focus_history.push(next);
-                    }
+            }
+            Event::ToScreen(id) => screen.select(id),
+            Event::ToGroup {
+                window,
+                group: target,
+                switch_group,
+            } => {
+                let Some(win) = self.windows.get_mut(&window) else {
+                    return vec![];
+                };
+                if win.group == target || win.group != screen.group {
+                    return vec![];
+                }
+                group.remove(window);
+                if let Some(dest) = self.groups.get_mut(&target) {
+                    dest.add(window);
+                }
+                win.group = target;
+                if switch_group {
+                    screen.select(target);
                 }
             }
             command => {
@@ -211,12 +324,10 @@ impl Core {
                 }
             }
         }
+        let Some(group) = self.groups.get(&screen.group) else {
+            return vec![];
+        };
         let new = group.focus_history.last().copied();
-        if let Some(id) = new.filter(|_| old != new) {
-            for layout in &mut group.layouts {
-                layout.focus(id);
-            }
-        }
         let Some(layout) = group.layouts.get(group.layout_index) else {
             return vec![];
         };
@@ -241,7 +352,7 @@ impl Core {
             }
         }
         if let Some(id) = plan.raise
-            && (old != new || group.layout_index != previous_layout)
+            && (old != new || (screen.group, group.layout_index) != previous_layout)
         {
             effects.push(Effect::Raise(id));
         }
@@ -321,11 +432,17 @@ mod tests {
     proptest! {
         #[test]
         fn membership_focus_and_visible_effects_agree(
-            actions in prop::collection::vec((0..3u8, 0..32u64), 1..100),
+            actions in prop::collection::vec((0..8u8, 0..32u64), 1..100),
             w in 1..4096i32, h in 1..4096i32,
         ) {
             let size = OutputSize::new(w, h).ok_or(TestCaseError::fail("size"))?;
-            let mut core = Core::new(size);
+            let count = std::num::NonZeroU32::new(2).ok_or(TestCaseError::fail("columns"))?;
+            let groups = ["a", "b"].map(|name| (name.into(), vec![
+                Layout::max(true, 0, [0; 4]),
+                Layout::columns(count, 2, 0, [0; 4], [0; 4]),
+                Layout::max(false, 0, [0; 4]),
+            ], 0));
+            let mut core = Core::with_groups(size, groups).ok_or(TestCaseError::fail("groups"))?;
             let mut visible = BTreeSet::new();
             let mut focused = None;
             for (op, id) in actions {
@@ -333,6 +450,14 @@ mod tests {
                 let event = match op {
                     0 => Event::Map("same".into()),
                     1 => Event::Focus(id),
+                    2 => Event::ToScreen(GroupId((id.0 % 2) as u32)),
+                    3 | 4 => Event::ToGroup {
+                        window: core.focus().unwrap_or(id),
+                        group: GroupId((id.0 % 2) as u32),
+                        switch_group: op == 4,
+                    },
+                    5 => Event::NextLayout,
+                    6 => Event::PrevLayout,
                     _ => {
                         visible.remove(&id);
                         Event::Remove(id)
@@ -341,17 +466,27 @@ mod tests {
                 for effect in core.handle(event) {
                     match effect {
                         Effect::Hide(id) => prop_assert!(visible.remove(&id)),
-                        Effect::Show(id, placement) => {
-                            let (width, height) = placement.size.dimensions();
+                        Effect::Show(id, p) | Effect::Place(id, p) => {
+                            let (width, height) = p.size.dimensions();
                             prop_assert!(width > 0 && height > 0);
-                            prop_assert!(visible.insert(id));
+                            prop_assert_eq!(visible.insert(id), matches!(effect, Effect::Show(..)));
+                            prop_assert_eq!(core.placement(id), Some((p, true)));
                         }
-                        Effect::Raise(_) | Effect::Place(..) => return Err(TestCaseError::fail("unexpected Max effect")),
+                        Effect::Raise(id) => {
+                            prop_assert!(visible.contains(&id));
+                            prop_assert_eq!(core.focus(), Some(id));
+                            prop_assert_eq!(core.layout_index(), 2);
+                        }
                         Effect::Focus(id) => focused = id,
                     }
                 }
                 let mut members = BTreeSet::new();
                 for (group_id, group) in &core.groups {
+                    let owned: BTreeSet<_> = group.members.iter().copied().collect();
+                    prop_assert_eq!(&owned, &group.focus_history.iter().copied().collect());
+                    for layout in &group.layouts {
+                        prop_assert_eq!(&owned, &layout.clients().into_iter().collect());
+                    }
                     for id in &group.members {
                         prop_assert!(members.insert(*id));
                         prop_assert_eq!(core.windows.get(id).map(|win| win.group), Some(*group_id));
@@ -359,12 +494,18 @@ mod tests {
                 }
                 prop_assert_eq!(members.len(), core.windows.len());
                 prop_assert_eq!(core.focus(), focused);
-                prop_assert_eq!(focused.is_none(), members.is_empty());
-                prop_assert!(visible.iter().copied().eq(focused));
+                prop_assert_eq!(focused.is_none(), core.members().is_empty());
+                if core.layout_index() == 0 {
+                    prop_assert!(visible.iter().copied().eq(focused));
+                } else {
+                    // Split Columns and layered Max both show every active member.
+                    prop_assert_eq!(visible.len(), core.members().len());
+                }
+                prop_assert!(focused.is_none_or(|id| visible.contains(&id)));
                 for (id, win) in &core.windows {
                     prop_assert_eq!(win.visible, visible.contains(id));
                 }
-                prop_assert!(visible.is_subset(&members));
+                prop_assert!(visible.iter().all(|id| core.members().contains(id)));
             }
         }
     }
