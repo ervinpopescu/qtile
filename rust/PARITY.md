@@ -8,7 +8,7 @@ not verified widget outputs or protocol globals. Other collected tests are behav
 
 | Suite | Total | Passed | Open | Deviation | Not covered |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Surface | 2104 | 12 | 2092 | 0 | 0 |
+| Surface | 2104 | 15 | 2089 | 0 | 0 |
 | Behavior | 927 | 4 | 2 | 0 | 921 |
 | Widget | 516 | 0 | 0 | 0 | 516 |
 | Protocol | 96 | 0 | 0 | 0 | 96 |
@@ -26,7 +26,7 @@ Count, reason and one example source:
 - 3: computed argument default; expression only (`libqtile/core/manager.py:1413`)
 - 8: computed at configuration load; expression only (`libqtile/resources/default_config.py:122`)
 - 905: no manager fixture (`test/backend/test_backend.py:12`)
-- 2079: not registered (`libqtile/command/base.py:237`)
+- 2076: not registered (`libqtile/command/base.py:237`)
 - 504: outside pilot (`test/backend/test_idle_inhibit.py:120`)
 
 ## Extras outside the baseline

@@ -19,11 +19,21 @@ pub fn command(name: &str) -> Result<Event> {
         .ok_or_else(|| format!("unknown Max command: {name}").into())
 }
 
-fn event(line: &str) -> Result<Event> {
+fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec<Effect>> {
     let Step::Do((name, arg)): Step<(String, Value)> = serde_json::from_str(line)?;
+    if name == "configure" {
+        let size = initial.ok_or("configure must be first")?;
+        let layout: qtile_config::Layout = serde_json::from_value(arg)?;
+        *core = Core::with_layout(size, layout.build());
+        return Ok(Vec::new());
+    }
     match (name.as_str(), arg) {
         ("open_window", Value::String(title)) => Ok(Event::Map(title)),
-        ("layout", Value::String(name)) => command(&name),
+        ("layout", Value::String(name))
+            if matches!(core.layout(), qtile_core::layout::Layout::Max(_)) =>
+        {
+            command(&name)
+        }
         ("focus_window" | "kill_window", value) => {
             let id = WindowId(
                 value
@@ -39,6 +49,7 @@ fn event(line: &str) -> Result<Event> {
         }
         _ => Err(format!("invalid action: {name}").into()),
     }
+    .map(|event| core.handle(event))
 }
 
 #[derive(Serialize)]
@@ -59,14 +70,15 @@ pub fn run(path: &str) -> Result<()> {
 }
 
 fn drive(path: &str, input: impl BufRead, mut out: impl Write) -> Result<()> {
-    let mut core = Core::new(OutputSize::new(800, 600).ok_or("invalid pilot size")?);
+    let size = OutputSize::new(800, 600).ok_or("invalid pilot size")?;
+    let mut core = Core::new(size);
     let mut lines = input.lines().peekable();
     if lines.peek().is_none() {
         return Err("empty scenario".into());
     }
     for (index, line) in lines.enumerate() {
-        let action = event(&line?).map_err(|e| format!("{path}:{}: {e}", index + 1))?;
-        let effects = core.handle(action);
+        let effects = apply(&line?, &mut core, (index == 0).then_some(size))
+            .map_err(|e| format!("{path}:{}: {e}", index + 1))?;
         let state = State {
             focus: core.focus(),
             core: &core,
@@ -100,6 +112,38 @@ mod tests {
     }
 
     #[test]
+    fn columns_default_to_two_and_keep_one_empty_column() -> Result<()> {
+        let input = br#"{"do":["configure",{"type":"columns","border_on_single":true}]}
+{"do":["open_window","a"]}
+{"do":["open_window","b"]}
+{"do":["open_window","c"]}
+{"do":["kill_window",1]}
+{"do":["kill_window",2]}
+{"do":["kill_window",3]}"#;
+        let mut output = Vec::new();
+        drive("test", input.as_slice(), &mut output)?;
+        let frames = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let [_, one, _, three, _, _, empty] = frames.as_slice() else {
+            return Err("missing frame".into());
+        };
+        assert_eq!(
+            one.pointer("/state/windows/1/placement/border"),
+            Some(&Value::from(2))
+        );
+        let columns = "/state/layout/columns/columns";
+        let split = three
+            .pointer(columns)
+            .and_then(Value::as_array)
+            .ok_or("columns")?;
+        assert_eq!(split.len(), 2);
+        let expected = serde_json::json!([{"clients":[],"current":0,"heights":[],"split":true}]);
+        assert_eq!(empty.pointer(columns), Some(&expected));
+        Ok(())
+    }
+
+    #[test]
     fn accepts_only_actions_not_expected_state() {
         for line in [
             r#"{"state":{"focus":1}}"#,
@@ -107,8 +151,12 @@ mod tests {
             r#"{"do":["focus_window","one"]}"#,
             r#"{"do":["kill_window",1,2]}"#,
             r#"{"do":["other",1]}"#,
+            r#"{"do":["configure",{"type":"columns","num_columns":0}]}"#,
+            r#"{"do":["open_window","one"]}
+{"do":["configure",{"type":"columns"}]}"#,
         ] {
-            assert!(event(line).is_err(), "{line}");
+            let result = drive("test", line.as_bytes(), io::sink());
+            assert!(result.is_err(), "{line}");
         }
     }
 }

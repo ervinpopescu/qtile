@@ -25,6 +25,7 @@ pub enum Event {
 pub enum Effect {
     Hide(WindowId),
     Show(WindowId, Placement),
+    Place(WindowId, Placement),
     Raise(WindowId),
     Focus(Option<WindowId>),
 }
@@ -117,9 +118,11 @@ impl Core {
             return vec![];
         };
         let old = group.focus_history.last().copied();
-        let Layout::Max(max) = &mut self.layout;
         match event {
             Event::Up | Event::Down => {
+                let Layout::Max(max) = &self.layout else {
+                    return vec![];
+                };
                 let next = max.neighbor(old, matches!(event, Event::Up));
                 return next.map_or_else(Vec::new, |id| self.handle(Event::Focus(id)));
             }
@@ -129,14 +132,23 @@ impl Core {
                 };
                 self.last_id = next;
                 let id = WindowId(next);
-                max.add(id, old);
+                let placement = match &mut self.layout {
+                    Layout::Max(max) => {
+                        max.add(id, old);
+                        max.place(screen.size)
+                    }
+                    Layout::Columns(cols) => {
+                        cols.add(id);
+                        Placement::inset(screen.size, 0, [0; 4])
+                    }
+                };
                 self.windows.insert(
                     id,
                     Window {
                         title,
                         group: screen.group,
                         visible: false,
-                        placement: max.place(screen.size),
+                        placement,
                     },
                 );
                 group.members.push(id);
@@ -145,6 +157,9 @@ impl Core {
             Event::Focus(id) => {
                 if Some(id) == old || !self.windows.contains_key(&id) {
                     return vec![];
+                }
+                if let Layout::Columns(cols) = &mut self.layout {
+                    cols.focus(id);
                 }
                 group.focus_history.retain(|&w| w != id);
                 group.focus_history.push(id);
@@ -155,7 +170,11 @@ impl Core {
                 }
                 group.members.retain(|&w| w != id);
                 group.focus_history.retain(|&w| w != id);
-                if let Some(next) = max.remove(id)
+                let fallback = match &mut self.layout {
+                    Layout::Max(max) => max.remove(id),
+                    Layout::Columns(cols) => cols.remove(id),
+                };
+                if let Some(next) = fallback
                     && old == Some(id)
                 {
                     group.focus_history.retain(|&w| w != next);
@@ -164,10 +183,30 @@ impl Core {
             }
         }
         let new = group.focus_history.last().copied();
-        if old == new {
-            return vec![];
-        }
         let mut effects = Vec::new();
+        let max = match &self.layout {
+            Layout::Max(max) => max,
+            Layout::Columns(cols) => {
+                cols.arrange(screen.size, |id, p| {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        if !win.visible {
+                            effects.push(Effect::Show(id, p));
+                        } else if win.placement != p {
+                            effects.push(Effect::Place(id, p));
+                        }
+                        win.placement = p;
+                        win.visible = true;
+                    }
+                });
+                if old != new {
+                    effects.push(Effect::Focus(new));
+                }
+                return effects;
+            }
+        };
+        if old == new {
+            return effects;
+        }
         if max.only_focused
             && let Some(id) = old
             && let Some(win) = self.windows.get_mut(&id)
@@ -285,7 +324,7 @@ mod tests {
                             prop_assert!(width > 0 && height > 0);
                             prop_assert!(visible.insert(id));
                         }
-                        Effect::Raise(_) => return Err(TestCaseError::fail("unexpected raise")),
+                        Effect::Raise(_) | Effect::Place(..) => return Err(TestCaseError::fail("unexpected Max effect")),
                         Effect::Focus(id) => focused = id,
                     }
                 }

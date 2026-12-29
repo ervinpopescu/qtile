@@ -1,5 +1,7 @@
+mod columns;
 mod max;
 use crate::{OutputSize, WindowId};
+pub use columns::Columns;
 pub use max::{MAX_COMMANDS, Max};
 use serde::Serialize;
 
@@ -7,6 +9,16 @@ use serde::Serialize;
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
     Max(Max),
+    Columns(Columns),
+}
+
+impl Layout {
+    pub fn clients(&self) -> Vec<WindowId> {
+        match self {
+            Self::Max(max) => max.clients.clone(),
+            Self::Columns(columns) => columns.clients(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

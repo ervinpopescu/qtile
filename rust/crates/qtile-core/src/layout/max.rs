@@ -11,7 +11,7 @@ pub const MAX_COMMANDS: [(&str, Event); 4] = [
 
 #[derive(Serialize)]
 pub struct Max {
-    clients: Vec<WindowId>,
+    pub(super) clients: Vec<WindowId>,
     pub(crate) only_focused: bool,
     border: u32,
     margin: [u32; 4],
@@ -25,11 +25,6 @@ impl Layout {
             border,
             margin,
         })
-    }
-
-    pub fn clients(&self) -> &[WindowId] {
-        let Self::Max(max) = self;
-        &max.clients
     }
 }
 
