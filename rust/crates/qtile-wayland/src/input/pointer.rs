@@ -1,14 +1,17 @@
 //! Pointer motion clamping, focus policy, implicit grabs, axis scroll, and warping.
 
 use super::{contains_point, focus_window, hit_test, output_rects};
-use crate::display::State;
+use crate::{
+    display::State,
+    proto::pointer_constraints::{self, MotionClamp},
+};
 use qtile_core::Rect;
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event as _, InputBackend,
         PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
-    input::pointer::{AxisFrame, ButtonEvent, MotionEvent},
+    input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     utils::{Logical, Point, SERIAL_COUNTER, Size},
 };
 
@@ -98,6 +101,7 @@ fn update_location(
     location: Point<f64, Logical>,
     time: u32,
     follow_focus: bool,
+    allow_constraint: bool,
 ) {
     let Some(pointer) = state.seat.seat.get_pointer() else {
         return;
@@ -106,6 +110,16 @@ fn update_location(
     let grabbed = pointer.is_grabbed();
     let (hit, win_id) = hit_test(state, location);
     let focus = hit.map(|h| (h.target.surface().clone(), h.origin));
+    // Deactivate before pointer.motion so WlSurface::leave cannot drop a oneshot hint first.
+    if state
+        .proto
+        .active_constraint
+        .as_ref()
+        .is_some_and(|_| !allow_constraint)
+        || focus.as_ref().map(|(s, _)| s) != pointer.current_focus().as_ref()
+    {
+        pointer_constraints::deactivate_active(state, allow_constraint);
+    }
     pointer.motion(
         state,
         focus,
@@ -116,6 +130,9 @@ fn update_location(
         },
     );
     pointer.frame(state);
+    if allow_constraint {
+        pointer_constraints::try_activate_focused(state);
+    }
     if follow_focus
         && !grabbed
         && state.seat.general.follow_mouse_focus
@@ -129,6 +146,33 @@ pub(crate) fn is_finite_point(p: Point<f64, Logical>) -> bool {
     p.x.is_finite() && p.y.is_finite()
 }
 
+fn emit_relative(
+    state: &mut State,
+    cur: Point<f64, Logical>,
+    delta: Point<f64, Logical>,
+    delta_unaccel: Point<f64, Logical>,
+    utime: u64,
+) {
+    let Some(pointer) = state.seat.seat.get_pointer() else {
+        return;
+    };
+    let (hit, _) = hit_test(state, cur);
+    let focus = hit.map(|h| (h.target.surface().clone(), h.origin));
+    pointer.relative_motion(
+        state,
+        focus,
+        &RelativeMotionEvent {
+            delta,
+            delta_unaccel: if is_finite_point(delta_unaccel) {
+                delta_unaccel
+            } else {
+                delta
+            },
+            utime,
+        },
+    );
+}
+
 pub(crate) fn motion<B: InputBackend>(state: &mut State, event: B::PointerMotionEvent) {
     let delta = event.delta();
     if !is_finite_point(delta) {
@@ -137,10 +181,25 @@ pub(crate) fn motion<B: InputBackend>(state: &mut State, event: B::PointerMotion
     let Some(pointer) = state.seat.seat.get_pointer() else {
         return;
     };
-    let rects = output_rects(state);
-    let next = clamp_relative(&rects, pointer.current_location(), delta);
-    if is_finite_point(next) {
-        update_location(state, next, event.time_msec(), true);
+    let (cur, time) = (pointer.current_location(), event.time_msec());
+    let (unaccel, utime) = (event.delta_unaccel(), event.time());
+    match pointer_constraints::constrain_motion(state, cur, cur + delta) {
+        MotionClamp::Locked => {
+            state.seat.last_time = time;
+            emit_relative(state, cur, delta, unaccel, utime);
+            pointer.frame(state);
+        }
+        MotionClamp::Move(next) => {
+            emit_relative(state, cur, delta, unaccel, utime);
+            update_location(state, next, time, false, true);
+        }
+        MotionClamp::Unconstrained => {
+            let next = clamp_relative(&output_rects(state), cur, delta);
+            if is_finite_point(next) {
+                emit_relative(state, cur, delta, unaccel, utime);
+                update_location(state, next, time, true, true);
+            }
+        }
     }
 }
 
@@ -153,10 +212,36 @@ pub(crate) fn motion_absolute<B: InputBackend>(
         return;
     };
     let pos = event.position_transformed(size) + origin.to_f64();
-    if !is_finite_point(pos) {
+    let Some(pointer) = state
+        .seat
+        .seat
+        .get_pointer()
+        .filter(|_| is_finite_point(pos))
+    else {
         return;
+    };
+    let (cur, clamped) = (pointer.current_location(), clamp_absolute(&rects, pos));
+    let (delta, time, utime) = (pos - cur, event.time_msec(), event.time());
+    let maybe_rel = |state: &mut State| {
+        if delta.x != 0.0 || delta.y != 0.0 {
+            emit_relative(state, cur, delta, delta, utime);
+        }
+    };
+    match pointer_constraints::constrain_motion(state, cur, clamped) {
+        MotionClamp::Locked => {
+            state.seat.last_time = time;
+            maybe_rel(state);
+            pointer.frame(state);
+        }
+        MotionClamp::Move(next) => {
+            maybe_rel(state);
+            update_location(state, next, time, false, true);
+        }
+        MotionClamp::Unconstrained => {
+            maybe_rel(state);
+            update_location(state, clamped, time, true, true);
+        }
     }
-    update_location(state, clamp_absolute(&rects, pos), event.time_msec(), true);
 }
 
 pub(crate) fn button<B: InputBackend>(state: &mut State, event: B::PointerButtonEvent) {
@@ -167,7 +252,9 @@ pub(crate) fn button<B: InputBackend>(state: &mut State, event: B::PointerButton
     let btn_state = event.state();
     state.seat.last_time = time;
     let was_grabbed = pointer.is_grabbed();
-    if btn_state == ButtonState::Pressed && !was_grabbed {
+    let constrained = pointer_constraints::is_active(state);
+    // Skip compositor button grabs and focus changes while a pointer constraint is active.
+    if !constrained && btn_state == ButtonState::Pressed && !was_grabbed {
         let (_, win_id) = hit_test(state, pointer.current_location());
         if let Some(id) = win_id {
             focus_window(state, id, state.seat.general.bring_front_click);
@@ -186,7 +273,7 @@ pub(crate) fn button<B: InputBackend>(state: &mut State, event: B::PointerButton
     // Smithay's ClickGrab unsets with restore_focus=false; re-hit-test so focus moves
     // to whatever surface lies under the cursor once all buttons are released.
     if btn_state == ButtonState::Released && was_grabbed && !pointer.is_grabbed() {
-        update_location(state, pointer.current_location(), time, true);
+        update_location(state, pointer.current_location(), time, true, true);
     }
 }
 
@@ -196,6 +283,8 @@ pub(crate) fn axis<B: InputBackend>(state: &mut State, event: B::PointerAxisEven
     };
     let time = event.time_msec();
     state.seat.last_time = time;
+    // Skip compositor axis grabs while a pointer constraint is active (qw/cursor.c:444).
+    let _skip_grab = pointer_constraints::is_active(state);
     let source = event.source();
     let mut frame = AxisFrame::new(time).source(source);
     for axis in [Axis::Horizontal, Axis::Vertical] {
@@ -229,5 +318,30 @@ pub(crate) fn warp(state: &mut State, location: Point<f64, Logical>) {
     let rects = output_rects(state);
     let clamped = clamp_absolute(&rects, location);
     let time = state.seat.last_time;
-    update_location(state, clamped, time, false);
+    update_location(state, clamped, time, false, false);
+}
+
+/// Warp the pointer to a constraint hint or shrunk region without re-activating constraints.
+pub(crate) fn warp_hint(state: &mut State, location: Point<f64, Logical>) {
+    if !is_finite_point(location) {
+        return;
+    }
+    let rects = output_rects(state);
+    let clamped = clamp_absolute(&rects, location);
+    let time = state.seat.last_time;
+    let Some(pointer) = state.seat.seat.get_pointer() else {
+        return;
+    };
+    let (hit, _) = hit_test(state, clamped);
+    let focus = hit.map(|h| (h.target.surface().clone(), h.origin));
+    pointer.motion(
+        state,
+        focus,
+        &MotionEvent {
+            location: clamped,
+            serial: SERIAL_COUNTER.next_serial(),
+            time,
+        },
+    );
+    pointer.frame(state);
 }

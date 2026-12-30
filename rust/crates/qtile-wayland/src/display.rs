@@ -225,6 +225,7 @@ impl State {
         self.sync_surface_outputs();
         self.sync_workspaces();
         input::apply_effects(self, &effects);
+        crate::proto::pointer_constraints::sync_active(self);
         self.dirty = true;
     }
 
@@ -322,6 +323,7 @@ impl State {
                 self.sync_workspaces();
             }
             input::apply_effects(self, &output.effects);
+            crate::proto::pointer_constraints::sync_active(self);
         }
         if let Some((prev_active, prev_layouts)) = before {
             let active = self.core.active_group_id();
@@ -428,6 +430,7 @@ impl State {
                 self.sync_surface_outputs();
                 self.sync_workspaces();
                 input::apply_effects(self, &effects);
+                crate::proto::pointer_constraints::sync_active(self);
                 let active = self.core.active_group().map(|g| g.name.as_str());
                 let switched = active != prev_active.as_deref();
                 let mut changed = Vec::new();
@@ -722,6 +725,7 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         xdg::commit(self, surface);
         self.proto.on_commit(surface);
+        crate::proto::pointer_constraints::on_commit(self, surface);
         self.sync_surface_outputs();
         if !is_sync_subsurface(surface) && self.windows.is_visible_tree(surface) {
             self.dirty = true;
@@ -990,6 +994,7 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
     loop {
         xdg::reap_dead(state);
         state.sync_surface_outputs();
+        crate::proto::pointer_constraints::sync_active(state);
         seat::clear_dead_focus(state);
         reap_children(state);
         state.outputs.cleanup();
