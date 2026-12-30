@@ -1,2 +1,5 @@
 # One approved difference per contract ID, with a kind and a nonempty reason.
 # Kinds: replaced, not_applicable, baseline_fault, later_phase.
+
+"protocol:xdg_wm_base" = { kind = "later_phase", reason = "Smithay 0.7.1 advertises v6 while baseline B advertises v7" }
+"protocol:zwlr_export_dmabuf_manager_v1" = { kind = "later_phase", reason = "Deprecated protocol deferred to Phase 5" }

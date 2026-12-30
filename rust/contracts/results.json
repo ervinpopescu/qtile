@@ -12188,6 +12188,246 @@
       "reason": "not registered",
       "source": "libqtile/widget/wttr.py:74"
     },
+    "protocol:ext_data_control_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:938"
+    },
+    "protocol:ext_idle_notifier_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v2; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1135"
+    },
+    "protocol:ext_session_lock_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/session-lock.c:279"
+    },
+    "protocol:ext_workspace_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/workspace-manager.c:69"
+    },
+    "protocol:org_kde_kwin_server_decoration_manager": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1066"
+    },
+    "protocol:wl_compositor": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v6; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:907"
+    },
+    "protocol:wl_data_device_manager": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v3; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:918"
+    },
+    "protocol:wl_output": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v4; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1020"
+    },
+    "protocol:wl_seat": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v9; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1026"
+    },
+    "protocol:wl_shm": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v2; created by wlr_renderer_init_wl_display on Pixman and GPU renderers",
+      "source": "libqtile/backend/wayland/qw/server.c:896"
+    },
+    "protocol:wl_subcompositor": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:913"
+    },
+    "protocol:wp_alpha_modifier_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:968"
+    },
+    "protocol:wp_cursor_shape_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/cursor.c:538"
+    },
+    "protocol:wp_fractional_scale_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:958"
+    },
+    "protocol:wp_linux_drm_syncobj_manager_v1": {
+      "suite": "protocol",
+      "status": "not_covered",
+      "reason": "renderer-gated by wlr_renderer_init_wl_display (absent on headless Pixman; DRM syncobj timeline support required)",
+      "source": "libqtile/backend/wayland/qw/server.c:896"
+    },
+    "protocol:wp_presentation": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v2; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:963"
+    },
+    "protocol:wp_single_pixel_buffer_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:953"
+    },
+    "protocol:wp_viewporter": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:948"
+    },
+    "protocol:xdg_activation_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1177"
+    },
+    "protocol:xdg_system_bell_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1156"
+    },
+    "protocol:xdg_wm_base": {
+      "suite": "protocol",
+      "status": "deviation",
+      "reason": "later_phase: Smithay 0.7.1 advertises v6 while baseline B advertises v7",
+      "source": "libqtile/backend/wayland/qw/server.c:1057"
+    },
+    "protocol:xwayland_shell_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; gated by WLR_HAS_XWAYLAND and runtime Xwayland spawn",
+      "source": "libqtile/backend/wayland/qw/server.c:1164"
+    },
+    "protocol:zwlr_data_control_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v2; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:933"
+    },
+    "protocol:zwlr_export_dmabuf_manager_v1": {
+      "suite": "protocol",
+      "status": "deviation",
+      "reason": "later_phase: Deprecated protocol deferred to Phase 5",
+      "source": "libqtile/backend/wayland/qw/server.c:923"
+    },
+    "protocol:zwlr_foreign_toplevel_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v3; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1120"
+    },
+    "protocol:zwlr_gamma_control_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1188"
+    },
+    "protocol:zwlr_layer_shell_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v3; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1083"
+    },
+    "protocol:zwlr_output_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v4; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1044"
+    },
+    "protocol:zwlr_output_power_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1210"
+    },
+    "protocol:zwlr_screencopy_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v3; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:928"
+    },
+    "protocol:zwlr_virtual_pointer_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v2; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1108"
+    },
+    "protocol:zwp_idle_inhibit_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1126"
+    },
+    "protocol:zwp_keyboard_shortcuts_inhibit_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1146"
+    },
+    "protocol:zwp_linux_dmabuf_v1": {
+      "suite": "protocol",
+      "status": "not_covered",
+      "reason": "renderer-gated by wlr_renderer_init_wl_display (absent on headless Pixman; GPU renderer required)",
+      "source": "libqtile/backend/wayland/qw/server.c:896"
+    },
+    "protocol:zwp_pointer_constraints_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1201"
+    },
+    "protocol:zwp_primary_selection_device_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:943"
+    },
+    "protocol:zwp_relative_pointer_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1195"
+    },
+    "protocol:zwp_virtual_keyboard_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1099"
+    },
+    "protocol:zxdg_decoration_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v1; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1074"
+    },
+    "protocol:zxdg_output_manager_v1": {
+      "suite": "protocol",
+      "status": "open",
+      "reason": "baseline global v3; not yet verified",
+      "source": "libqtile/backend/wayland/qw/server.c:1008"
+    },
     "test/backend/test_backend.py::test_detect_backend[env0-wayland]": {
       "suite": "behavior",
       "status": "not_covered",
