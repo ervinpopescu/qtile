@@ -1,5 +1,5 @@
 use crate::layout::Layout;
-use crate::{Core, Effect, Event, Group, GroupId, WindowId};
+use crate::{Core, Effect, Event, Group, GroupId, ScreenId, WindowId};
 use serde::Deserialize;
 use serde_json::json;
 pub use serde_json::{Map, Value};
@@ -33,8 +33,11 @@ pub enum ObjectKind {
 pub enum ArgKind {
     Str,
     OptStr,
+    Int,
     OptInt,
     Bool,
+    VarArgs,
+    VarKwargs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,12 +163,17 @@ const fn cmd(
     }
 }
 
-use ArgKind::{Bool, OptInt, OptStr, Str};
+use ArgKind::{Bool, Int, OptInt, OptStr, Str, VarArgs, VarKwargs};
 use DefaultValue::{Bool as DBool, None as Req, Null};
 use ObjectKind::{Group as G, Layout as L, Root as R, Screen as S, Window as W};
 
 const ITEMS_ARGS: &[ArgSpec] = &[arg("name", Str, Req, Some("str"))];
 const OPT_GROUP: &[ArgSpec] = &[arg("name", OptStr, Null, Some("str | None"))];
+const TO_SCREEN_ARGS: &[ArgSpec] = &[arg("n", Int, Req, Some("int"))];
+const RECONFIGURE_ARGS: &[ArgSpec] = &[
+    arg("_", VarArgs, Req, Some("list[Any]")),
+    arg("__", VarKwargs, Req, Some("dict[Any, Any]")),
+];
 const TOSCREEN_ARGS: &[ArgSpec] = &[
     arg("screen", OptInt, Null, None),
     arg("toggle", Bool, DBool(false), None),
@@ -192,6 +200,16 @@ const COMMANDS: &[CommandSpec] = &[
     cmd(R, None, "get_screens", &[], Some("list[dict[str, Any]]")),
     cmd(R, None, "next_layout", OPT_GROUP, Some("None")),
     cmd(R, None, "prev_layout", OPT_GROUP, Some("None")),
+    cmd(R, None, "to_screen", TO_SCREEN_ARGS, Some("None")),
+    cmd(R, None, "next_screen", &[], Some("None")),
+    cmd(R, None, "prev_screen", &[], Some("None")),
+    cmd(
+        R,
+        None,
+        "reconfigure_screens",
+        RECONFIGURE_ARGS,
+        Some("None"),
+    ),
     cmd(R, None, "reload_config", &[], Some("None")),
     cmd(R, None, "restart", &[], Some("None")),
     cmd(R, None, "commands", &[], CMDS_RET),
@@ -278,6 +296,12 @@ fn coerce_arg(spec: &ArgSpec, raw: Value, lifted: bool) -> Result<Value, Command
             Ok(Value::String(n.to_string()))
         }
         (OptStr, _) => Err(err("str or null")),
+        (Int, Value::Number(n)) if n.is_i64() || n.is_u64() => Ok(Value::Number(n)),
+        (Int, Value::String(s)) if lifted => s
+            .parse::<i64>()
+            .map(|n| Value::Number(n.into()))
+            .map_err(|_| err("int")),
+        (Int, _) => Err(err("int")),
         (OptInt, Value::Null) => Ok(Value::Null),
         (OptInt, Value::String(s)) if lifted && s.is_empty() => Ok(Value::Null),
         (OptInt, Value::Number(n)) if n.is_i64() || n.is_u64() => Ok(Value::Number(n)),
@@ -290,6 +314,7 @@ fn coerce_arg(spec: &ArgSpec, raw: Value, lifted: bool) -> Result<Value, Command
         (Bool, Value::String(s)) if lifted && s == "True" => Ok(Value::Bool(true)),
         (Bool, Value::String(s)) if lifted && s == "False" => Ok(Value::Bool(false)),
         (Bool, _) => Err(err("bool")),
+        (VarArgs | VarKwargs, v) => Ok(v),
     }
 }
 
@@ -299,24 +324,33 @@ fn bind_args(
     kwargs: &Map<String, Value>,
     lifted: bool,
 ) -> Result<Vec<Value>, CommandError> {
-    if args.len() > spec.args.len() {
+    let has_varargs = spec.args.iter().any(|a| a.kind == VarArgs);
+    let has_varkwargs = spec.args.iter().any(|a| a.kind == VarKwargs);
+    let fixed: Vec<&ArgSpec> = spec
+        .args
+        .iter()
+        .filter(|a| !matches!(a.kind, VarArgs | VarKwargs))
+        .collect();
+    if !has_varargs && args.len() > fixed.len() {
         return Err(CommandError::exception(format!(
             "{} takes at most {} positional arguments",
             spec.name,
-            spec.args.len()
+            fixed.len()
         )));
     }
-    let mut slots: Vec<Option<Value>> = vec![None; spec.args.len()];
+    let mut slots: Vec<Option<Value>> = vec![None; fixed.len()];
     for (val, slot) in args.iter().zip(&mut slots) {
         *slot = Some(val.clone());
     }
     for (key, val) in kwargs {
-        let Some(slot) = spec
-            .args
+        let Some(slot) = fixed
             .iter()
             .position(|a| a.name == key.as_str())
             .and_then(|i| slots.get_mut(i))
         else {
+            if has_varkwargs {
+                continue;
+            }
             return Err(CommandError::exception(format!(
                 "unexpected keyword argument: {key}"
             )));
@@ -328,7 +362,7 @@ fn bind_args(
         }
         *slot = Some(val.clone());
     }
-    spec.args
+    fixed
         .iter()
         .zip(slots)
         .map(|(a, slot)| match slot {
@@ -381,10 +415,18 @@ type Resolved = (
 
 impl Core {
     pub fn toscreen(&self, name: &str, args: ToScreen) -> Result<Event, &'static str> {
-        if !is_supported_screen(args.screen.unwrap_or(0)) {
-            return Err("unknown screen");
-        }
-        Ok(Event::ToScreen(self.target(Some(name), args.toggle)?))
+        let screen = match args.screen {
+            Some(idx) if self.screen_info_data(idx as usize).is_none() => {
+                return Err("unknown screen");
+            }
+            Some(idx) => Some(ScreenId(idx)),
+            None => None,
+        };
+        let target_screen = screen.unwrap_or_else(|| self.current_screen());
+        Ok(Event::ToScreen {
+            group: self.target_on(target_screen, Some(name), args.toggle)?,
+            screen,
+        })
     }
 
     /// Resolve the focused window of the active group, not a hidden group's focus.
@@ -527,6 +569,33 @@ impl Core {
                 let g = self.resolve_group_id(bound.first().and_then(Value::as_str))?;
                 out(Value::Null, self.cycle_layout(g, name == "prev_layout"))
             }
+            (R, "to_screen") => {
+                let raw = bound
+                    .first()
+                    .ok_or_else(|| CommandError::exception("missing required argument: n"))?;
+                let idx = raw
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| CommandError::command(format!("unknown screen: {raw}")))?;
+                out(Value::Null, self.handle(Event::FocusScreen(ScreenId(idx))))
+            }
+            (R, "next_screen" | "prev_screen") => {
+                let len = self.screen_count();
+                let next = if len == 0 {
+                    None
+                } else {
+                    self.screen_id_at(crate::layout::cycle(
+                        self.current_screen_index(),
+                        len,
+                        name == "prev_screen",
+                    ))
+                };
+                out(
+                    Value::Null,
+                    next.map_or_else(Vec::new, |id| self.handle(Event::FocusScreen(id))),
+                )
+            }
+            (R, "reconfigure_screens") => out(Value::Null, self.reconfigure_screens()),
             (R, "reload_config") => out(Value::Null, vec![Effect::ReloadConfig]),
             (R, "restart") => Err(CommandError::command(
                 "Backend does not support restarting: wayland",
@@ -663,10 +732,10 @@ impl Core {
     }
 
     fn resolve_screen(&self, index: Option<usize>) -> Result<(usize, GroupId), CommandError> {
-        let idx = index.unwrap_or(0);
+        let idx = index.unwrap_or_else(|| self.current_screen_index());
         Ok((
             idx,
-            self.screen_group(idx)
+            self.screen_info_data(idx)
                 .ok_or_else(|| CommandError::command(format!("unknown screen: {idx}")))?
                 .0,
         ))
@@ -740,10 +809,10 @@ impl Core {
     }
 
     fn screen_info(&self, idx: usize) -> Option<Value> {
-        let (gid, size) = self.screen_group(idx)?;
-        let (width, height) = size.dimensions();
+        let (gid, rect) = self.screen_info_data(idx)?;
+        let (width, height) = rect.size.dimensions();
         Some(
-            json!({"index": idx, "group": self.group_by_id(gid)?.name, "x": 0, "y": 0, "width": width, "height": height}),
+            json!({"index": idx, "group": self.group_by_id(gid)?.name, "x": rect.x, "y": rect.y, "width": width, "height": height}),
         )
     }
 }

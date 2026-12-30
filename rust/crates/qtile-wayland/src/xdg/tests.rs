@@ -222,7 +222,10 @@ fn map_once_effects_title_and_event_order() -> Result<(), Box<dyn Error>> {
     b.probe.trace.clear();
     let effects = state.core.handle(Event::NextLayout);
     apply(&mut state, &effects);
-    let effects = state.core.handle(Event::Focus(id1));
+    let effects = state.core.handle(Event::Focus {
+        window: id1,
+        warp: false,
+    });
     apply(&mut state, &effects);
     a.sync(&mut display, &mut state)?;
     b.sync(&mut display, &mut state)?;

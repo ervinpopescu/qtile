@@ -112,4 +112,12 @@ impl Placement {
             size: OutputSize { width, height },
         }
     }
+
+    pub(crate) fn offset_by(self, dx: i32, dy: i32) -> Self {
+        Self {
+            x: self.x.saturating_add(dx),
+            y: self.y.saturating_add(dy),
+            ..self
+        }
+    }
 }

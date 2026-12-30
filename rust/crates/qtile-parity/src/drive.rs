@@ -1,6 +1,10 @@
 use crate::surface::Result;
 use qtile_config::{Config, Layout};
-use qtile_core::{Core, Effect, Event, OutputSize, WindowId};
+use qtile_core::command::{Map, Target};
+use qtile_core::{
+    Core, Effect, Event, OutputId, OutputInfo, OutputSize, Rect, ReserveSource, ScreenId, Struts,
+    WindowId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
@@ -10,6 +14,75 @@ use std::io::{self, BufRead, BufReader, Write};
 #[serde(rename_all = "lowercase")]
 pub enum Step<T> {
     Do(T),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputInput {
+    id: u64,
+    port: Option<String>,
+    make: Option<String>,
+    model: Option<String>,
+    serial: Option<String>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    #[serde(default)]
+    reserved: StrutsInput,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StrutsInput {
+    left: u32,
+    right: u32,
+    top: u32,
+    bottom: u32,
+}
+
+impl From<StrutsInput> for Struts {
+    fn from(s: StrutsInput) -> Self {
+        Self {
+            left: s.left,
+            right: s.right,
+            top: s.top,
+            bottom: s.bottom,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReserveInput {
+    screen: u32,
+    source: ReserveSourceInput,
+    struts: StrutsInput,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReserveSourceInput {
+    LayerShell,
+    Os,
+    Bar,
+}
+
+fn parse_output(raw: OutputInput) -> Result<OutputInfo> {
+    let size = OutputSize::new(raw.width, raw.height).ok_or("invalid output size")?;
+    Ok(OutputInfo {
+        id: OutputId(raw.id),
+        port: raw.port,
+        make: raw.make,
+        model: raw.model,
+        serial: raw.serial,
+        rect: Rect {
+            x: raw.x,
+            y: raw.y,
+            size,
+        },
+        reserved: raw.reserved.into(),
+    })
 }
 
 pub fn command(core: &Core, target: &str, name: &str) -> Result<Event> {
@@ -58,12 +131,45 @@ fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec
         ("window.togroup", args @ Value::Object(_)) => {
             Ok(core.togroup(serde_json::from_value(args)?)?)
         }
-        (path, args @ Value::Object(_)) => {
+        ("sync_outputs", value @ Value::Array(_)) => {
+            let items: Vec<OutputInput> = serde_json::from_value(value)?;
+            let outputs = items.into_iter().map(parse_output).collect::<Result<_>>()?;
+            Ok(Event::SyncOutputs(outputs))
+        }
+        ("set_reserve", value @ Value::Object(_)) => {
+            let r: ReserveInput = serde_json::from_value(value)?;
+            let source = match r.source {
+                ReserveSourceInput::LayerShell => ReserveSource::LayerShell,
+                ReserveSourceInput::Os => ReserveSource::Os,
+                ReserveSourceInput::Bar => ReserveSource::Bar,
+            };
+            Ok(Event::SetReserve {
+                screen: ScreenId(r.screen),
+                source,
+                struts: r.struts.into(),
+            })
+        }
+        ("focus_screen", value) => {
+            let idx = value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or("expected a non-negative screen ID")?;
+            Ok(Event::FocusScreen(ScreenId(idx)))
+        }
+        (path, Value::Object(map)) => {
             let group = path
                 .strip_prefix("group[")
                 .and_then(|s| s.strip_suffix("].toscreen"))
                 .ok_or("invalid selector")?;
-            Ok(core.toscreen(group, serde_json::from_value(args)?)?)
+            let kwargs: Map<String, Value> = map;
+            let out = core.dispatch(
+                &Target::Group(Some(group.to_owned())),
+                "toscreen",
+                &[],
+                &kwargs,
+                false,
+            )?;
+            return Ok(out.effects);
         }
         ("focus_window" | "kill_window", value) => {
             let id = WindowId(
@@ -73,7 +179,10 @@ fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec
                     .ok_or("expected a positive window ID")?,
             );
             Ok(if name == "focus_window" {
-                Event::Focus(id)
+                Event::Focus {
+                    window: id,
+                    warp: false,
+                }
             } else {
                 Event::Remove(id)
             })
@@ -193,6 +302,72 @@ mod tests {
             assert_eq!(last.pointer(key), Some(&expected), "{key}");
         }
         assert!(last.pointer("/state/windows/2").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn drives_dual_screen_swap_struts_and_hotplug() -> Result<()> {
+        let input = include_bytes!("../../../fixtures/screens.jsonl");
+        let mut output = Vec::new();
+        drive("screens", input.as_slice(), &mut output)?;
+        let frames = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let [
+            _,
+            _,
+            _,
+            _,
+            _,
+            swapped,
+            shrunk,
+            restored,
+            unplugged,
+            replugged,
+            zero,
+        ] = frames.as_slice()
+        else {
+            return Err("expected 11 frames".into());
+        };
+        // After swap: window 1 is on screen 1 (x=800), window 2 is on screen 0 (x=0).
+        assert_eq!(
+            swapped.pointer("/state/windows/1/placement/x"),
+            Some(&Value::from(800))
+        );
+        assert_eq!(
+            swapped.pointer("/state/windows/2/placement/x"),
+            Some(&Value::from(0))
+        );
+        // After top=30 strut on screen 0, window 2 shifts down; restoring clears the reserve.
+        assert_eq!(
+            shrunk.pointer("/state/windows/2/placement/y"),
+            Some(&Value::from(30))
+        );
+        assert_eq!(
+            shrunk.pointer("/state/windows/2/placement/height"),
+            Some(&Value::from(570))
+        );
+        assert_eq!(
+            restored.pointer("/state/windows/2/placement/y"),
+            Some(&Value::from(0))
+        );
+        assert_eq!(
+            restored.pointer("/state/windows/2/placement/height"),
+            Some(&Value::from(600))
+        );
+        // Unplug screen 1 hides window 1 while keeping it alive; replug restores it.
+        assert_eq!(
+            unplugged.pointer("/state/windows/1/visible"),
+            Some(&Value::from(false))
+        );
+        assert_eq!(
+            replugged.pointer("/state/windows/1/visible"),
+            Some(&Value::from(true))
+        );
+        assert_eq!(
+            zero.pointer("/state/screens/0/group"),
+            Some(&Value::from(1))
+        );
         Ok(())
     }
 
