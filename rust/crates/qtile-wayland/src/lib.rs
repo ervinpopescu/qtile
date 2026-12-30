@@ -20,6 +20,8 @@ mod shm;
 mod spawn;
 mod windows;
 mod xdg;
+#[cfg(feature = "xwayland")]
+mod xwayland;
 
 use qtile_core::OutputSize;
 use smithay::backend::{

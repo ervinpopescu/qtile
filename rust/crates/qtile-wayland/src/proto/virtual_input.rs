@@ -355,7 +355,10 @@ fn clear_seat_modifiers(state: &mut State) {
             ctx.set_layout(XkbLayout(prev.layout_effective))
         });
     }
-    if let Some(focus) = keyboard.current_focus().filter(Resource::is_alive) {
+    if let Some(focus) = keyboard
+        .current_focus()
+        .filter(smithay::utils::IsAlive::alive)
+    {
         let seat = state.seat.seat.clone();
         focus.modifiers(
             &seat,
@@ -516,7 +519,9 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Self>> for State {
                 }
                 if changed
                     && !layout_changed
-                    && let Some(focus) = keyboard.current_focus().filter(Resource::is_alive)
+                    && let Some(focus) = keyboard
+                        .current_focus()
+                        .filter(smithay::utils::IsAlive::alive)
                 {
                     let seat = state.seat.seat.clone();
                     focus.modifiers(

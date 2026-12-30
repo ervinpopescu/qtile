@@ -195,11 +195,12 @@ fn can_hold(state: &State, surface: &WlSurface, pointer: &PointerHandle<State>) 
         && surface.is_alive()
         && state.windows.is_visible_tree(surface)
         && pointer.current_focus().as_ref() == Some(surface)
-        && state
-            .seat
-            .seat
-            .get_keyboard()
-            .is_some_and(|kb| kb.current_focus().as_ref() == Some(&root_surface(surface)))
+        && state.seat.seat.get_keyboard().is_some_and(|kb| {
+            kb.current_focus()
+                .as_ref()
+                .map(crate::input::FocusTarget::surface)
+                == Some(&root_surface(surface))
+        })
 }
 
 fn warp_to_hint(state: &mut State, surface: &WlSurface, hint: Point<f64, Logical>) {

@@ -1,6 +1,9 @@
 //! XDG shell protocol handler and non-reentrant Core effect dispatch.
-use crate::display::State;
-use crate::windows::{Ack, Commit};
+use crate::{
+    display::State,
+    input::FocusTarget,
+    windows::{Ack, Commit},
+};
 use qtile_core::{Effect, Event, WindowId};
 use qtile_ipc::events::EventKind;
 use smithay::{
@@ -100,7 +103,6 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
                 | Effect::WarpPointer { .. }
                 | Effect::SetIdleInhibited(_)
                 | Effect::SetIdleTimers(_)
-                | Effect::Close(_)
                 | Effect::ChangeVt(_)
                 | Effect::SyncWorkspaces
                 | Effect::SyncToplevel(_)
@@ -115,7 +117,18 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
             state.emit(EventKind::ClientFocus, target.map(|id| id.0), None, None);
         }
     }
-    let Some(target) = state.windows.apply(effects) else {
+    let wl_target = state.windows.apply(effects);
+    #[cfg(feature = "xwayland")]
+    let x11_target = crate::xwayland::wm::apply(state, effects);
+    #[cfg(not(feature = "xwayland"))]
+    let x11_target: Option<Option<FocusTarget>> = None;
+    let target = match (wl_target, x11_target) {
+        (Some(Some(wl)), _) => Some(Some(FocusTarget::Wayland(wl))),
+        (_, Some(Some(x11))) => Some(Some(x11)),
+        (Some(None), _) | (_, Some(None)) => Some(None),
+        (None, None) => None,
+    };
+    let Some(target) = target else {
         if focus_changed {
             crate::proto::foreign_toplevel::sync_focus(state);
         }

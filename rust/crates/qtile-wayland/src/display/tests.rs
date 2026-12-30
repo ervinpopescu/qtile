@@ -74,6 +74,13 @@ type ZxdgOutputMgr = smithay::reexports::wayland_protocols::xdg::xdg_output::zv1
 type ZxdgOutput =
     smithay::reexports::wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1;
 
+impl Probe {
+    #[cfg(feature = "xwayland")]
+    pub(crate) fn global_version(&self, name: &str) -> Option<u32> {
+        self.globals.get(name).copied()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Probe {
     globals: HashMap<String, u32>,
@@ -511,7 +518,11 @@ impl Harness {
     fn focus(&self, display: &Display<State>, state: &mut State, surf: &wl_surface::WlSurface) {
         let srv = self.server_surface(display, surf);
         let kb = state.seat.seat.get_keyboard().unwrap();
-        kb.set_focus(state, Some(srv), SERIAL_COUNTER.next_serial());
+        kb.set_focus(
+            state,
+            Some(crate::input::FocusTarget::Wayland(srv)),
+            SERIAL_COUNTER.next_serial(),
+        );
     }
 
     pub(crate) fn object_weak<R: Resource + 'static>(
