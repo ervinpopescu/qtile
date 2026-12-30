@@ -50,6 +50,8 @@ fn explicit_root_command_uses_json_and_preserves_status() -> std::io::Result<()>
                 Err(e) => return Err(e),
             }
         };
+        // BSD/macOS accept() inherits O_NONBLOCK from the listener.
+        peer.set_nonblocking(false)?;
         peer.set_read_timeout(Some(Duration::from_secs(2)))?;
         let mut request = String::new();
         peer.read_to_string(&mut request)?;
