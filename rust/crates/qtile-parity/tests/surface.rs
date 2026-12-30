@@ -53,8 +53,12 @@ fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> 
         .get("items")
         .and_then(Value::as_object)
         .ok_or("missing defaults")?;
-    assert_eq!(defaults.len(), 53);
+    assert_eq!(defaults.len(), 57);
     for cmd in [
+        "core.change_vt",
+        "core.commands",
+        "core.flush",
+        "core.session_lock_status",
         "root.status",
         "root.windows",
         "root.get_groups",

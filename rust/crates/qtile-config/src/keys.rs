@@ -467,6 +467,7 @@ pub(crate) fn to_json_args(args: &[toml::Value]) -> Result<Vec<JsonValue>, Strin
 
 fn parse_target(target: &str, raw: &str) -> Result<Target, String> {
     match target {
+        "core" => Ok(Target::Core),
         "root" => Ok(Target::Root),
         "layout" => Ok(Target::Layout {
             group: None,
@@ -499,6 +500,7 @@ fn validate_command(
         .filter(|(t, n)| !t.is_empty() && !n.is_empty())
         .ok_or_else(|| format!("command `{raw}` must be <target>.<name>"))?;
     let kind = match parse_target(target, raw)? {
+        Target::Core => ObjectKind::Core,
         Target::Root => ObjectKind::Root,
         Target::Layout { .. } => ObjectKind::Layout,
         Target::Window(_) => ObjectKind::Window,

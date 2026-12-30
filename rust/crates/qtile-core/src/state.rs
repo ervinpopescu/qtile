@@ -1,10 +1,28 @@
 use crate::OutputSize;
-use crate::backend::OutputInfo;
+use crate::backend::{Capabilities, OutputInfo, WindowMeta};
 use crate::geom::{Rect, ReserveSource, Struts};
+use crate::idle::{IdleState, InhibitorId, InhibitorKind};
 use crate::layout::{Layout, Placement};
 use crate::screen::{self, Screen};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockState {
+    #[default]
+    Unlocked,
+    Locked,
+    Crashed,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WindowState {
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub urgent: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct WindowId(pub u64);
@@ -49,6 +67,31 @@ pub enum Event {
     SwapColumnRight,
     NextLayout,
     PrevLayout,
+    SessionLock(LockState),
+    AddInhibitor {
+        id: InhibitorId,
+        kind: InhibitorKind,
+    },
+    RemoveInhibitor(InhibitorId),
+    IdleTimeout {
+        seconds: u32,
+    },
+    IdleResume,
+    AddGroup {
+        name: String,
+        screen_affinity: Option<usize>,
+    },
+    RemoveGroup(GroupId),
+    SetWindowMeta {
+        window: WindowId,
+        meta: WindowMeta,
+    },
+    RequestClose(WindowId),
+    SetWindowState {
+        window: WindowId,
+        state: WindowState,
+    },
+    Shutdown,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -61,6 +104,13 @@ pub enum Effect {
     Focus(Option<WindowId>),
     WarpPointer { x: i32, y: i32 },
     ReloadConfig,
+    SetIdleInhibited(bool),
+    SetIdleTimers(Vec<u32>),
+    Close(WindowId),
+    ChangeVt(u32),
+    SyncWorkspaces,
+    SyncToplevel(WindowId),
+    Shutdown,
 }
 
 #[derive(Serialize)]
@@ -69,6 +119,8 @@ struct Window {
     group: GroupId,
     visible: bool,
     placement: Option<Placement>,
+    meta: WindowMeta,
+    state: WindowState,
 }
 
 #[derive(Default, Serialize)]
@@ -132,7 +184,11 @@ impl Group {
 pub struct Core {
     #[serde(skip)]
     last_id: u64,
+    #[serde(skip)]
+    capabilities: Capabilities,
     current_screen: ScreenId,
+    lock_state: LockState,
+    idle: IdleState,
     screens: BTreeMap<ScreenId, Screen>,
     groups: BTreeMap<GroupId, Group>,
     windows: BTreeMap<WindowId, Window>,
@@ -162,8 +218,42 @@ impl Core {
     /// Update a live window's title. Ignore retired or unknown IDs.
     pub fn set_title(&mut self, id: WindowId, title: String) {
         if let Some(win) = self.windows.get_mut(&id) {
+            win.meta.title = Some(title.clone());
             win.title = title;
         }
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Capabilities) {
+        self.capabilities = capabilities;
+    }
+
+    pub fn lock_state(&self) -> LockState {
+        self.lock_state
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.lock_state != LockState::Unlocked
+    }
+
+    pub fn idle_state(&self) -> &IdleState {
+        &self.idle
+    }
+
+    pub fn window_meta(&self, id: WindowId) -> Option<&WindowMeta> {
+        Some(&self.windows.get(&id)?.meta)
+    }
+
+    pub fn window_state(&self, id: WindowId) -> Option<WindowState> {
+        Some(self.windows.get(&id)?.state)
+    }
+
+    /// Replace configured idle timers (sorted, deduplicated, positive seconds).
+    pub fn set_idle_timers(&mut self, timers: Vec<u32>) -> Vec<Effect> {
+        self.idle
+            .set_timers(timers)
+            .map(Effect::SetIdleTimers)
+            .into_iter()
+            .collect()
     }
 
     pub fn placement(&self, id: WindowId) -> Option<(Placement, bool)> {
@@ -262,6 +352,8 @@ impl Core {
                         group,
                         visible: win.visible,
                         placement: win.placement,
+                        meta: win.meta.clone(),
+                        state: win.state,
                     },
                 ))
             })
@@ -321,11 +413,95 @@ impl Core {
         let rect = Rect { x: 0, y: 0, size };
         Self {
             last_id: 0,
+            capabilities: Capabilities::default(),
             current_screen: ScreenId(0),
+            lock_state: LockState::Unlocked,
+            idle: IdleState::default(),
             screens: BTreeMap::from([(ScreenId(0), Screen::new(GroupId(0), rect, None))]),
             groups,
             windows: BTreeMap::new(),
         }
+    }
+
+    fn sync_idle(&mut self, effects: &mut Vec<Effect>) {
+        let windows = &self.windows;
+        if let Some(inhibited) = self.idle.sync(self.lock_state, |id| {
+            windows.get(&id).is_some_and(|w| w.visible)
+        }) {
+            effects.push(Effect::SetIdleInhibited(inhibited));
+        }
+    }
+
+    fn push_sync_workspaces(&self, effects: &mut Vec<Effect>) {
+        if self.capabilities.workspace_export {
+            effects.push(Effect::SyncWorkspaces);
+        }
+    }
+
+    fn add_group(&mut self, name: String, screen_affinity: Option<usize>) -> Vec<Effect> {
+        let name = name.trim().to_owned();
+        if name.is_empty() || self.groups.values().any(|g| g.name == name) {
+            return vec![];
+        }
+        let Some(next) = self
+            .groups
+            .keys()
+            .next_back()
+            .map_or(Some(0), |id| id.0.checked_add(1))
+        else {
+            return vec![];
+        };
+        // shortcut: dynamic groups use default Max; clone empty configured layout list when Core stores it.
+        let mut group = Group::new(name, vec![Layout::max(true, 0, [0; 4])], 0);
+        group.screen_affinity = screen_affinity;
+        self.groups.insert(GroupId(next), group);
+        let mut effects = Vec::new();
+        self.push_sync_workspaces(&mut effects);
+        effects
+    }
+
+    fn remove_group(&mut self, id: GroupId) -> Vec<Effect> {
+        if !self.groups.contains_key(&id) || self.groups.len() <= self.screens.len() {
+            return vec![];
+        }
+        let prev = self.screen_snapshots();
+        let Some(&(_, _, old)) = prev.get(&self.current_screen) else {
+            return vec![];
+        };
+        let shown = self.is_group_visible(id);
+        let target = self
+            .groups
+            .keys()
+            .copied()
+            .find(|&gid| gid != id && (!shown || !self.is_group_visible(gid)));
+        let Some(target) = target else {
+            return vec![];
+        };
+        let Some(removed) = self.groups.remove(&id) else {
+            return vec![];
+        };
+        if let Some(dest) = self.groups.get_mut(&target) {
+            for win_id in removed.members {
+                dest.add(win_id);
+                if let Some(win) = self.windows.get_mut(&win_id) {
+                    win.group = target;
+                }
+            }
+            for win_id in removed.focus_history {
+                dest.focus(win_id);
+            }
+        }
+        for screen in self.screens.values_mut() {
+            if screen.group == id {
+                screen.group = target;
+            }
+            if screen.previous == Some(id) || screen.previous == Some(screen.group) {
+                screen.previous = None;
+            }
+        }
+        let mut effects = self.arrange(&prev, old);
+        self.push_sync_workspaces(&mut effects);
+        effects
     }
 
     pub fn current_screen(&self) -> ScreenId {
@@ -543,10 +719,19 @@ impl Core {
         if switch_group {
             self.select_group(self.current_screen, target);
         }
+        let urgent = self.windows.get(&window).is_some_and(|w| w.state.urgent);
         if target == active || switch_group || touched_visible {
-            self.arrange(&prev, old)
+            let mut effects = self.arrange(&prev, old);
+            if switch_group || urgent {
+                self.push_sync_workspaces(&mut effects);
+            }
+            effects
         } else {
-            vec![]
+            let mut effects = Vec::new();
+            if urgent {
+                self.push_sync_workspaces(&mut effects);
+            }
+            effects
         }
     }
 
@@ -625,7 +810,87 @@ impl Core {
             return vec![];
         };
         let mut warp = false;
+        let mut sync_ws = false;
         match event {
+            Event::SessionLock(next) => {
+                if self.lock_state == LockState::Crashed || self.lock_state == next {
+                    return vec![];
+                }
+                self.lock_state = next;
+                let mut effects = Vec::new();
+                self.sync_idle(&mut effects);
+                return effects;
+            }
+            Event::AddInhibitor { id, kind } => {
+                self.idle.insert(id, kind);
+                let mut effects = Vec::new();
+                self.sync_idle(&mut effects);
+                return effects;
+            }
+            Event::RemoveInhibitor(id) => {
+                let mut effects = Vec::new();
+                if self.idle.remove(id) {
+                    self.sync_idle(&mut effects);
+                }
+                return effects;
+            }
+            Event::IdleTimeout { seconds } => {
+                self.idle.on_timeout(seconds);
+                return vec![];
+            }
+            Event::IdleResume => {
+                self.idle.on_resume();
+                return vec![];
+            }
+            Event::AddGroup {
+                name,
+                screen_affinity,
+            } => return self.add_group(name, screen_affinity),
+            Event::RemoveGroup(id) => return self.remove_group(id),
+            Event::SetWindowMeta { window, meta } => {
+                let Some(win) = self.windows.get_mut(&window) else {
+                    return vec![];
+                };
+                if win.meta == meta {
+                    return vec![];
+                }
+                if let Some(title) = &meta.title {
+                    win.title = title.clone();
+                }
+                win.meta = meta;
+                return vec![Effect::SyncToplevel(window)];
+            }
+            Event::RequestClose(window) => {
+                return self
+                    .windows
+                    .contains_key(&window)
+                    .then_some(Effect::Close(window))
+                    .into_iter()
+                    .collect();
+            }
+            Event::SetWindowState { window, state } => {
+                let Some(win) = self.windows.get_mut(&window) else {
+                    return vec![];
+                };
+                if win.state == state {
+                    return vec![];
+                }
+                let urgent_changed = win.state.urgent != state.urgent;
+                win.state = state;
+                let mut effects = vec![Effect::SyncToplevel(window)];
+                if urgent_changed {
+                    self.push_sync_workspaces(&mut effects);
+                }
+                return effects;
+            }
+            Event::Shutdown => {
+                let mut effects = Vec::new();
+                if self.capabilities.owns_clients {
+                    effects.extend(self.windows.keys().copied().map(Effect::Close));
+                }
+                effects.push(Effect::Shutdown);
+                return effects;
+            }
             Event::NextLayout | Event::PrevLayout => {
                 if let Some(group) = self.groups.get_mut(&cur_group) {
                     group.layout_index = crate::layout::cycle(
@@ -647,10 +912,15 @@ impl Core {
                 self.windows.insert(
                     id,
                     Window {
+                        meta: WindowMeta {
+                            title: (!title.is_empty()).then(|| title.clone()),
+                            ..WindowMeta::default()
+                        },
                         title,
                         group: cur_group,
                         visible: false,
                         placement: None,
+                        state: WindowState::default(),
                     },
                 );
             }
@@ -683,16 +953,26 @@ impl Core {
                 }
                 self.current_screen = id;
                 warp = true;
+                sync_ws = true;
             }
             Event::Remove(id) => {
                 let Some(win) = self.windows.remove(&id) else {
                     return vec![];
                 };
+                let dropped_inhibitor = self.idle.remove_window(id);
                 if let Some(owner) = self.groups.get_mut(&win.group) {
                     owner.remove(id);
                 }
+                sync_ws = win.state.urgent;
                 if !win.visible {
-                    return vec![];
+                    let mut effects = Vec::new();
+                    if dropped_inhibitor {
+                        self.sync_idle(&mut effects);
+                    }
+                    if sync_ws {
+                        self.push_sync_workspaces(&mut effects);
+                    }
+                    return effects;
                 }
             }
             Event::Resize(size) => {
@@ -711,6 +991,7 @@ impl Core {
                     &mut self.groups,
                     outputs,
                 );
+                sync_ws = true;
             }
             Event::SetReserve {
                 screen,
@@ -729,6 +1010,7 @@ impl Core {
                 if !self.groups.contains_key(&id) || !self.select_group(target_screen, id) {
                     return vec![];
                 }
+                sync_ws = true;
             }
             Event::ToGroup {
                 window,
@@ -751,6 +1033,7 @@ impl Core {
                     dest.add(window);
                 }
                 win.group = target;
+                sync_ws = switch_group || win.state.urgent;
                 if switch_group {
                     self.select_group(self.current_screen, target);
                 }
@@ -772,6 +1055,9 @@ impl Core {
         let mut effects = self.arrange(&prev, old);
         if warp && let Some(effect) = self.warp_effect(self.focus()) {
             effects.push(effect);
+        }
+        if sync_ws {
+            self.push_sync_workspaces(&mut effects);
         }
         effects
     }
@@ -828,6 +1114,7 @@ impl Core {
         if old != new {
             effects.push(Effect::Focus(new));
         }
+        self.sync_idle(&mut effects);
         effects
     }
 }
@@ -1083,8 +1370,15 @@ mod tests {
                         }
                         Effect::Focus(id) => focused = id,
                         Effect::WarpPointer { .. } => {}
-                        Effect::ReloadConfig => {
-                            return Err(TestCaseError::fail("unexpected reload effect"));
+                        Effect::ReloadConfig
+                        | Effect::SetIdleInhibited(_)
+                        | Effect::SetIdleTimers(_)
+                        | Effect::Close(_)
+                        | Effect::ChangeVt(_)
+                        | Effect::SyncWorkspaces
+                        | Effect::SyncToplevel(_)
+                        | Effect::Shutdown => {
+                            return Err(TestCaseError::fail("unexpected session effect"));
                         }
                     }
                 }

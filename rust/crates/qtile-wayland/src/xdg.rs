@@ -72,10 +72,20 @@ pub(crate) fn reap_dead(state: &mut State) {
 }
 
 pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
-    if effects
-        .iter()
-        .all(|e| matches!(e, Effect::ReloadConfig | Effect::WarpPointer { .. }))
-    {
+    if effects.iter().all(|e| {
+        matches!(
+            e,
+            Effect::ReloadConfig
+                | Effect::WarpPointer { .. }
+                | Effect::SetIdleInhibited(_)
+                | Effect::SetIdleTimers(_)
+                | Effect::Close(_)
+                | Effect::ChangeVt(_)
+                | Effect::SyncWorkspaces
+                | Effect::SyncToplevel(_)
+                | Effect::Shutdown
+        )
+    }) {
         return;
     }
     state.dirty = true;

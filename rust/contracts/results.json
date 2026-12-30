@@ -46,14 +46,14 @@
     },
     "command:core.change_vt": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/core.py:822"
     },
     "command:core.commands": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:237"
     },
     "command:core.doc": {
@@ -70,8 +70,8 @@
     },
     "command:core.flush": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/core.py:759"
     },
     "command:core.function": {
@@ -136,8 +136,8 @@
     },
     "command:core.session_lock_status": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/core.py:910"
     },
     "command:core.set_idle_inhibitor": {

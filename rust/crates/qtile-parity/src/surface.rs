@@ -139,6 +139,11 @@ pub fn dump() -> Result<Contract<Descriptor>> {
             ),
         ]);
         match (spec.object, spec.layout) {
+            (ObjectKind::Core, _) => {
+                contract
+                    .items
+                    .insert(format!("command:core.{}", spec.name), descriptor);
+            }
             (ObjectKind::Root, _) => {
                 contract
                     .items

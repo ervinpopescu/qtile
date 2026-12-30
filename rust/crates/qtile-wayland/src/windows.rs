@@ -368,7 +368,15 @@ impl Windows {
                             .then(|| entry.toplevel.wl_surface().clone())
                     }));
                 }
-                Effect::ReloadConfig | Effect::WarpPointer { .. } => {}
+                Effect::ReloadConfig
+                | Effect::WarpPointer { .. }
+                | Effect::SetIdleInhibited(_)
+                | Effect::SetIdleTimers(_)
+                | Effect::Close(_)
+                | Effect::ChangeVt(_)
+                | Effect::SyncWorkspaces
+                | Effect::SyncToplevel(_)
+                | Effect::Shutdown => {}
             }
         }
         // Coalesce Show/Place and Focus into one configure per changed toplevel.
