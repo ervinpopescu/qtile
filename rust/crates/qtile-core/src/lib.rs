@@ -3,13 +3,15 @@
 pub mod backend;
 pub mod command;
 pub mod geom;
+pub mod idle;
 pub mod keys;
 pub mod layout;
 mod screen;
 mod state;
 pub use backend::{Backend, BackendError, Capabilities, OutputId, OutputInfo, WindowMeta};
 pub use geom::{Rect, ReserveSource, Struts};
-pub use state::{Core, Effect, Event, Group, GroupId, ScreenId, WindowId};
+pub use idle::{IdleState, IdleTimeout, InhibitorId, InhibitorKind};
+pub use state::{Core, Effect, Event, Group, GroupId, LockState, ScreenId, WindowId, WindowState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct OutputSize {

@@ -2,8 +2,8 @@ use crate::surface::Result;
 use qtile_config::{Config, Layout};
 use qtile_core::command::{Map, Target};
 use qtile_core::{
-    Core, Effect, Event, OutputId, OutputInfo, OutputSize, Rect, ReserveSource, ScreenId, Struts,
-    WindowId,
+    Capabilities, Core, Effect, Event, InhibitorId, InhibitorKind, LockState, OutputId, OutputInfo,
+    OutputSize, Rect, ReserveSource, ScreenId, Struts, WindowId, WindowMeta, WindowState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -103,7 +103,11 @@ pub fn configured(cfg: &Config, size: OutputSize) -> Result<Core> {
     Core::with_groups(size, groups).ok_or_else(|| "invalid groups".into())
 }
 
-fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec<Effect>> {
+fn apply(
+    line: &str,
+    core: &mut Core,
+    initial: Option<OutputSize>,
+) -> Result<(Vec<Effect>, Option<String>)> {
     let Step::Do((name, arg)): Step<(String, Value)> = serde_json::from_str(line)?;
     if name == "configure" {
         let size = initial.ok_or("configure must be first")?;
@@ -115,7 +119,7 @@ fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec
                 _ => return Err("expected one screen".into()),
             };
             *core = configured(&cfg, size)?;
-            return Ok(vec![]);
+            return Ok((vec![], None));
         }
         let list: Vec<Layout> = match arg {
             Value::Array(_) => serde_json::from_value(arg)?,
@@ -123,9 +127,117 @@ fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec
         };
         *core = Core::with_layouts(size, list.iter().map(Layout::build).collect(), 0)
             .ok_or("empty layout list")?;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     match (name.as_str(), arg) {
+        ("set_capabilities", Value::Object(map)) => {
+            core.set_capabilities(Capabilities {
+                owns_clients: map
+                    .get("owns_clients")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                workspace_export: map
+                    .get("workspace_export")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                ..Capabilities::default()
+            });
+            return Ok((vec![], None));
+        }
+        ("dispatch", Value::Object(map)) => {
+            let target = match map.get("target").and_then(Value::as_str).unwrap_or("root") {
+                "core" => Target::Core,
+                "root" => Target::Root,
+                "group" => Target::Group(None),
+                "window" => Target::Window(None),
+                "screen" => Target::Screen(None),
+                other => return Err(format!("invalid dispatch target: {other}").into()),
+            };
+            let cmd = map
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("missing command name")?;
+            let args = map
+                .get("args")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            return Ok(
+                match core.dispatch(&target, cmd, args, &Map::new(), false) {
+                    Ok(out) => (out.effects, None),
+                    Err(err) => (vec![], Some(err.message)),
+                },
+            );
+        }
+        ("session_lock", Value::String(state)) => Ok(Event::SessionLock(match state.as_str() {
+            "unlocked" => LockState::Unlocked,
+            "locked" => LockState::Locked,
+            "crashed" => LockState::Crashed,
+            other => return Err(format!("invalid lock state: {other}").into()),
+        })),
+        ("add_inhibitor", Value::Object(map)) => {
+            let id = InhibitorId(
+                map.get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or("inhibitor id")?,
+            );
+            let visible = map.get("visible").and_then(Value::as_bool).unwrap_or(false);
+            let kind = match map.get("kind").and_then(Value::as_str).ok_or("kind")? {
+                "application" => InhibitorKind::Application(WindowId(
+                    map.get("window").and_then(Value::as_u64).ok_or("window")?,
+                )),
+                "layer" => InhibitorKind::Layer { visible },
+                "session_lock" => InhibitorKind::SessionLock { visible },
+                "manual" => InhibitorKind::Manual,
+                other => return Err(format!("invalid inhibitor kind: {other}").into()),
+            };
+            Ok(Event::AddInhibitor { id, kind })
+        }
+        ("remove_inhibitor", value) => Ok(Event::RemoveInhibitor(InhibitorId(
+            value.as_u64().ok_or("inhibitor id")?,
+        ))),
+        ("idle_timeout", value) => Ok(Event::IdleTimeout {
+            seconds: u32::try_from(value.as_u64().ok_or("seconds")?)?,
+        }),
+        ("idle_resume", Value::Null) => Ok(Event::IdleResume),
+        ("add_group", Value::String(name)) => Ok(Event::AddGroup {
+            name,
+            screen_affinity: None,
+        }),
+        ("remove_group", Value::String(name)) => {
+            let id = core
+                .group_entries()
+                .find(|(_, g)| g.name == name)
+                .map(|(id, _)| id)
+                .ok_or_else(|| format!("unknown group: {name}"))?;
+            Ok(Event::RemoveGroup(id))
+        }
+        ("set_window_meta", Value::Object(map)) => {
+            let window = WindowId(map.get("window").and_then(Value::as_u64).ok_or("window")?);
+            let meta = WindowMeta {
+                title: map.get("title").and_then(Value::as_str).map(str::to_owned),
+                app_id: map.get("app_id").and_then(Value::as_str).map(str::to_owned),
+                ..WindowMeta::default()
+            };
+            Ok(Event::SetWindowMeta { window, meta })
+        }
+        ("set_window_state", Value::Object(map)) => {
+            let window = WindowId(map.get("window").and_then(Value::as_u64).ok_or("window")?);
+            let flag = |k| map.get(k).and_then(Value::as_bool).unwrap_or(false);
+            Ok(Event::SetWindowState {
+                window,
+                state: WindowState {
+                    fullscreen: flag("fullscreen"),
+                    maximized: flag("maximized"),
+                    minimized: flag("minimized"),
+                    urgent: flag("urgent"),
+                },
+            })
+        }
+        ("request_close", value) => Ok(Event::RequestClose(WindowId(
+            value.as_u64().ok_or("window")?,
+        ))),
+        ("shutdown", Value::Null) => Ok(Event::Shutdown),
         ("open_window", Value::String(title)) => Ok(Event::Map(title)),
         (target @ ("layout" | "root"), Value::String(name)) => command(core, target, &name),
         ("window.togroup", args @ Value::Object(_)) => {
@@ -169,7 +281,7 @@ fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec
                 &kwargs,
                 false,
             )?;
-            return Ok(out.effects);
+            return Ok((out.effects, None));
         }
         ("focus_window" | "kill_window", value) => {
             let id = WindowId(
@@ -189,7 +301,7 @@ fn apply(line: &str, core: &mut Core, initial: Option<OutputSize>) -> Result<Vec
         }
         _ => Err(format!("invalid action: {name}").into()),
     }
-    .map(|event| core.handle(event))
+    .map(|event| (core.handle(event), None))
 }
 
 #[derive(Serialize)]
@@ -204,6 +316,8 @@ struct State<'a> {
 struct Frame<'a> {
     state: State<'a>,
     effects: Vec<Effect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 pub fn run(path: &str) -> Result<()> {
@@ -218,14 +332,21 @@ fn drive(path: &str, input: impl BufRead, mut out: impl Write) -> Result<()> {
         return Err("empty scenario".into());
     }
     for (index, line) in lines.enumerate() {
-        let effects = apply(&line?, &mut core, (index == 0).then_some(size))
+        let (effects, error) = apply(&line?, &mut core, (index == 0).then_some(size))
             .map_err(|e| format!("{path}:{}: {e}", index + 1))?;
         let state = State {
             layout: core.layout(),
             focus: core.focus(),
             core: &core,
         };
-        serde_json::to_writer(&mut out, &Frame { state, effects })?;
+        serde_json::to_writer(
+            &mut out,
+            &Frame {
+                state,
+                effects,
+                error,
+            },
+        )?;
         writeln!(out)?;
     }
     Ok(())
@@ -367,6 +488,85 @@ mod tests {
         assert_eq!(
             zero.pointer("/state/screens/0/group"),
             Some(&Value::from(1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drives_lock_gating_inhibitors_groups_and_shutdown() -> Result<()> {
+        let input = include_bytes!("../../../fixtures/session.jsonl");
+        let mut output = Vec::new();
+        drive("session", input.as_slice(), &mut output)?;
+        let frames = serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let [
+            _,
+            _,
+            _,
+            inhibited,
+            timeout,
+            locked,
+            blocked,
+            vt,
+            lock_inh,
+            _,
+            crashed,
+            added,
+            removed,
+            state,
+            shutdown,
+        ] = frames.as_slice()
+        else {
+            return Err("expected 15 frames".into());
+        };
+        assert_eq!(
+            inhibited.pointer("/state/idle/inhibited"),
+            Some(&Value::from(true))
+        );
+        assert_eq!(
+            timeout.pointer("/state/idle/last_timeout/inhibited"),
+            Some(&Value::from(true))
+        );
+        assert_eq!(
+            locked.pointer("/state/lock_state"),
+            Some(&Value::from("locked"))
+        );
+        assert_eq!(
+            locked.pointer("/state/idle/inhibited"),
+            Some(&Value::from(false))
+        );
+        assert!(
+            blocked
+                .pointer("/error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.contains("locked"))
+        );
+        assert_eq!(vt.pointer("/effects/0/change_vt"), Some(&Value::from(2)));
+        assert_eq!(
+            lock_inh.pointer("/effects/0/set_idle_inhibited"),
+            Some(&Value::from(true))
+        );
+        assert_eq!(
+            crashed.pointer("/state/lock_state"),
+            Some(&Value::from("crashed"))
+        );
+        assert_eq!(
+            added.pointer("/effects/0"),
+            Some(&Value::from("sync_workspaces"))
+        );
+        assert_eq!(
+            removed.pointer("/effects/0"),
+            Some(&Value::from("sync_workspaces"))
+        );
+        assert_eq!(
+            state.pointer("/effects/0/sync_toplevel"),
+            Some(&Value::from(1))
+        );
+        assert_eq!(shutdown.pointer("/effects/0/close"), Some(&Value::from(1)));
+        assert_eq!(
+            shutdown.pointer("/effects/1"),
+            Some(&Value::from("shutdown"))
         );
         Ok(())
     }

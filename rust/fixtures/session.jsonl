@@ -1,0 +1,15 @@
+{"do":["configure","group = [{name='a'}, {name='b'}]\nlayout = [{type='max'}]"]}
+{"do":["set_capabilities",{"owns_clients":true,"workspace_export":true}]}
+{"do":["open_window","media"]}
+{"do":["add_inhibitor",{"id":1,"kind":"application","window":1}]}
+{"do":["idle_timeout",300]}
+{"do":["session_lock","locked"]}
+{"do":["dispatch",{"target":"root","name":"status"}]}
+{"do":["dispatch",{"target":"core","name":"change_vt","args":[2]}]}
+{"do":["add_inhibitor",{"id":2,"kind":"session_lock","visible":true}]}
+{"do":["session_lock","crashed"]}
+{"do":["session_lock","unlocked"]}
+{"do":["add_group","docs"]}
+{"do":["remove_group","docs"]}
+{"do":["set_window_state",{"window":1,"fullscreen":true}]}
+{"do":["shutdown",null]}

@@ -1234,5 +1234,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(trimmed.groups[0].name, "a");
+
+        // Core commands validate through Target::Core and reject invalid arguments.
+        let core_cfg = parse(
+            "group=[{name='a'}]\nlayout=[{type='max'}]\n\
+            [[key]]\nbind='ctrl+mod1+F2'\nrun=[{cmd='core.change_vt',args=[2]}]\n\
+            [[key]]\nbind='ctrl+mod1+F3'\nrun=[{cmd='core.flush'}]\n",
+        )
+        .unwrap();
+        assert_eq!(core_cfg.keys.len(), 2);
+        assert!(core_cfg.keys[0].build().is_ok());
+        assert!(core_cfg.keys[1].build().is_ok());
+        assert!(
+            parse(
+                "group=[{name='a'}]\nlayout=[{type='max'}]\n\
+                [[key]]\nbind='ctrl+mod1+F2'\nrun=[{cmd='core.change_vt',args=['two']}]\n",
+            )
+            .is_err()
+        );
     }
 }

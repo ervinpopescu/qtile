@@ -22,6 +22,7 @@ pub struct ToGroup {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKind {
+    Core,
     Root,
     Group,
     Layout,
@@ -63,6 +64,7 @@ pub struct CommandSpec {
     pub name: &'static str,
     pub args: &'static [ArgSpec],
     pub returns: Option<&'static str>,
+    pub allow_when_locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +83,7 @@ pub enum TargetStep {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    Core,
     Root,
     Group(Option<String>),
     Layout {
@@ -160,16 +163,31 @@ const fn cmd(
         name,
         args,
         returns,
+        allow_when_locked: false,
+    }
+}
+
+const fn cmd_locked(
+    object: ObjectKind,
+    layout: Option<&'static str>,
+    name: &'static str,
+    args: &'static [ArgSpec],
+    returns: Option<&'static str>,
+) -> CommandSpec {
+    CommandSpec {
+        allow_when_locked: true,
+        ..cmd(object, layout, name, args, returns)
     }
 }
 
 use ArgKind::{Bool, Int, OptInt, OptStr, Str, VarArgs, VarKwargs};
 use DefaultValue::{Bool as DBool, None as Req, Null};
-use ObjectKind::{Group as G, Layout as L, Root as R, Screen as S, Window as W};
+use ObjectKind::{Core as C, Group as G, Layout as L, Root as R, Screen as S, Window as W};
 
 const ITEMS_ARGS: &[ArgSpec] = &[arg("name", Str, Req, Some("str"))];
 const OPT_GROUP: &[ArgSpec] = &[arg("name", OptStr, Null, Some("str | None"))];
 const TO_SCREEN_ARGS: &[ArgSpec] = &[arg("n", Int, Req, Some("int"))];
+const VT_ARGS: &[ArgSpec] = &[arg("vt", Int, Req, Some("int"))];
 const RECONFIGURE_ARGS: &[ArgSpec] = &[
     arg("_", VarArgs, Req, Some("list[Any]")),
     arg("__", VarKwargs, Req, Some("dict[Any, Any]")),
@@ -188,6 +206,10 @@ const CMDS_RET: Option<&str> = Some("list[str]");
 const DICT_RET: Option<&str> = Some("dict[str, Any]");
 
 const COMMANDS: &[CommandSpec] = &[
+    cmd_locked(C, None, "flush", &[], Some("None")),
+    cmd_locked(C, None, "change_vt", VT_ARGS, Some("bool")),
+    cmd_locked(C, None, "session_lock_status", &[], Some("bool")),
+    cmd_locked(C, None, "commands", &[], CMDS_RET),
     cmd(R, None, "status", &[], Some("Literal['OK']")),
     cmd(R, None, "windows", &[], Some("list[dict[str, Any]]")),
     cmd(
@@ -212,11 +234,11 @@ const COMMANDS: &[CommandSpec] = &[
     ),
     cmd(R, None, "reload_config", &[], Some("None")),
     cmd(R, None, "restart", &[], Some("None")),
-    cmd(R, None, "commands", &[], CMDS_RET),
+    cmd_locked(R, None, "commands", &[], CMDS_RET),
     cmd(R, None, "items", ITEMS_ARGS, ITEMS_RET),
     cmd(G, None, "toscreen", TOSCREEN_ARGS, None),
     cmd(G, None, "info", &[], None),
-    cmd(G, None, "commands", &[], CMDS_RET),
+    cmd_locked(G, None, "commands", &[], CMDS_RET),
     cmd(G, None, "items", ITEMS_ARGS, ITEMS_RET),
     cmd(L, Some("Max"), "up", &[], None),
     cmd(L, Some("Max"), "previous", &[], None),
@@ -230,19 +252,24 @@ const COMMANDS: &[CommandSpec] = &[
     cmd(L, Some("Columns"), "swap_column_left", &[], None),
     cmd(L, Some("Columns"), "swap_column_right", &[], None),
     cmd(L, None, "info", &[], DICT_RET),
-    cmd(L, None, "commands", &[], CMDS_RET),
+    cmd_locked(L, None, "commands", &[], CMDS_RET),
     cmd(L, None, "items", ITEMS_ARGS, ITEMS_RET),
     cmd(W, None, "togroup", TOGROUP_ARGS, Some("None")),
     cmd(W, None, "info", &[], Some("dict")),
-    cmd(W, None, "commands", &[], CMDS_RET),
+    cmd_locked(W, None, "commands", &[], CMDS_RET),
     cmd(W, None, "items", ITEMS_ARGS, ITEMS_RET),
     cmd(S, None, "info", &[], DICT_RET),
-    cmd(S, None, "commands", &[], CMDS_RET),
+    cmd_locked(S, None, "commands", &[], CMDS_RET),
     cmd(S, None, "items", ITEMS_ARGS, ITEMS_RET),
 ];
 
 pub fn registry() -> &'static [CommandSpec] {
     COMMANDS
+}
+
+/// Shared lock-gate check for IPC and key bindings against the command registry.
+pub fn is_allowed_when_locked(object: ObjectKind, name: &str) -> bool {
+    find_command(object, name, None).is_some_and(|spec| spec.allow_when_locked)
 }
 
 fn layout_names(layout: &Layout) -> (&'static str, &'static str) {
@@ -440,6 +467,7 @@ impl Core {
 
     fn inspect_target(&self, target: &Target) -> Result<Resolved, CommandError> {
         Ok(match target {
+            Target::Core => (C, None, None, None, None),
             Target::Root => (R, None, None, None, None),
             Target::Group(g) => (
                 G,
@@ -506,6 +534,16 @@ impl Core {
         Ok(cur)
     }
 
+    /// Reject commands disallowed while the session is locked or crashed.
+    pub fn check_locked(&self, object: ObjectKind, name: &str) -> Result<(), CommandError> {
+        if self.is_locked() && !is_allowed_when_locked(object, name) {
+            return Err(CommandError::command(format!(
+                "{name} cannot be called when session is locked."
+            )));
+        }
+        Ok(())
+    }
+
     pub fn dispatch(
         &mut self,
         target: &Target,
@@ -525,6 +563,7 @@ impl Core {
         let filter = layout_class.map(|c| [c]);
         let spec = find_command(kind, name, filter.as_ref().map(|f| f.as_slice()))
             .ok_or_else(|| CommandError::command(format!("no such command: {name}")))?;
+        self.check_locked(kind, name)?;
         let bound = bind_args(spec, args, kwargs, lifted)?;
         match name {
             "commands" => return out(command_names(kind, layout_class), vec![]),
@@ -541,6 +580,19 @@ impl Core {
             _ => {}
         }
         match (kind, name) {
+            (C, "flush") => out(Value::Null, vec![]),
+            (C, "session_lock_status") => out(Value::Bool(self.is_locked()), vec![]),
+            (C, "change_vt") => {
+                let raw = bound
+                    .first()
+                    .ok_or_else(|| CommandError::exception("missing required argument: vt"))?;
+                let vt = raw
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| CommandError::command(format!("invalid vt: {raw}")))?;
+                out(Value::Bool(true), vec![Effect::ChangeVt(vt)])
+            }
             (R, "status") => out(json!("OK"), vec![]),
             (R, "windows") => out(
                 Value::Array(
