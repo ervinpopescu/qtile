@@ -26,7 +26,13 @@ fn move_last_client_and_restore_destination_focus_on_hidden_close() -> Result {
     assert!(core.handle(core.toscreen("a", toggle())?).is_empty());
     let b = core.toscreen("b", ToScreen::default())?;
     assert_eq!(core.handle(b), [Effect::Hide(one), Effect::Focus(None)]);
-    assert!(core.handle(Event::Focus(one)).is_empty());
+    assert!(
+        core.handle(Event::Focus {
+            window: one,
+            warp: false
+        })
+        .is_empty()
+    );
     assert_eq!(core.focus(), None);
     core.handle(Event::Map("two".into()));
     // Without a name the target is b, or the previous group a if toggled.

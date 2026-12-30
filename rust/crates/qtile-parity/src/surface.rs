@@ -101,21 +101,28 @@ pub fn dump() -> Result<Contract<Descriptor>> {
             .items
             .insert(format!("layout:{layout}"), Map::new());
     }
-    use qtile_core::command::{DefaultValue, ObjectKind, registry};
+    use qtile_core::command::{ArgKind, DefaultValue, ObjectKind, registry};
     for spec in registry() {
         let mut arguments = Vec::with_capacity(spec.args.len());
         for arg in spec.args {
+            let kind = match arg.kind {
+                ArgKind::VarArgs => "var_positional",
+                ArgKind::VarKwargs => "var_keyword",
+                _ => "positional_or_keyword",
+            };
             let mut field = Map::from_iter([
                 ("name".into(), arg.name.into()),
-                ("kind".into(), "positional_or_keyword".into()),
+                ("kind".into(), kind.into()),
             ]);
-            match arg.default {
-                DefaultValue::None => {}
-                DefaultValue::Null => {
-                    field.insert("default".into(), serde_json::json!({"value": null}));
-                }
-                DefaultValue::Bool(b) => {
-                    field.insert("default".into(), serde_json::json!({"value": b}));
+            if !matches!(arg.kind, ArgKind::VarArgs | ArgKind::VarKwargs) {
+                match arg.default {
+                    DefaultValue::None => {}
+                    DefaultValue::Null => {
+                        field.insert("default".into(), serde_json::json!({"value": null}));
+                    }
+                    DefaultValue::Bool(b) => {
+                        field.insert("default".into(), serde_json::json!({"value": b}));
+                    }
                 }
             }
             if let Some(annotation) = arg.annotation {

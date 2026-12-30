@@ -2686,8 +2686,8 @@
     },
     "command:root.next_screen": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1555"
     },
     "command:root.next_urgent": {
@@ -2710,8 +2710,8 @@
     },
     "command:root.prev_screen": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1560"
     },
     "command:root.qtile_info": {
@@ -2728,8 +2728,8 @@
     },
     "command:root.reconfigure_screens": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:547"
     },
     "command:root.reload_config": {
@@ -2830,8 +2830,8 @@
     },
     "command:root.to_screen": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1544"
     },
     "command:root.togroup": {

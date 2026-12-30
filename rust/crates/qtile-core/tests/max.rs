@@ -10,11 +10,20 @@ fn wraps_in_layout_order_and_removes_current() -> Result<(), &'static str> {
     assert_eq!(core.focus(), Some(a));
     core.handle(Event::Up);
     assert_eq!(core.focus(), Some(b));
-    core.handle(Event::Focus(a));
+    core.handle(Event::Focus {
+        window: a,
+        warp: false,
+    });
     core.handle(Event::Map("three".into()));
     assert_eq!(core.layout().ok_or("layout")?.clients(), &[a, c, b]);
-    core.handle(Event::Focus(b));
-    core.handle(Event::Focus(c));
+    core.handle(Event::Focus {
+        window: b,
+        warp: false,
+    });
+    core.handle(Event::Focus {
+        window: c,
+        warp: false,
+    });
     core.handle(Event::Remove(c));
     assert_eq!(core.focus(), Some(a));
     Ok(())
@@ -27,7 +36,10 @@ fn layered_max_raises_focus_and_clips_insets() -> Result<(), &'static str> {
     core.handle(Event::Map("one".into()));
     core.handle(Event::Map("two".into()));
     let a = WindowId(1);
-    let effects = core.handle(Event::Focus(a));
+    let effects = core.handle(Event::Focus {
+        window: a,
+        warp: false,
+    });
     assert!(effects.contains(&Effect::Raise(a)));
     for id in core.members() {
         let (p, visible) = core.placement(*id).ok_or("missing client")?;

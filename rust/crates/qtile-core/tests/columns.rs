@@ -57,7 +57,10 @@ fn focus_sets_the_insertion_row_and_tiny_cells_stay_positive() -> Result {
         core.layout().ok_or("layout")?.clients(),
         [1, 2, 4, 3].map(WindowId)
     );
-    core.handle(Event::Focus(WindowId(3)));
+    core.handle(Event::Focus {
+        window: WindowId(3),
+        warp: false,
+    });
     core.handle(Event::Map("same".into()));
     assert_eq!(
         core.layout().ok_or("layout")?.clients(),

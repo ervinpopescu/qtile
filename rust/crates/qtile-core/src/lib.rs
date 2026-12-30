@@ -5,6 +5,7 @@ pub mod command;
 pub mod geom;
 pub mod keys;
 pub mod layout;
+mod screen;
 mod state;
 pub use backend::{Backend, BackendError, Capabilities, OutputId, OutputInfo, WindowMeta};
 pub use geom::{Rect, ReserveSource, Struts};

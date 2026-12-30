@@ -1,0 +1,11 @@
+{"do":["configure","group = [{name='a'}, {name='b'}]\nlayout = [{type='max'}]"]}
+{"do":["sync_outputs",[{"id":1,"port":"DP-1","make":"Acme","model":"M1","serial":"1","x":0,"y":0,"width":800,"height":600},{"id":2,"port":"DP-2","make":"Acme","model":"M2","serial":"2","x":800,"y":0,"width":800,"height":600}]]}
+{"do":["open_window","left"]}
+{"do":["focus_screen",1]}
+{"do":["open_window","right"]}
+{"do":["group[a].toscreen",{"screen":1}]}
+{"do":["set_reserve",{"screen":0,"source":"layer_shell","struts":{"top":30}}]}
+{"do":["set_reserve",{"screen":0,"source":"layer_shell","struts":{}}]}
+{"do":["sync_outputs",[{"id":1,"port":"DP-1","make":"Acme","model":"M1","serial":"1","x":0,"y":0,"width":800,"height":600}]]}
+{"do":["sync_outputs",[{"id":1,"port":"DP-1","make":"Acme","model":"M1","serial":"1","x":0,"y":0,"width":800,"height":600},{"id":2,"port":"DP-2","make":"Acme","model":"M2","serial":"2","x":800,"y":0,"width":800,"height":600}]]}
+{"do":["sync_outputs",[]]}
