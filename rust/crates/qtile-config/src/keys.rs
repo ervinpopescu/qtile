@@ -114,7 +114,7 @@ pub(crate) struct KeyInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ActionInput {
+pub(crate) struct ActionInput {
     cmd: Option<Spanned<String>>,
     spawn: Option<Spanned<Vec<Spanned<String>>>>,
     args: Option<Spanned<Vec<Spanned<toml::Value>>>>,
@@ -127,6 +127,30 @@ struct WhenInput {
     layout: Option<Spanned<Vec<Spanned<String>>>>,
 }
 
+pub(crate) fn check_action_shapes(
+    entries: &[Spanned<DeValue<'_>>],
+    prefix: &str,
+    at: &impl Fn(usize, &str) -> String,
+) -> Result<(), String> {
+    for action in entries {
+        let Some(fields) = action.get_ref().as_table() else {
+            return Err(at(
+                action.span().start,
+                &format!("expected a {prefix} table"),
+            ));
+        };
+        if let Some(when) = fields.get("when")
+            && !when.get_ref().is_table()
+        {
+            return Err(at(
+                when.span().start,
+                &format!("{prefix}.when must be a table"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_key_shapes(
     entries: &[Spanned<DeValue<'_>>],
     at: impl Fn(usize, &str) -> String,
@@ -136,16 +160,7 @@ pub(crate) fn check_key_shapes(
             return Err(at(entry.span().start, "expected a key table"));
         };
         if let Some(run) = table.get("run").and_then(|v| v.get_ref().as_array()) {
-            for action in run {
-                let Some(fields) = action.get_ref().as_table() else {
-                    return Err(at(action.span().start, "expected a key.run table"));
-                };
-                if let Some(when) = fields.get("when")
-                    && !when.get_ref().is_table()
-                {
-                    return Err(at(when.span().start, "key.run.when must be a table"));
-                }
-            }
+            check_action_shapes(run, "key.run", &at)?;
         }
     }
     Ok(())
@@ -546,37 +561,15 @@ fn validate_command(
     Ok((target.to_owned(), name.to_owned()))
 }
 
-pub(crate) fn build_key(
-    input: KeyInput,
+pub(crate) fn build_actions(
+    raw_actions: Vec<Spanned<ActionInput>>,
     vars: &BTreeMap<String, String>,
     configured_layouts: &[&str],
     groups: &BTreeSet<String>,
-    seen_binds: &mut BTreeSet<(Vec<Modifier>, String)>,
     budget: &mut usize,
-    loc: impl Fn(usize) -> SourceLocation,
-) -> Result<KeyBinding, String> {
-    let at = |offset, msg: &str| loc(offset).format(msg, None);
-    let bind_offset = input.bind.span().start;
-    let bind_str =
-        expand_vars(vars, input.bind.get_ref(), budget).map_err(|e| at(bind_offset, &e))?;
-    let (modifiers, key) = parse_bind(&bind_str).map_err(|e| at(bind_offset, &e))?;
-    if !seen_binds.insert((modifiers.clone(), key.clone())) {
-        return Err(at(
-            bind_offset,
-            &format!("duplicate key binding `{bind_str}`"),
-        ));
-    }
-    let desc = match input.desc {
-        Some(d) => {
-            Some(expand_vars(vars, d.get_ref(), budget).map_err(|e| at(d.span().start, &e))?)
-        }
-        None => None,
-    };
-    let run_offset = input.run.span().start;
-    let raw_actions = input.run.into_inner();
-    if raw_actions.is_empty() {
-        return Err(at(run_offset, "key.run cannot be empty"));
-    }
+    prefix: &str,
+    at: &impl Fn(usize, &str) -> String,
+) -> Result<Vec<KeyAction>, String> {
     let mut actions = Vec::with_capacity(raw_actions.len());
     for entry in raw_actions {
         let entry_offset = entry.span().start;
@@ -586,12 +579,15 @@ pub(crate) fn build_key(
             Some(w) => {
                 let w_offset = w.span().start;
                 let Some(list) = w.into_inner().layout else {
-                    return Err(at(w_offset, "key.run.when requires layout"));
+                    return Err(at(w_offset, &format!("{prefix}.when requires layout")));
                 };
                 let l_offset = list.span().start;
                 let items = list.into_inner();
                 if items.is_empty() {
-                    return Err(at(l_offset, "key.run.when.layout cannot be empty"));
+                    return Err(at(
+                        l_offset,
+                        &format!("{prefix}.when.layout cannot be empty"),
+                    ));
                 }
                 let mut layouts = Vec::with_capacity(items.len());
                 for item in items {
@@ -637,7 +633,7 @@ pub(crate) fn build_key(
                 let s_offset = spawn.span().start;
                 let items = spawn.into_inner();
                 if items.is_empty() {
-                    return Err(at(s_offset, "key.run.spawn cannot be empty"));
+                    return Err(at(s_offset, &format!("{prefix}.spawn cannot be empty")));
                 }
                 let mut argv = Vec::with_capacity(items.len());
                 for item in items {
@@ -645,26 +641,84 @@ pub(crate) fn build_key(
                     let expanded =
                         expand_vars(vars, item.get_ref(), budget).map_err(|e| at(i_offset, &e))?;
                     if expanded.contains('\0') {
-                        return Err(at(i_offset, "key.run.spawn cannot contain NUL bytes"));
+                        return Err(at(
+                            i_offset,
+                            &format!("{prefix}.spawn cannot contain NUL bytes"),
+                        ));
                     }
                     argv.push(expanded);
                 }
                 if argv.first().is_none_or(|exe| exe.trim().is_empty()) {
-                    return Err(at(s_offset, "key.run.spawn executable cannot be empty"));
+                    return Err(at(
+                        s_offset,
+                        &format!("{prefix}.spawn executable cannot be empty"),
+                    ));
                 }
                 actions.push(KeyAction::Spawn { argv, when_layouts });
             }
             (Some(_), Some(_), _) => {
-                return Err(at(entry_offset, "key.run cannot set both cmd and spawn"));
+                return Err(at(
+                    entry_offset,
+                    &format!("{prefix} cannot set both cmd and spawn"),
+                ));
             }
             (None, None, _) => {
-                return Err(at(entry_offset, "key.run requires either cmd or spawn"));
+                return Err(at(
+                    entry_offset,
+                    &format!("{prefix} requires either cmd or spawn"),
+                ));
             }
             (None, Some(_), Some(args)) => {
-                return Err(at(args.span().start, "key.run.args is only valid with cmd"));
+                return Err(at(
+                    args.span().start,
+                    &format!("{prefix}.args is only valid with cmd"),
+                ));
             }
         }
     }
+    Ok(actions)
+}
+
+pub(crate) fn build_key(
+    input: KeyInput,
+    vars: &BTreeMap<String, String>,
+    configured_layouts: &[&str],
+    groups: &BTreeSet<String>,
+    seen_binds: &mut BTreeSet<(Vec<Modifier>, String)>,
+    budget: &mut usize,
+    loc: impl Fn(usize) -> SourceLocation,
+) -> Result<KeyBinding, String> {
+    let at = |offset, msg: &str| loc(offset).format(msg, None);
+    let bind_offset = input.bind.span().start;
+    let bind_str =
+        expand_vars(vars, input.bind.get_ref(), budget).map_err(|e| at(bind_offset, &e))?;
+    let (modifiers, key) = parse_bind(&bind_str).map_err(|e| at(bind_offset, &e))?;
+    if !seen_binds.insert((modifiers.clone(), key.clone())) {
+        return Err(at(
+            bind_offset,
+            &format!("duplicate key binding `{bind_str}`"),
+        ));
+    }
+    let desc = match input.desc {
+        Some(d) => {
+            Some(expand_vars(vars, d.get_ref(), budget).map_err(|e| at(d.span().start, &e))?)
+        }
+        None => None,
+    };
+    let run_offset = input.run.span().start;
+    let raw_actions = input.run.into_inner();
+    if raw_actions.is_empty() {
+        return Err(at(run_offset, "key.run cannot be empty"));
+    }
+    let actions = build_actions(
+        raw_actions,
+        vars,
+        configured_layouts,
+        groups,
+        budget,
+        "key.run",
+        &at,
+    )?;
     Ok(KeyBinding {
         modifiers,
         key,

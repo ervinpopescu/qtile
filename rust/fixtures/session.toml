@@ -1,0 +1,47 @@
+[general]
+follow_mouse_focus = true
+cursor_warp = false
+bring_front_click = false
+reconfigure_screens = true
+
+[wayland]
+xcursor_theme = "default"
+xcursor_size = 24
+xwayland = true
+
+[input."type:keyboard"]
+kb_layout = "us"
+kb_options = "ctrl:nocaps"
+kb_repeat_rate = 25
+kb_repeat_delay = 600
+
+[input."type:touchpad"]
+tap = true
+natural_scroll = true
+pointer_accel = 0.25
+
+[[screen]]
+output = "eDP-1"
+x = 0
+y = 0
+width = 1920
+height = 1080
+mode = "1920x1080@60"
+scale = 1.0
+transform = "normal"
+
+[[group]]
+name = "1"
+layout_index = 0
+screen_affinity = 0
+
+[[layout]]
+type = "columns"
+
+[[layout]]
+type = "max"
+
+[[idle_timer]]
+timeout = 300
+respect_inhibitors = true
+run = [{ spawn = ["swaylock"] }]

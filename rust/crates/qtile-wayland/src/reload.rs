@@ -405,13 +405,22 @@ pub(crate) mod tests {
 
         let two_screens = dir.write(
             "screens.toml",
-            b"screen=[{width=800,height=600},{width=800,height=600}]\n\
+            b"screen=[{width=800,height=600},{width=1024,height=768}]\n\
             group=[{name='a'}]\nlayout=[{type='max'}]\n",
         )?;
         worker.start_reload(two_screens)?;
+        let cfg = recv(&mut events, &mut worker)??;
+        assert_eq!(cfg.screen.dimensions(), (800, 600));
+
+        let no_screens = dir.write(
+            "no_screens.toml",
+            b"group=[{name='a'}]\nlayout=[{type='max'}]\n",
+        )?;
+        worker.start_reload(no_screens)?;
         let err = recv(&mut events, &mut worker)?.err().ok_or("no error")?;
         assert!(
-            err.contains("screens.toml") && err.contains("expected one configured screen"),
+            err.contains("no_screens.toml")
+                && err.contains("expected at least one configured screen"),
             "{err}"
         );
 
@@ -420,6 +429,7 @@ pub(crate) mod tests {
             .map(|i| qtile_config::Group {
                 name: format!("g{i}"),
                 layout_index: 0,
+                screen_affinity: None,
             })
             .collect();
         huge.layouts = (0..256)

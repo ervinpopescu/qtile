@@ -21,6 +21,14 @@ fn check_offline() -> Result<(), Box<dyn std::error::Error>> {
         "{bad}"
     );
     assert!(bad.contains("unknown field `num_colums`"), "{bad}");
+    check("../../fixtures/session.toml", 0)?;
+    let session_bad = check("../../fixtures/session-bad.toml", 2)?;
+    assert!(
+        session_bad.contains("session-bad.toml:")
+            && session_bad.contains("line 3,")
+            && session_bad.contains("unknown_option"),
+        "{session_bad}"
+    );
     assert!(run(&["check", "--config"], 2)?.contains("usage:"));
 
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
@@ -83,14 +91,17 @@ fn check_offline() -> Result<(), Box<dyn std::error::Error>> {
     );
     let session_cfg = dir.path().join("session.toml");
     let session_path = session_cfg.to_str().ok_or("invalid test path")?;
-    for body in [
-        "group=[{name='a'}]\nlayout=[{type='max'}]\n",
-        "screen=[{width=800,height=600},{width=800,height=600}]\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n",
-    ] {
-        fs::write(&session_cfg, body)?;
-        let err = check(session_path, 2)?;
-        assert!(err.contains("expected one configured screen"), "{err}");
-    }
+    fs::write(&session_cfg, "group=[{name='a'}]\nlayout=[{type='max'}]\n")?;
+    let err = check(session_path, 2)?;
+    assert!(
+        err.contains("expected at least one configured screen"),
+        "{err}"
+    );
+    fs::write(
+        &session_cfg,
+        "screen=[{width=800,height=600},{width=1024,height=768}]\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n",
+    )?;
+    check(session_path, 0)?;
     let groups: String = (0..257).map(|i| format!("{{name='g{i}'}},")).collect();
     let layouts = "{type='max'},".repeat(256);
     fs::write(

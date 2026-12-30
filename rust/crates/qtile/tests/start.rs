@@ -293,7 +293,7 @@ fn invalid_config_starts_with_safe_defaults_and_logs_diagnostic() -> io::Result<
         ),
         (
             &no_screen,
-            &["no_screen.toml", "expected one configured screen"],
+            &["no_screen.toml", "expected at least one configured screen"],
         ),
         (
             &huge_sym,

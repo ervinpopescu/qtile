@@ -181,17 +181,21 @@ pub fn dump() -> Result<Contract<Descriptor>> {
     }
     for (owner, defaults) in [
         (
-            "max.Max",
+            "layout.max.Max",
             serde_json::to_value(qtile_config::Max::default())?,
         ),
         (
-            "columns.Columns",
+            "layout.columns.Columns",
             serde_json::to_value(qtile_config::Columns::default())?,
         ),
+        (
+            "backend.wayland.inputs.InputConfig",
+            serde_json::to_value(qtile_config::InputConfig::default())?,
+        ),
     ] {
-        for (key, value) in defaults.as_object().ok_or("expected layout options")? {
+        for (key, value) in defaults.as_object().ok_or("expected option object")? {
             contract.items.insert(
-                format!("option:libqtile.layout.{owner}.{key}"),
+                format!("option:libqtile.{owner}.{key}"),
                 Map::from_iter([("default".into(), serde_json::json!({"value": value}))]),
             );
         }
