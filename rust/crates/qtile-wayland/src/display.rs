@@ -791,14 +791,24 @@ pub(crate) fn debug_log() -> Option<Box<dyn Write>> {
         .then(|| Box::new(io::stderr()) as Box<dyn Write>)
 }
 
-/// Block and register termination signals before any backend spawns worker threads.
+/// Block and register termination and child signals before any backend spawns worker threads.
 pub(crate) fn attach_signals<D: 'static>(
     handle: &LoopHandle<'_, D>,
     mut on_stop: impl FnMut(&mut D) + 'static,
 ) -> Result<(), Box<dyn Error>> {
-    let signals = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?;
+    let signals = Signals::new(&[
+        Signal::SIGTERM,
+        Signal::SIGINT,
+        Signal::SIGHUP,
+        Signal::SIGCHLD,
+    ])?;
     handle
-        .insert_source(signals, move |_, _, data| on_stop(data))
+        .insert_source(signals, move |event, _, data| {
+            // SIGCHLD only wakes the loop so step() reaps exited children without blocking.
+            if event.signal() != Signal::SIGCHLD {
+                on_stop(data);
+            }
+        })
         .map_err(|err| err.error)?;
     Ok(())
 }

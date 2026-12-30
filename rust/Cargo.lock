@@ -1149,6 +1149,7 @@ name = "qtile-wayland"
 version = "0.0.0"
 dependencies = [
  "calloop 0.14.5",
+ "libc",
  "qtile-core",
  "qtile-ipc",
  "rustix 1.1.7",

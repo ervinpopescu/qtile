@@ -236,9 +236,18 @@ pub(crate) struct Harness {
     client: Client,
     pub(crate) peer: Weak<Peer>,
     conn: Connection,
+    socket: UnixStream,
     pub(crate) queue: EventQueue<Probe>,
     pub(crate) qh: QueueHandle<Probe>,
     pub(crate) probe: Probe,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        // Signal EOF immediately even if a parallel test thread is between fork()
+        // and execve() holding a CLOEXEC copy of the client socket.
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl Harness {
@@ -247,6 +256,7 @@ impl Harness {
         state: &mut State,
     ) -> Result<Self, Box<dyn Error>> {
         let (server_fd, client_fd) = UnixStream::pair()?;
+        let socket = client_fd.try_clone()?;
         let peer = Arc::new(Peer::new(&state.dead_clients));
         let weak = Arc::downgrade(&peer);
         let client = display.handle().insert_client(server_fd, peer)?;
@@ -258,6 +268,7 @@ impl Harness {
             client,
             peer: weak,
             conn,
+            socket,
             queue,
             qh,
             probe: Probe::default(),

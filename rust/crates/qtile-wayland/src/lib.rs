@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("qtile-wayland requires Linux");
@@ -10,6 +10,8 @@ pub mod nested;
 mod render;
 mod seat;
 mod shm;
+#[allow(dead_code)]
+mod spawn;
 mod windows;
 mod xdg;
 
