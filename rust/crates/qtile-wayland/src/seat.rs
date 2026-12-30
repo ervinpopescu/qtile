@@ -1,8 +1,21 @@
-//! Logical keyboard seat, default XKB keymap and data device manager.
-use crate::display::State;
+//! Logical keyboard seat, keybinding dispatch, XKB keymap and data device manager.
+use crate::display::{self, Peer, State};
+use qtile_core::{
+    Core,
+    command::Map,
+    keys::{KeyAction, KeyDecision, KeyMatcher, Modifiers},
+    layout::Layout,
+};
 use smithay::{
+    backend::input::KeyState,
     delegate_seat,
-    input::{Seat, SeatHandler, SeatState, keyboard::XkbConfig},
+    input::{
+        Seat, SeatHandler, SeatState,
+        keyboard::{
+            FilterResult, KeyboardHandle, KeyboardTarget, Keycode, Layout as XkbLayout,
+            ModifiersState, XkbConfig, xkb,
+        },
+    },
     reexports::wayland_server::{
         Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
         backend::ClientId,
@@ -23,9 +36,21 @@ const SEAT_NAME: &str = "seat0";
 const REPEAT_DELAY_MS: i32 = 600;
 const REPEAT_RATE_HZ: i32 = 25;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeatEvent {
+    Key {
+        keycode: Keycode,
+        state: KeyState,
+        time: u32,
+    },
+    FocusLost,
+}
+
 pub(crate) struct SeatGlobals {
     state: SeatState<State>,
     pub(crate) seat: Seat<State>,
+    pub(crate) keys: KeyMatcher<KeyAction>,
+    last_time: u32,
     // Track devices directly: Smithay 0.7.1 keeps SeatData private and removes
     // wl_data_device only on release, leaking a device and seat ref on disconnect.
     data_devices: Vec<WlDataDevice>,
@@ -35,14 +60,24 @@ pub(crate) struct SeatGlobals {
 
 impl SeatGlobals {
     pub(crate) fn new(display: &DisplayHandle) -> Result<Self, Box<dyn Error>> {
+        Self::with_xkb_config(display, XkbConfig::default())
+    }
+
+    pub(crate) fn with_xkb_config(
+        display: &DisplayHandle,
+        xkb: XkbConfig<'_>,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut state = SeatState::new();
         let mut seat = state.new_wl_seat(display, SEAT_NAME);
-        // shortcut: default XKB keymap and repeat only, wire config and input in S16-S17.
-        seat.add_keyboard(XkbConfig::default(), REPEAT_DELAY_MS, REPEAT_RATE_HZ)?;
+        // shortcut: default XKB keymap and repeat only, wire keymap config in S17.
+        seat.add_keyboard(xkb, REPEAT_DELAY_MS, REPEAT_RATE_HZ)
+            .map_err(|err| format!("failed to load XKB keymap: {err}"))?;
         display.create_global::<State, WlDataDeviceManager, _>(3, ());
         Ok(Self {
             state,
             seat,
+            keys: KeyMatcher::default(),
+            last_time: 0,
             data_devices: Vec::new(),
             clipboard_focus: None,
             selection: None,
@@ -107,14 +142,247 @@ impl SeatGlobals {
     }
 }
 
+fn is_surface_alive(surface: &WlSurface) -> bool {
+    surface.is_alive()
+        && !surface
+            .client()
+            .and_then(|c| c.get_data::<Peer>().map(Peer::is_dead))
+            .unwrap_or(false)
+}
+
 pub(crate) fn clear_dead_focus(state: &mut State) {
     if let Some(keyboard) = state.seat.seat.get_keyboard()
-        && keyboard.current_focus().is_some_and(|s| !s.is_alive())
+        && keyboard
+            .current_focus()
+            .is_some_and(|s| !is_surface_alive(&s))
     {
         keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
         // Smithay 0.7.1 skips focus_changed when clearing focus.
         state.seat.set_clipboard_focus(&state.display, None);
     }
+}
+
+fn to_modifiers(mods: &ModifiersState) -> Modifiers {
+    [
+        (mods.shift, Modifiers::SHIFT),
+        (mods.caps_lock, Modifiers::LOCK),
+        (mods.ctrl, Modifiers::CONTROL),
+        (mods.alt, Modifiers::MOD1),
+        (mods.num_lock, Modifiers::MOD2),
+        (mods.iso_level5_shift, Modifiers::MOD3),
+        (mods.logo, Modifiers::MOD4),
+        (mods.iso_level3_shift, Modifiers::MOD5),
+    ]
+    .into_iter()
+    .fold(
+        Modifiers::EMPTY,
+        |acc, (on, bit)| {
+            if on { acc | bit } else { acc }
+        },
+    )
+}
+
+fn active_layout(core: &Core) -> Option<&'static str> {
+    match core.layout()? {
+        Layout::Max(_) => Some("max"),
+        Layout::Columns(_) => Some("columns"),
+    }
+}
+
+fn sync_modifiers(state: &mut State, keyboard: &KeyboardHandle<State>) {
+    if let Some(focus) = keyboard.current_focus().filter(is_surface_alive) {
+        let seat = state.seat.seat.clone();
+        let mods = keyboard.modifier_state();
+        focus.modifiers(&seat, state, mods, SERIAL_COUNTER.next_serial());
+    }
+}
+
+pub(crate) fn handle_event(state: &mut State, event: SeatEvent) {
+    match event {
+        SeatEvent::Key {
+            keycode,
+            state: key_state,
+            time,
+        } => handle_key(state, keycode, key_state, time),
+        SeatEvent::FocusLost => focus_lost(state),
+    }
+}
+
+/// Route one XKB-offset key event through Smithay, consuming bound press/release pairs.
+pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyState, time: u32) {
+    let raw = keycode.raw();
+    // Smithay subtracts 8 for wl_keyboard; evdev 0 (XKB 8) is KEY_RESERVED.
+    if raw <= 8 {
+        return;
+    }
+    clear_dead_focus(state);
+    let Some(keyboard) = state.seat.seat.get_keyboard() else {
+        return;
+    };
+    state.seat.last_time = time;
+    let held = keyboard.pressed_keys().contains(&keycode);
+    match key_state {
+        KeyState::Pressed if held => {
+            // shortcut: suppress duplicate presses and bound-key repeat (clients repeat via repeat_info), add compositor repeat timer in phase 2 input parity.
+            // Skipping keyboard.input also keeps xkb_state's per-key refcount at 1.
+            return;
+        }
+        KeyState::Released if !held => {
+            // Drop stray releases, such as keys already cleared by focus_lost.
+            state.seat.keys.on_release(raw);
+            return;
+        }
+        _ => {}
+    }
+    let before = keyboard.modifier_state();
+    let serial = SERIAL_COUNTER.next_serial();
+    let actions = keyboard.input(
+        state,
+        keycode,
+        key_state,
+        serial,
+        time,
+        |state, mods, handle| match key_state {
+            KeyState::Released => {
+                if state.seat.keys.on_release(raw) {
+                    FilterResult::Intercept(Vec::new())
+                } else {
+                    FilterResult::Forward
+                }
+            }
+            KeyState::Pressed => {
+                let mods = to_modifiers(mods);
+                let layout = active_layout(&state.core);
+                // Match level-0 keysyms like baseline qw/keyboard.c so Shift+b stays "b".
+                let syms = handle.raw_syms();
+                if syms.is_empty() {
+                    state.seat.keys.on_release(raw);
+                }
+                for sym in syms {
+                    let name = xkb::keysym_get_name(sym);
+                    if let KeyDecision::Consume(actions) =
+                        state
+                            .seat
+                            .keys
+                            .on_press_if(raw, mods, &name, false, |a| a.matches_layout(layout))
+                    {
+                        return FilterResult::Intercept(actions.into_iter().cloned().collect());
+                    }
+                }
+                FilterResult::Forward
+            }
+        },
+    );
+    if let Some(actions) = actions {
+        if keyboard.modifier_state() != before {
+            sync_modifiers(state, &keyboard);
+        }
+        if !actions.is_empty() {
+            run_actions(state, actions);
+        }
+    }
+}
+
+/// Release all held keys and clear modifiers and consumed presses after losing host focus.
+pub(crate) fn focus_lost(state: &mut State) {
+    clear_dead_focus(state);
+    let Some(keyboard) = state.seat.seat.get_keyboard() else {
+        state.seat.keys.on_focus_lost();
+        return;
+    };
+    let time = state.seat.last_time;
+    let mut held: Vec<Keycode> = keyboard.pressed_keys().into_iter().collect();
+    held.sort_unstable_by_key(|k| k.raw());
+    let mut need_sync = false;
+    for keycode in held {
+        let before = keyboard.modifier_state();
+        let intercepted = keyboard
+            .input(
+                state,
+                keycode,
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |state, _, _| {
+                    if state.seat.keys.on_release(keycode.raw()) {
+                        FilterResult::Intercept(())
+                    } else {
+                        FilterResult::Forward
+                    }
+                },
+            )
+            .is_some();
+        if intercepted && keyboard.modifier_state() != before {
+            need_sync = true;
+        }
+    }
+    state.seat.keys.on_focus_lost();
+    let mods = keyboard.modifier_state().serialized;
+    if (mods.depressed != 0 || mods.latched != 0 || mods.locked != 0)
+        && keyboard.set_modifier_state(ModifiersState::default()) != 0
+    {
+        if mods.layout_effective != 0 {
+            // Smithay 0.7.1 masks layout_effective against XKB state flags and resets it to 0.
+            keyboard.with_xkb_state(state, |mut ctx| {
+                ctx.set_layout(XkbLayout(mods.layout_effective));
+            });
+        }
+        need_sync = true;
+    }
+    if need_sync {
+        sync_modifiers(state, &keyboard);
+    }
+}
+
+fn run_actions(state: &mut State, actions: Vec<KeyAction>) {
+    let kwargs = Map::new();
+    for action in actions {
+        if !action.matches_layout(active_layout(&state.core)) {
+            continue;
+        }
+        match action {
+            KeyAction::Command {
+                target, name, args, ..
+            } => {
+                if let Err(err) = state.dispatch_command(&target, &name, &args, &kwargs, false) {
+                    eprintln!("qtile: key command {name}: {err}");
+                }
+            }
+            KeyAction::Spawn { argv, .. } => {
+                display::reap_children(state);
+                if let Err(err) = state.spawner.spawn(&argv) {
+                    let program = argv.first().map_or("", String::as_str);
+                    eprintln!("qtile: spawn {program}: {err}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-input"))]
+pub(crate) fn parse_test_event(line: &str, time: u32) -> Result<SeatEvent, String> {
+    if line == "focus_lost" {
+        return Ok(SeatEvent::FocusLost);
+    }
+    let (op, raw) = line
+        .split_once(' ')
+        .ok_or_else(|| format!("invalid test-input event: {line}"))?;
+    let state = match op {
+        "press" => KeyState::Pressed,
+        "release" => KeyState::Released,
+        _ => return Err(format!("invalid test-input event: {line}")),
+    };
+    let xkb_code = raw
+        .parse::<u32>()
+        .ok()
+        .filter(|&code| code > 0)
+        .and_then(|code| code.checked_add(8))
+        .ok_or_else(|| format!("invalid evdev keycode: {raw}"))?;
+    Ok(SeatEvent::Key {
+        keycode: Keycode::new(xkb_code),
+        state,
+        time,
+    })
 }
 
 impl SeatHandler for State {
@@ -251,3 +519,6 @@ impl Dispatch<WlDataOffer, Weak<WlDataSource>> for State {
 }
 
 delegate_seat!(State);
+
+#[cfg(test)]
+mod tests;

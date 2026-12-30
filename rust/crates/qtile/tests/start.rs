@@ -206,3 +206,39 @@ fn fd_exhaustion_cleans_up_lock_and_allows_restart() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn bad_keymap_exits_cleanly_without_readiness_or_leaked_socket() -> io::Result<()> {
+    let runtime = private_tempdir()?;
+    let cache = private_tempdir()?;
+    let mut start = Command::new(env!("CARGO_BIN_EXE_qtile-rs"));
+    start
+        .args([
+            "start",
+            "--backend",
+            "headless",
+            "--config",
+            "../../fixtures/slice.toml",
+        ])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_CACHE_HOME", cache.path())
+        .env("XKB_DEFAULT_RULES", "nonexistent-qtile-rules")
+        .env("XKB_DEFAULT_LAYOUT", "nonexistent-qtile-layout")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET");
+    let out = run_with_deadline(&mut start, Duration::from_secs(5))?;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to load XKB keymap"), "{stderr}");
+    assert!(
+        fs::read_dir(runtime.path())?.next().is_none(),
+        "leaked socket or lock file"
+    );
+    let ipc_leftover = dir_entries(&cache.path().join("qtile"))?;
+    assert!(
+        ipc_leftover.is_empty(),
+        "leaked IPC socket or lock file: {ipc_leftover:?}"
+    );
+    Ok(())
+}

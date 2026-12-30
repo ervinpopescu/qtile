@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Run clients only on disposable child displays, never on the login session."""
 
+import array
 import json
 import os
 import re
 import select
 import selectors
+import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,6 +41,44 @@ MSG_RE = re.compile(r"(->\s+)?([a-z0-9_]+)[@#](\d+)\.([a-z0-9_]+)\((.*)\)\s*$")
 COLOR_A = 0xFFFF0000
 COLOR_B = 0xFF00FF00
 RESTART_ERROR = "Backend does not support restarting: wayland"
+# Evdev keycodes matching <linux/input-event-codes.h> under evdev/pc105/us.
+KEY_ENTER = 28
+KEY_CTRL = 29
+KEY_H = 35
+KEY_SHIFT = 42
+KEY_B = 48
+KEY_ALT = 56
+KEY_SPACE = 57
+KEY_KPENTER = 96
+# Include right-side Shift (54), Ctrl (97), and Alt (100) for live keyboard runs.
+MOD_KEYS = {KEY_CTRL, KEY_ALT, KEY_SHIFT, 54, 97, 100}
+TEXT_KEYS = {
+    "e": 18,
+    "r": 19,
+    "t": 20,
+    "y": 21,
+    "i": 23,
+    "p": 25,
+    "a": 30,
+    "d": 32,
+    "f": 33,
+    "'": 40,
+    "\\": 43,
+    "n": 49,
+    " ": KEY_SPACE,
+}
+TYPED_CMD = r"printf 'ready\n'"
+UNBLOCKED_SIG_MASK = sum(
+    1 << (sig - 1) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)
+)
+VK_KEYMAP = (
+    b"xkb_keymap {\n"
+    b'  xkb_keycodes { include "evdev" };\n'
+    b'  xkb_types { include "complete" };\n'
+    b'  xkb_compatibility { include "complete" };\n'
+    b'  xkb_symbols { include "pc+us" };\n'
+    b"};\n\0"
+)
 
 
 def require(ok, message):
@@ -68,7 +109,7 @@ def stop_child(process, expected):
 
 
 @contextmanager
-def server(env, binary, stderr=None, backend="headless"):
+def server(env, binary, stderr=None, backend="headless", stdin=None):
     def check(ok, message):
         if not ok:
             raise RuntimeError(f"{message}{server_tail(stderr)}")
@@ -76,7 +117,9 @@ def server(env, binary, stderr=None, backend="headless"):
     start = [binary, "start", "--backend", backend, "--config", "fixtures/slice.toml"]
     expected = [os.fsencode(arg) for arg in start]
     timeout = 10 if backend == "nested" else 5
-    process = subprocess.Popen(start, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=stderr)
+    process = subprocess.Popen(
+        start, cwd=ROOT, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=stderr
+    )
     try:
         check(selectors_readable(process.stdout, timeout), "display startup timed out")
         name = process.stdout.readline().decode().strip()
@@ -87,9 +130,13 @@ def server(env, binary, stderr=None, backend="headless"):
         yield name, path, process
     finally:
         try:
-            stop_child(process, expected)
+            if process.stdin is not None:
+                process.stdin.close()
         finally:
-            process.stdout.close()
+            try:
+                stop_child(process, expected)
+            finally:
+                process.stdout.close()
     check(process.returncode == 0, f"display exited {process.returncode}")
     check(not path.exists() and not path.with_suffix(".lock").exists(), "socket leaked")
 
@@ -186,6 +233,20 @@ def parse_frames(text):
 
 def parse_presents(text):
     return [(int(seq), int(w), int(h)) for seq, w, h in PRESENT_RE.findall(text)]
+
+
+def parse_key_events(text):
+    events = []
+    for line in text.splitlines():
+        match = MSG_RE.search(line)
+        if not match:
+            continue
+        out, iface, _oid, op, args = match.groups()
+        if not out and iface == "wl_keyboard" and op == "key":
+            parts = re.fullmatch(r"\d+,\s*\d+,\s*(\d+),\s*(\d+)", args)
+            if parts:
+                events.append((int(parts.group(1)), int(parts.group(2))))
+    return events
 
 
 def check_frame_sequence(frames, steps):
@@ -1590,6 +1651,749 @@ def events_check(directory, binary):
     )
 
 
+def wl_string(text):
+    raw = text.encode() + b"\0"
+    return struct.pack("=I", len(raw)) + raw + b"\0" * ((-len(raw)) % 4)
+
+
+class VirtualKeyboard:
+    """Minimal zwp_virtual_keyboard_v1 client driving an isolated Sway parent."""
+
+    def __init__(self, sock_path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(5)
+        self.buf = bytearray()
+        self.next_id = 2
+        self.start = time.monotonic()
+        self.vk_id = None
+        try:
+            self.sock.connect(str(sock_path))
+            reg = self._alloc()
+            self._send(1, 1, struct.pack("=I", reg))
+            globals_map = {}
+
+            def on_event(oid, op, body):
+                if oid == reg and op == 0:
+                    name, size = struct.unpack_from("=II", body, 0)
+                    iface = body[8 : 8 + size - 1].decode()
+                    globals_map.setdefault(iface, name)
+
+            self._sync(on_event)
+            require("wl_seat" in globals_map, "parent display lacks wl_seat")
+            require(
+                "zwp_virtual_keyboard_manager_v1" in globals_map,
+                "parent display lacks zwp_virtual_keyboard_manager_v1",
+            )
+            seat = self._alloc()
+            vkm = self._alloc()
+            self._send(
+                reg,
+                0,
+                struct.pack("=I", globals_map["wl_seat"])
+                + wl_string("wl_seat")
+                + struct.pack("=II", 1, seat),
+            )
+            self._send(
+                reg,
+                0,
+                struct.pack("=I", globals_map["zwp_virtual_keyboard_manager_v1"])
+                + wl_string("zwp_virtual_keyboard_manager_v1")
+                + struct.pack("=II", 1, vkm),
+            )
+            self.vk_id = self._alloc()
+            self._send(vkm, 0, struct.pack("=II", seat, self.vk_id))
+            fd = os.memfd_create("qtile-vk", os.MFD_CLOEXEC)
+            try:
+                view = memoryview(VK_KEYMAP)
+                while view:
+                    view = view[os.write(fd, view) :]
+                self._send(self.vk_id, 0, struct.pack("=II", 1, len(VK_KEYMAP)), fd=fd)
+            finally:
+                os.close(fd)
+            self._sync()
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def _alloc(self):
+        oid = self.next_id
+        self.next_id += 1
+        return oid
+
+    def _send(self, oid, opcode, payload=b"", fd=None):
+        msg = struct.pack("=II", oid, ((len(payload) + 8) << 16) | opcode) + payload
+        if fd is None:
+            self.sock.sendall(msg)
+        else:
+            anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
+            sent = self.sock.sendmsg([msg], anc)
+            require(sent == len(msg), "short sendmsg for virtual keyboard keymap")
+
+    def _sync(self, on_event=None):
+        cb = self._alloc()
+        self._send(1, 0, struct.pack("=I", cb))
+        while True:
+            while len(self.buf) >= 8:
+                oid, header = struct.unpack_from("=II", self.buf, 0)
+                size, op = header >> 16, header & 0xFFFF
+                require(size >= 8, f"invalid Wayland message size: {size}")
+                if len(self.buf) < size:
+                    break
+                body = bytes(self.buf[8:size])
+                del self.buf[:size]
+                if oid == 1 and op == 0:
+                    target, code, mlen = struct.unpack_from("=III", body, 0)
+                    detail = body[12 : 12 + mlen - 1].decode(errors="replace")
+                    raise RuntimeError(f"parent wl_display error {target}:{code}: {detail}")
+                if on_event is not None:
+                    on_event(oid, op, body)
+                if oid == cb and op == 0:
+                    return
+            chunk = self.sock.recv(4096)
+            require(bool(chunk), "parent Wayland socket closed during sync")
+            self.buf.extend(chunk)
+
+    def key(self, code, pressed):
+        msec = int((time.monotonic() - self.start) * 1000) & 0xFFFFFFFF
+        self._send(self.vk_id, 1, struct.pack("=III", msec, code, 1 if pressed else 0))
+        self._sync()
+
+    def close(self):
+        try:
+            if self.vk_id is not None:
+                self._send(self.vk_id, 3)
+        except OSError:
+            pass
+        finally:
+            self.sock.close()
+
+
+def tree_focused_node(node, pid):
+    if node.get("pid") == pid and node.get("focused"):
+        return node.get("id")
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key, ()):
+            found = tree_focused_node(child, pid)
+            if found is not None:
+                return found
+    return None
+
+
+def encode_text(text):
+    return [TEXT_KEYS[ch] for ch in text]
+
+
+def send_combo(send_key, mods, key):
+    for mod in mods:
+        send_key(mod, True)
+    send_key(key, True)
+    send_key(key, False)
+    for mod in reversed(mods):
+        send_key(mod, False)
+
+
+def proc_sockets(pid):
+    sockets = set()
+    for entry in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if target.startswith("socket:["):
+            sockets.add(target)
+    return sockets
+
+
+def make_foot_wrapper(ctrl, real_foot, binary):
+    bin_dir = ctrl / "bin"
+    bin_dir.mkdir(mode=0o700)
+    wrapper = bin_dir / "foot"
+    # Wrap real foot on PATH so fixtures/keys.toml (spawn = ["foot"]) runs unmodified.
+    shell_loop = (
+        ': > "$1.out"; : > "$1.ready"; '
+        'while IFS= read -r line; do printf "%s\\n" "$line" >> "$1.in"; '
+        '/bin/sh -c "$line" | tee -a "$1.out"; done'
+    )
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f"ctrl={shlex.quote(str(ctrl))}\n"
+        f"real={shlex.quote(real_foot)}\n"
+        f"cli={shlex.quote(str(binary))}\n"
+        "n=1\n"
+        'while ! mkdir "$ctrl/slot-$n" 2>/dev/null; do '
+        '[ -d "$ctrl" ] && [ "$n" -lt 64 ] || exit 1; n=$((n + 1)); done\n'
+        'base="$ctrl/term-$n"\n'
+        "sigblk=$(awk '/^SigBlk:/ {print $2}' /proc/self/status)\n"
+        "fds=$(for p in /proc/self/fd/*; do readlink \"$p\" 2>/dev/null || true; done | tr '\\n' ',')\n"
+        'ipc_status=$("$cli" cmd-obj -o root -f status)\n'
+        "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' "
+        '"$$" "$PPID" "${WAYLAND_DISPLAY-}" "${XDG_CACHE_HOME-}" '
+        '"${DISPLAY-unset}" "${WAYLAND_SOCKET-unset}" "${LISTEN_FDS-unset}" '
+        '"${QTILE_TEST_INPUT-unset}" "$sigblk" "$fds" "$ipc_status" > "$base.meta.tmp"\n'
+        'mv "$base.meta.tmp" "$base.meta"\n'
+        "unset ENV BASH_ENV\n"
+        "export WAYLAND_DEBUG=client\n"
+        'exec "$real" --config=/dev/null --font=monospace:size=10 --title="term-$n" '
+        f'/bin/sh -c {shlex.quote(shell_loop)} sh "$base" 2>"$base.wl"\n'
+    )
+    wrapper.chmod(0o700)
+    return bin_dir
+
+
+def keys_env(base_env, bin_dir, cache):
+    env = dict(
+        base_env,
+        PATH=f"{bin_dir}:{base_env.get('PATH', '')}",
+        XDG_CACHE_HOME=str(cache),
+        XKB_DEFAULT_RULES="evdev",
+        XKB_DEFAULT_MODEL="pc105",
+        XKB_DEFAULT_LAYOUT="us",
+    )
+    for key in (
+        "XKB_DEFAULT_VARIANT",
+        "XKB_DEFAULT_OPTIONS",
+        "SWAYSOCK",
+        "I3SOCK",
+        "WAYLAND_DEBUG",
+        "QTILE_TEST_INPUT",
+    ):
+        env.pop(key, None)
+    return env
+
+
+def read_text(path):
+    try:
+        return path.read_text(errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def is_term_cmdline(cmdline, real_foot, base):
+    if not cmdline:
+        return False
+    argv = cmdline.rstrip(b"\0").split(b"\0")
+    wrapper = os.fsencode(str(base.parent / "bin" / "foot"))
+    is_foot = argv[0] == os.fsencode(real_foot) and argv[-1] == os.fsencode(str(base))
+    is_wrapper = len(argv) >= 2 and argv[1] == wrapper
+    return is_foot or is_wrapper
+
+
+def enter_released(events):
+    seen = False
+    held = set()
+    for code, state in events:
+        if code in (KEY_ENTER, KEY_KPENTER):
+            if state == 1:
+                seen = True
+                held.add(code)
+            elif state == 0:
+                held.discard(code)
+    return seen and not held
+
+
+def stop_term_pid(pid, real_foot, base, *, require_reaped=False):
+    proc_dir = Path(f"/proc/{pid}")
+    try:
+        cmdline = (proc_dir / "cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    if cmdline:
+        argv = cmdline.rstrip(b"\0").split(b"\0")
+        require(
+            is_term_cmdline(cmdline, real_foot, base),
+            f"unexpected spawned child pid {pid}: {argv!r}",
+        )
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+    deadline = time.monotonic() + 4
+    while proc_dir.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    try:
+        cmdline = (proc_dir / "cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    if cmdline:
+        if not is_term_cmdline(cmdline, real_foot, base):
+            return
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+    if require_reaped:
+        raise RuntimeError(f"spawned foot pid {pid} was not terminated and reaped")
+
+
+def wait_until(proc, srv_log, timeout, label, predicate):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"display exited {proc.returncode} waiting for {label}{server_tail(srv_log)}"
+            )
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"timed out waiting for {label}{server_tail(srv_log)}")
+        time.sleep(0.02)
+
+
+def check_keys_state(
+    groups_text, windows_text, focus_text, *, active, layout_a, expected, focus_id, split=False
+):
+    windows = parse_json(windows_text, "windows")
+    require(
+        isinstance(windows, list) and len(windows) == len(expected),
+        f"window count mismatch: got {windows!r}, want {expected!r}",
+    )
+    specs = []
+    for got, (wid, title, group, visible) in zip(windows, expected):
+        require(isinstance(got, dict), f"expected window object: {got!r}")
+        for key in ("x", "width", "height"):
+            val = got.get(key)
+            require(isinstance(val, int) and not isinstance(val, bool), f"bad {key} in {got!r}")
+        require(got["width"] > 0 and got["height"] > 0, f"non-positive window: {got!r}")
+        specs.append(win_spec(wid, title, group, got["x"], got["width"], got["height"], visible))
+    check_route_state(
+        groups_text,
+        windows_text,
+        focus_text,
+        active=active,
+        layouts={"a": layout_a, "b": "max"},
+        expected_windows=specs,
+        focus_id=focus_id,
+    )
+    if split:
+        require(
+            specs[0]["x"] < specs[1]["x"] and specs[0]["x"] + specs[0]["width"] <= specs[1]["x"],
+            f"expected side-by-side columns: {specs!r}",
+        )
+    return [spec["id"] for spec in specs]
+
+
+def wait_ipc_state(
+    binary, ipc_env, name, proc, srv_log, timeout, label, *, extra=None, **expected
+):
+    deadline = time.monotonic() + timeout
+    last_err = ""
+    while True:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"display exited {proc.returncode} waiting for {label}{server_tail(srv_log)}"
+            )
+        groups_text = cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "get_groups")
+        windows_text = cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows")
+        focus_text = cmd_obj(binary, ipc_env, name, "-o", "window", "-f", "info")
+        try:
+            ids = check_keys_state(groups_text, windows_text, focus_text, **expected)
+        except RuntimeError as err:
+            last_err = str(err)
+        else:
+            if extra is None or extra():
+                return ids
+            last_err = "waiting for client focus enter"
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"timed out waiting for {label}: {last_err}{server_tail(srv_log)}")
+        time.sleep(0.05)
+
+
+def run_keys_flow(
+    binary,
+    ipc_env,
+    ctrl,
+    real_foot,
+    name,
+    cache,
+    proc,
+    srv_log,
+    send_key,
+    *,
+    swaysock=None,
+    parent_env=None,
+):
+    timeout = 15 if send_key is not None else 45
+    srv_sockets = proc_sockets(proc.pid)
+    recorded = []
+
+    def term_ready(idx):
+        base = ctrl / f"term-{idx}"
+        if not (base.with_suffix(".meta").exists() and base.with_suffix(".ready").exists()):
+            return None
+        trace = parse_client_trace(read_text(base.with_suffix(".wl")))
+        if not (trace["committed"] and trace["enters"] >= 1):
+            return None
+        windows = parse_json(
+            cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows"), "windows"
+        )
+        if any(isinstance(w, dict) and w.get("name") == f"term-{idx}" for w in windows):
+            return base
+        return None
+
+    try:
+        bases = []
+        for idx in (1, 2):
+            if send_key is not None:
+                send_combo(send_key, (KEY_CTRL, KEY_ALT), KEY_ENTER)
+            base = wait_until(
+                proc, srv_log, timeout, f"term-{idx} map", lambda i=idx: term_ready(i)
+            )
+            meta = base.with_suffix(".meta").read_text().splitlines()
+            require(len(meta) == 11, f"malformed term-{idx} meta: {meta}")
+            pid = int(meta[0])
+            recorded.append((pid, base))
+            require(int(meta[1]) == proc.pid, f"term-{idx} ppid={meta[1]!r} != {proc.pid}")
+            require(meta[2] == name, f"term-{idx} WAYLAND_DISPLAY={meta[2]!r} != {name!r}")
+            require(meta[3] == str(cache), f"term-{idx} XDG_CACHE_HOME={meta[3]!r} != {cache}")
+            require(
+                meta[4:8] == ["unset", "unset", "unset", "unset"],
+                f"term-{idx} leaked env vars: {meta[4:8]}",
+            )
+            require(
+                int(meta[8], 16) & UNBLOCKED_SIG_MASK == 0,
+                f"term-{idx} inherited blocked signals: {meta[8]}",
+            )
+            leaked = srv_sockets & set(meta[9].split(","))
+            require(not leaked, f"term-{idx} inherited compositor sockets: {sorted(leaked)}")
+            require(meta[10] == "OK", f"term-{idx} child IPC status={meta[10]!r}")
+            bases.append(base)
+
+        pids = [pid for pid, _ in recorded]
+        if swaysock:
+            parent_pids = tree_pids(swaymsg(swaysock, parent_env, "-t", "get_tree"))
+            require(proc.pid in parent_pids, "nested window missing from parent")
+            for pid in pids:
+                require(pid not in parent_pids, f"spawned foot {pid} connected to parent display")
+
+        ipc_ids = check_keys_state(
+            cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "get_groups"),
+            cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows"),
+            cmd_obj(binary, ipc_env, name, "-o", "window", "-f", "info"),
+            active="a",
+            layout_a="max",
+            expected=[(1, "term-1", "a", False), (2, "term-2", "a", True)],
+            focus_id=2,
+        )
+
+        t1, t2 = bases
+        for idx, base in enumerate(bases, 1):
+            keys = parse_key_events(read_text(base.with_suffix(".wl")))
+            require(
+                all(code != KEY_ENTER for code, _ in keys),
+                f"bound Ctrl+Alt+Return leaked to term-{idx}: {keys}",
+            )
+
+        if send_key is not None:
+            for code in [*encode_text(TYPED_CMD), KEY_ENTER]:
+                send_key(code, True)
+                send_key(code, False)
+        wait_until(
+            proc,
+            srv_log,
+            timeout,
+            "term-2 ready output",
+            lambda: read_text(t2.with_suffix(".out")) == "ready\n",
+        )
+        require(read_text(t1.with_suffix(".out")) == "", "term-1 received typed output")
+        require(not t1.with_suffix(".in").exists(), "term-1 received typed input line")
+        require(
+            read_text(t2.with_suffix(".in")) == f"{TYPED_CMD}\n",
+            f"unexpected term-2 input: {read_text(t2.with_suffix('.in'))!r}",
+        )
+        t1_keys = parse_key_events(read_text(t1.with_suffix(".wl")))
+        require(
+            all(code in MOD_KEYS for code, _ in t1_keys),
+            f"unmatched key leaked to unfocused term-1: {t1_keys}",
+        )
+        if send_key is not None:
+            want = [
+                (code, state) for code in [*encode_text(TYPED_CMD), KEY_ENTER] for state in (1, 0)
+            ]
+
+            def typed_done():
+                ev = parse_key_events(read_text(t2.with_suffix(".wl")))
+                return ev if [k for k in ev if k[0] not in MOD_KEYS] == want else None
+
+            t2_keys = wait_until(proc, srv_log, 5, "term-2 typed key releases", typed_done)
+        else:
+
+            def enter_done():
+                ev = parse_key_events(read_text(t2.with_suffix(".wl")))
+                return ev if enter_released(ev) else None
+
+            t2_keys = wait_until(proc, srv_log, timeout, "term-2 Enter release", enter_done)
+        t1_before, t2_before = len(t1_keys), len(t2_keys)
+
+        id1, id2 = ipc_ids
+        steps = [
+            (
+                "next_layout",
+                (KEY_CTRL, KEY_ALT),
+                KEY_SPACE,
+                None,
+                {
+                    "active": "a",
+                    "layout_a": "columns",
+                    "expected": [(id1, "term-1", "a", True), (id2, "term-2", "a", True)],
+                    "focus_id": id2,
+                    "split": True,
+                },
+            ),
+            (
+                "left",
+                (KEY_CTRL, KEY_ALT),
+                KEY_H,
+                lambda: parse_client_trace(read_text(t1.with_suffix(".wl")))["enters"] >= 2,
+                {
+                    "active": "a",
+                    "layout_a": "columns",
+                    "expected": [(id1, "term-1", "a", True), (id2, "term-2", "a", True)],
+                    "focus_id": id1,
+                    "split": True,
+                },
+            ),
+            (
+                "togroup",
+                (KEY_CTRL, KEY_ALT, KEY_SHIFT),
+                KEY_B,
+                lambda: parse_client_trace(read_text(t2.with_suffix(".wl")))["enters"] >= 2,
+                {
+                    "active": "a",
+                    "layout_a": "columns",
+                    "expected": [(id1, "term-1", "b", False), (id2, "term-2", "a", True)],
+                    "focus_id": id2,
+                },
+            ),
+            (
+                "toscreen",
+                (KEY_CTRL, KEY_ALT),
+                KEY_B,
+                lambda: parse_client_trace(read_text(t1.with_suffix(".wl")))["enters"] >= 3,
+                {
+                    "active": "b",
+                    "layout_a": "columns",
+                    "expected": [(id1, "term-1", "b", True), (id2, "term-2", "a", False)],
+                    "focus_id": id1,
+                },
+            ),
+        ]
+        for label, mods, key, extra, expected in steps:
+            if send_key is not None:
+                send_combo(send_key, mods, key)
+            step_ids = wait_ipc_state(
+                binary,
+                ipc_env,
+                name,
+                proc,
+                srv_log,
+                timeout,
+                f"IPC state {label}",
+                extra=extra,
+                **expected,
+            )
+            require(step_ids == ipc_ids, f"IPC window IDs changed at {label}: {step_ids}")
+
+        if send_key is not None:
+            wait_until(
+                proc,
+                srv_log,
+                5,
+                "final modifier release on term-1",
+                lambda: (
+                    parse_key_events(read_text(t1.with_suffix(".wl")))[t1_before:].count(
+                        (KEY_CTRL, 0)
+                    )
+                    >= 2
+                ),
+            )
+        for idx, base, offset in ((1, t1, t1_before), (2, t2, t2_before)):
+            wl_text = read_text(base.with_suffix(".wl"))
+            trace = parse_client_trace(wl_text)
+            require(not trace["errors"], f"term-{idx} protocol error: {trace['errors']}")
+            widths = [w for w, _ in trace["configures"] if w > 0]
+            require(
+                len(widths) >= 2 and min(widths) < max(widths),
+                f"term-{idx} missing Columns configure: {trace['configures']}",
+            )
+            after = parse_key_events(wl_text)[offset:]
+            require(
+                all(code in MOD_KEYS for code, _ in after),
+                f"bound key leaked to term-{idx}: {after}",
+            )
+
+        require(
+            not selectors_readable(proc.stdout, 0.05), "spawned child wrote to readiness pipe"
+        )
+
+        for pid, base in recorded:
+            stop_term_pid(pid, real_foot, base, require_reaped=True)
+        wait_until(
+            proc,
+            srv_log,
+            5,
+            "both terminal removals via IPC",
+            lambda: (
+                parse_json(
+                    cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows"), "windows"
+                )
+                == []
+            ),
+        )
+        return ipc_ids, pids
+    finally:
+        seen = {base for _, base in recorded}
+        for meta_path in sorted(ctrl.glob("term-*.meta")):
+            base = meta_path.with_suffix("")
+            if base not in seen:
+                lines = read_text(meta_path).splitlines()
+                if lines and lines[0].isdigit():
+                    recorded.append((int(lines[0]), base))
+        first_err = None
+        for pid, base in recorded:
+            try:
+                stop_term_pid(pid, real_foot, base)
+            except RuntimeError as err:
+                if first_err is None:
+                    first_err = err
+        if first_err is not None:
+            raise first_err
+
+
+def headless_keys(directory, binary):
+    real_foot = shutil.which("foot")
+    require(real_foot is not None, "missing foot executable")
+    cache, env = private_env(directory)
+    with (
+        tempfile.TemporaryDirectory(prefix="qky-") as ctrl_dir,
+        tempfile.TemporaryFile("a+b") as srv_log,
+    ):
+        ctrl = Path(ctrl_dir)
+        bin_dir = make_foot_wrapper(ctrl, real_foot, binary)
+        srv_env = dict(keys_env(env, bin_dir, cache), QTILE_TEST_INPUT="stdin", LISTEN_FDS="1")
+        with server(srv_env, binary, stderr=srv_log, stdin=subprocess.PIPE) as (name, _, proc):
+            ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+
+            def send_key(code, pressed):
+                op = "press" if pressed else "release"
+                proc.stdin.write(f"{op} {code}\n".encode())
+                proc.stdin.flush()
+
+            ipc_ids, pids = run_keys_flow(
+                binary, env, ctrl, real_foot, name, cache, proc, srv_log, send_key
+            )
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    print(
+        f"Headless keys passed (child={name}, socket={ipc_sock.name} 0600, "
+        f"ipc_ids={ipc_ids}, child_ipc=OK, pids={pids}, "
+        "typed=ready, final=b/max/focus=1/a:2;b:1, reaped=2; "
+        "SIMULATED: test-only seat event source via feature test-input, "
+        "does not replace a physical keyboard check)"
+    )
+
+
+def nested_keys(directory, binary):
+    real_foot = shutil.which("foot")
+    require(real_foot is not None, "missing foot executable")
+    cache = directory / "c"
+    cache.mkdir(mode=0o700)
+    with (
+        parent_session(directory) as (
+            parent_kind,
+            parent_env,
+            parent_display,
+            swaysock,
+            isolated,
+        ),
+        tempfile.TemporaryDirectory(prefix="qky-") as ctrl_dir,
+        tempfile.TemporaryFile("a+b") as srv_log,
+    ):
+        ctrl = Path(ctrl_dir)
+        bin_dir = make_foot_wrapper(ctrl, real_foot, binary)
+        parent_sock = Path(parent_env["XDG_RUNTIME_DIR"]) / parent_display
+        # Create the virtual keyboard before starting qtile-rs so winit sees keyboard capability.
+        vk = VirtualKeyboard(parent_sock) if isolated else None
+        try:
+            srv_env = dict(keys_env(parent_env, bin_dir, cache), LISTEN_FDS="1")
+            with server(srv_env, binary, stderr=srv_log, backend="nested") as (name, path, proc):
+                require(
+                    name != parent_display and path != parent_sock,
+                    f"child display {name} matched parent {parent_display}",
+                )
+                ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+                ipc_env = nested_child_env(parent_env, cache, name)
+                if vk is not None:
+
+                    def parent_focused():
+                        tree = swaymsg(swaysock, parent_env, "-t", "get_tree")
+                        if proc.pid not in tree_pids(tree):
+                            return None
+                        cid = tree_focused_node(tree, proc.pid)
+                        if cid is None:
+                            sway_cmd(swaysock, parent_env, f"[pid={proc.pid}] focus")
+                            return None
+                        seats = swaymsg(swaysock, parent_env, "-t", "get_seats")
+                        if any(
+                            s.get("focus") == cid and (s.get("capabilities", 0) & 2)
+                            for s in seats
+                        ):
+                            return cid
+                        return None
+
+                    wait_until(proc, srv_log, 10, "nested window keyboard focus", parent_focused)
+                    # Let winit finish its wl_seat.get_keyboard -> wl_keyboard.enter roundtrip.
+                    time.sleep(0.2)
+                    send_key = vk.key
+                    mode_note = (
+                        "SIMULATED: zwp_virtual_keyboard_v1 on isolated headless Sway, "
+                        "does not replace a physical keyboard check"
+                    )
+                else:
+                    print(
+                        f"Focus 'Qtile ({name})' on {parent_display}: press Ctrl+Alt+Return twice, "
+                        f"type {TYPED_CMD} and Enter, then Ctrl+Alt+Space, Ctrl+Alt+h, "
+                        "Ctrl+Alt+Shift+b, Ctrl+Alt+b, and close the window.",
+                        flush=True,
+                    )
+                    send_key = None
+                    mode_note = "input=physical (live parent)"
+
+                ipc_ids, pids = run_keys_flow(
+                    binary,
+                    ipc_env,
+                    ctrl,
+                    real_foot,
+                    name,
+                    cache,
+                    proc,
+                    srv_log,
+                    send_key,
+                    swaysock=swaysock,
+                    parent_env=parent_env,
+                )
+                if swaysock:
+                    sway_cmd(swaysock, parent_env, f"[pid={proc.pid}] kill")
+                    proc.wait(timeout=5)
+                else:
+                    proc.wait(timeout=25)
+                require(proc.returncode == 0, f"nested display exited {proc.returncode} on close")
+        finally:
+            if vk is not None:
+                vk.close()
+        check_parent_alive(parent_sock, parent_env, swaysock)
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    print(
+        f"Nested keys passed (parent={parent_kind}, parent_display={parent_display}, "
+        f"child={name}, socket={ipc_sock.name} 0600, ipc_ids={ipc_ids}, child_ipc=OK, "
+        f"pids={pids}, typed=ready, final=b/max/focus=1/a:2;b:1, reaped=2, "
+        f"exit=0, parent_ok=true; {mode_note})"
+    )
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
@@ -1604,17 +2408,20 @@ if __name__ == "__main__":
         ("headless", "pixels"): pixels_check,
         ("headless", "ipc"): ipc_check,
         ("headless", "route"): route_check,
+        ("headless", "keys"): headless_keys,
         ("headless", "events"): events_check,
         ("nested", "resize"): nested_resize,
         ("nested", "qticc"): nested_qticc,
+        ("nested", "keys"): nested_keys,
     }
     key = tuple(sys.argv[1:])
     if key not in cases:
         sys.exit(
-            "usage: session headless registry|globals|map|pixels|ipc|route|events"
-            " | nested resize|qticc"
+            "usage: session headless registry|globals|map|pixels|ipc|route|keys|events"
+            " | nested resize|qticc|keys"
         )
-    binary = build_cli()
+    features = ("test-input",) if key == ("headless", "keys") else ()
+    binary = build_cli(features=features)
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)
     signal.alarm(60)

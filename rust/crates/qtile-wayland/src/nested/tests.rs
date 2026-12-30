@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::{
-    Backend, Pending, Presenter, Sockets, WinitPump, WinitSource, resolve_parent, run_loop,
+    Backend, Pending, Presenter, Session, Sockets, WinitPump, WinitSource, resolve_parent, run_loop,
 };
 use crate::{
     display::{
@@ -10,7 +10,9 @@ use crate::{
     },
     ipc::IpcRuntime,
     render::Scene,
+    seat::SeatEvent,
     shm,
+    spawn::ChildEnv,
     windows::Windows,
 };
 use calloop::{
@@ -19,6 +21,7 @@ use calloop::{
 };
 use qtile_core::{
     Core, OutputSize, WindowId,
+    keys::KeyMatcher,
     layout::{Layout, Placement},
 };
 use qtile_ipc::{
@@ -724,9 +727,17 @@ fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(),
             events,
             Sockets { listener, ipc },
             backend,
-            size,
-            Core::new(size),
-            None,
+            Session {
+                size,
+                core: Core::new(size),
+                keys: KeyMatcher::default(),
+                child_env: ChildEnv {
+                    wayland_display: "qtile-1".into(),
+                    xdg_cache_home: None,
+                    xdg_runtime_dir: Some(rt.to_path_buf()),
+                },
+                log: None,
+            },
             &mut ready,
         )
         .unwrap_err();
@@ -1073,9 +1084,17 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
         events,
         Sockets { listener, ipc },
         backend,
-        size,
-        core,
-        Some(Box::new(log.clone())),
+        Session {
+            size,
+            core,
+            keys: KeyMatcher::default(),
+            child_env: ChildEnv {
+                wayland_display: "qtile-1".into(),
+                xdg_cache_home: None,
+                xdg_runtime_dir: Some(rt.clone()),
+            },
+            log: Some(Box::new(log.clone())),
+        },
         ReadyPipe {
             buf: Vec::new(),
             tx: ready_tx,
@@ -1102,6 +1121,10 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
     assert_eq!(stalled.read(&mut [0u8; 1])?, 0);
     assert_eq!(sub.next_event()?, None);
     UnixStream::connect(&parent_path)?;
+    let mut pending = Pending::default();
+    pending.record(WinitEvent::Focus(true));
+    pending.record(WinitEvent::Focus(false));
+    assert_eq!(pending.input, [SeatEvent::FocusLost]);
     Ok(())
 }
 

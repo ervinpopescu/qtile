@@ -3,13 +3,19 @@ use crate::{
     display::{self, BoundSocket, State},
     ipc,
     render::{self, Scene},
+    seat::{self, SeatEvent},
     shm,
+    spawn::ChildEnv,
     windows::Windows,
 };
 use calloop::{EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
-use qtile_core::{Core, OutputSize};
+use qtile_core::{
+    Core, OutputSize,
+    keys::{KeyAction, KeyMatcher},
+};
 use smithay::{
     backend::{
+        input::{Event as InputEventExt, InputEvent, KeyboardKeyEvent},
         renderer::{ImportMemWl, element::RenderElementStates, gles::GlesRenderer},
         winit::{self, WinitEvent, WinitEventLoop, WinitGraphicsBackend},
     },
@@ -187,6 +193,7 @@ struct Pending {
     stop: bool,
     redraw: bool,
     resize: Option<(i32, i32)>,
+    input: Vec<SeatEvent>,
 }
 
 impl Pending {
@@ -197,8 +204,17 @@ impl Pending {
             // shortcut: ignore winit scale_factor at fixed scale 1, wire output scale in phase 2.
             // Wait for winit's frame-paced Redraw so EGL swap interval 1 cannot block on resize.
             WinitEvent::Resized { size, .. } => self.resize = Some((size.w, size.h)),
-            // shortcut: drop nested focus and input events, forward keyboard input in S16.
-            WinitEvent::Focus(_) | WinitEvent::Input(_) => {}
+            WinitEvent::Focus(false) => self.input.push(SeatEvent::FocusLost),
+            WinitEvent::Focus(true) => {}
+            WinitEvent::Input(InputEvent::Keyboard { event }) => {
+                self.input.push(SeatEvent::Key {
+                    keycode: event.key_code(),
+                    state: event.state(),
+                    time: event.time_msec(),
+                });
+            }
+            // shortcut: drop nested pointer and touch events, forward them in phase 2 input parity.
+            WinitEvent::Input(_) => {}
         }
     }
 }
@@ -318,6 +334,14 @@ fn resolve_parent(
     Ok(Some(PathBuf::from(display)))
 }
 
+struct Session {
+    size: OutputSize,
+    core: Core,
+    keys: KeyMatcher<KeyAction>,
+    child_env: ChildEnv,
+    log: Option<Box<dyn Write>>,
+}
+
 struct Sockets<'l> {
     listener: BoundSocket,
     ipc: ipc::IpcRuntime<'l, Pending>,
@@ -327,9 +351,7 @@ fn run_loop<'l, B: Backend>(
     mut events: EventLoop<'l, Pending>,
     sockets: Sockets<'l>,
     mut backend: B,
-    size: OutputSize,
-    core: Core,
-    log: Option<Box<dyn Write>>,
+    session: Session,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let Sockets { listener, mut ipc } = sockets;
@@ -338,10 +360,18 @@ fn run_loop<'l, B: Backend>(
     let mut display = Display::<State>::new()?;
     let gles_formats = backend.shm_formats();
     let shm = shm::init_with(&display.handle(), &gles_formats)?;
-    let mut state = State::new_nested(&display.handle(), name.clone(), size, core, shm, log)?;
+    let mut state = State::new_nested(
+        &display.handle(),
+        name.clone(),
+        session.size,
+        session.core,
+        shm,
+        session.log,
+    )?;
+    state.configure_input(session.keys, session.child_env);
     display::attach_display(&handle, listener, &display, &state)?;
 
-    let mut presenter = Presenter::new(size, B::TRANSFORM);
+    let mut presenter = Presenter::new(session.size, B::TRANSFORM);
     // Align to the initial window size, bind, and present before announcing readiness.
     if !presenter.present(&mut backend, &mut state, true)? {
         return Err("initial nested window size is invalid".into());
@@ -365,6 +395,12 @@ fn run_loop<'l, B: Backend>(
             resized = true;
         }
         display::step(&mut display, &mut state)?;
+        if !pending.input.is_empty() {
+            for event in mem::take(&mut pending.input) {
+                seat::handle_event(&mut state, event);
+            }
+            display::step(&mut display, &mut state)?;
+        }
         let ipc_handled = ipc.service(&mut state)?;
         if mem::take(&mut pending.redraw) {
             let was_armed = mem::take(&mut presenter.redraw_armed);
@@ -386,7 +422,12 @@ fn run_loop<'l, B: Backend>(
 }
 
 /// Open a nested Wayland window on the parent display and announce the child socket name.
-pub fn run(size: OutputSize, core: Core, ready: impl Write) -> Result<(), Box<dyn Error>> {
+pub fn run(
+    size: OutputSize,
+    core: Core,
+    keys: KeyMatcher<KeyAction>,
+    ready: impl Write,
+) -> Result<(), Box<dyn Error>> {
     let runtime = display::runtime_dir()?;
     // Match winit 0.30's UTF-8 env check so it always selects the Wayland backend.
     let wayland_display = env::var("WAYLAND_DISPLAY").ok();
@@ -421,13 +462,18 @@ pub fn run(size: OutputSize, core: Core, ready: impl Write) -> Result<(), Box<dy
         })
         .map_err(|err| err.error)?;
 
+    let child_env = display::child_env(listener.name(), &runtime);
     run_loop(
         events,
         Sockets { listener, ipc },
         backend,
-        size,
-        core,
-        display::debug_log(),
+        Session {
+            size,
+            core,
+            keys,
+            child_env,
+            log: display::debug_log(),
+        },
         ready,
     )
 }

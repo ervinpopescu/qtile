@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 
-def build_cli(*, portable=False):
+def build_cli(*, portable=False, features=()):
     command = [
         "cargo",
         "build",
@@ -18,6 +18,8 @@ def build_cli(*, portable=False):
     ]
     if portable:
         command.append("--no-default-features")
+    if features:
+        command.extend(["--features", ",".join(features)])
     output = subprocess.check_output(
         command,
         cwd=Path(__file__).resolve().parent.parent,

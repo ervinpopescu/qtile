@@ -1,3 +1,4 @@
+use crate::command::{Target, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::BitOr;
 
@@ -95,6 +96,31 @@ impl KeyCombo {
     }
 }
 
+/// Executable action step bound to a [`KeyCombo`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyAction {
+    Command {
+        target: Target,
+        name: String,
+        args: Vec<Value>,
+        when_layouts: Vec<String>,
+    },
+    Spawn {
+        argv: Vec<String>,
+        when_layouts: Vec<String>,
+    },
+}
+
+impl KeyAction {
+    /// Return whether this step applies to the active layout name.
+    pub fn matches_layout(&self, layout: Option<&str>) -> bool {
+        let when = match self {
+            Self::Command { when_layouts, .. } | Self::Spawn { when_layouts, .. } => when_layouts,
+        };
+        when.is_empty() || layout.is_some_and(|cur| when.iter().any(|w| w == cur))
+    }
+}
+
 /// Outcome of routing one key press through [`KeyMatcher`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeyDecision<A> {
@@ -159,6 +185,18 @@ impl<A> KeyMatcher<A> {
         keysym: &str,
         is_repeat: bool,
     ) -> KeyDecision<&A> {
+        self.on_press_if(keycode, modifiers, keysym, is_repeat, |_| true)
+    }
+
+    /// Consume a matching press only when at least one bound action satisfies `predicate`.
+    pub fn on_press_if(
+        &mut self,
+        keycode: u32,
+        modifiers: Modifiers,
+        keysym: &str,
+        is_repeat: bool,
+        predicate: impl FnMut(&A) -> bool,
+    ) -> KeyDecision<&A> {
         if is_repeat {
             return if self.consumed_presses.contains(&keycode) {
                 KeyDecision::ConsumeSilent
@@ -166,7 +204,7 @@ impl<A> KeyMatcher<A> {
                 KeyDecision::Forward
             };
         }
-        if let Some(actions) = Self::lookup(&self.bindings, modifiers, keysym) {
+        if let Some(actions) = Self::lookup(&self.bindings, modifiers, keysym, predicate) {
             self.consumed_presses.insert(keycode);
             return KeyDecision::Consume(actions.iter().collect());
         }
@@ -185,7 +223,12 @@ impl<A> KeyMatcher<A> {
         self.consumed_presses.clear();
     }
 
-    fn lookup<'a>(b: &'a Bindings<A>, m: Modifiers, key: &str) -> Option<&'a [A]> {
+    fn lookup<'a>(
+        b: &'a Bindings<A>,
+        m: Modifiers,
+        key: &str,
+        mut predicate: impl FnMut(&A) -> bool,
+    ) -> Option<&'a [A]> {
         let entries = b.get(canonical_keysym_name(key))?;
         [
             m,
@@ -197,7 +240,7 @@ impl<A> KeyMatcher<A> {
         .find_map(|c| {
             entries
                 .iter()
-                .find(|(m, _)| *m == c)
+                .find(|(m, a)| *m == c && a.iter().any(&mut predicate))
                 .map(|(_, a)| a.as_slice())
         })
     }
@@ -333,5 +376,61 @@ mod tests {
             m.on_press(11, s, "hpKP_BackTab", false),
             Consume(vec![&"tab"])
         );
+    }
+
+    #[test]
+    fn predicate_forwards_without_consuming_when_no_action_matches_layout() {
+        use super::KeyAction;
+        use crate::command::Target;
+
+        let step = KeyAction::Command {
+            target: Target::Layout {
+                group: None,
+                layout: None,
+            },
+            name: "left".into(),
+            args: vec![],
+            when_layouts: vec!["columns".into()],
+        };
+        let mut m = KeyMatcher::new([(KeyCombo::new(M::MOD4, "h"), vec![step.clone()])]);
+        assert_eq!(
+            m.on_press_if(43, M::MOD4, "h", false, |a| a.matches_layout(Some("max"))),
+            Forward
+        );
+        assert!(!m.on_release(43));
+        assert_eq!(
+            m.on_press_if(43, M::MOD4, "h", false, |a| a.matches_layout(None)),
+            Forward
+        );
+        assert_eq!(
+            m.on_press_if(43, M::MOD4, "h", false, |a| a
+                .matches_layout(Some("columns"))),
+            Consume(vec![&step])
+        );
+        assert!(m.on_release(43));
+
+        // A lock-specific binding that fails when.layout falls back to the lock-ignoring one.
+        let max_step = KeyAction::Command {
+            target: Target::Root,
+            name: "next_layout".into(),
+            args: vec![],
+            when_layouts: vec!["max".into()],
+        };
+        let mut m = KeyMatcher::new([
+            (KeyCombo::new(M::MOD4 | M::LOCK, "h"), vec![step.clone()]),
+            (KeyCombo::new(M::MOD4, "h"), vec![max_step.clone()]),
+        ]);
+        assert_eq!(
+            m.on_press_if(43, M::MOD4 | M::LOCK, "h", false, |a| a
+                .matches_layout(Some("max"))),
+            Consume(vec![&max_step])
+        );
+        assert!(m.on_release(43));
+        assert_eq!(
+            m.on_press_if(43, M::MOD4 | M::LOCK, "h", false, |a| a
+                .matches_layout(Some("columns"))),
+            Consume(vec![&step])
+        );
+        assert!(m.on_release(43));
     }
 }

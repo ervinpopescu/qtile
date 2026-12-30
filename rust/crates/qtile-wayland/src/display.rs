@@ -1,5 +1,11 @@
 //! Shared Wayland display, core terminal globals and headless event loop.
-use crate::{headless::Headless, ipc, seat, shm, windows::Windows, xdg};
+use crate::{
+    headless::Headless,
+    ipc, seat, shm,
+    spawn::{ChildEnv, Spawner},
+    windows::Windows,
+    xdg,
+};
 use calloop::{
     EventLoop, Interest, LoopHandle, Mode, PostAction,
     generic::Generic,
@@ -8,6 +14,7 @@ use calloop::{
 use qtile_core::{
     Core, Event, GroupId, OutputSize,
     command::{CommandError, Target},
+    keys::{KeyAction, KeyMatcher},
     layout::Layout,
 };
 use qtile_ipc::events::EventKind;
@@ -68,6 +75,7 @@ pub(crate) struct State {
     pub(crate) core: Core,
     pub(crate) windows: Windows,
     pub(crate) events: Vec<ipc::LiveEvent>,
+    pub(crate) spawner: Spawner,
     output_size: OutputSize,
     outputs: Vec<Weak<WlOutput>>,
     pub(crate) dirty: bool,
@@ -115,6 +123,7 @@ impl State {
         shm: ShmState,
         log: Option<Box<dyn Write>>,
     ) -> Result<Self, Box<dyn Error>> {
+        let wayland_display = output.name.clone();
         display.create_global::<Self, WlOutput, _>(4, output);
         Ok(Self {
             display: display.clone(),
@@ -125,6 +134,11 @@ impl State {
             core,
             windows: Windows::default(),
             events: Vec::new(),
+            spawner: Spawner::new(ChildEnv {
+                wayland_display,
+                xdg_cache_home: None,
+                xdg_runtime_dir: None,
+            }),
             output_size: size,
             outputs: Vec::new(),
             dirty: true,
@@ -206,6 +220,11 @@ impl State {
             }
         }
         Ok(output.value)
+    }
+
+    pub(crate) fn configure_input(&mut self, keys: KeyMatcher<KeyAction>, child_env: ChildEnv) {
+        self.seat.keys = keys;
+        self.spawner = Spawner::new(child_env);
     }
 
     /// Feed a new output size through Core, reconfigure windows, and notify bound outputs.
@@ -772,12 +791,33 @@ fn drain_dead_clients(display: &mut Display<State>, state: &mut State) -> bool {
     }
 }
 
+pub(crate) fn child_env(name: &str, runtime: &Path) -> ChildEnv {
+    ChildEnv {
+        wayland_display: name.to_owned(),
+        xdg_cache_home: env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        xdg_runtime_dir: Some(runtime.to_path_buf()),
+    }
+}
+
+pub(crate) fn reap_children(state: &mut State) {
+    for (pid, result) in state.spawner.reap() {
+        match result {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!("qtile: child {pid} exited with {status}"),
+            Err(err) => eprintln!("qtile: failed to reap child {pid}: {err}"),
+        }
+    }
+}
+
 pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Result<()> {
     display.dispatch_clients(state)?;
     drain_dead_clients(display, state);
     loop {
         xdg::reap_dead(state);
         seat::clear_dead_focus(state);
+        reap_children(state);
         display.flush_clients()?;
         if !drain_dead_clients(display, state) {
             return Ok(());
@@ -791,14 +831,24 @@ pub(crate) fn debug_log() -> Option<Box<dyn Write>> {
         .then(|| Box::new(io::stderr()) as Box<dyn Write>)
 }
 
-/// Block and register termination signals before any backend spawns worker threads.
+/// Block and register termination and child signals before any backend spawns worker threads.
 pub(crate) fn attach_signals<D: 'static>(
     handle: &LoopHandle<'_, D>,
     mut on_stop: impl FnMut(&mut D) + 'static,
 ) -> Result<(), Box<dyn Error>> {
-    let signals = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?;
+    let signals = Signals::new(&[
+        Signal::SIGTERM,
+        Signal::SIGINT,
+        Signal::SIGHUP,
+        Signal::SIGCHLD,
+    ])?;
     handle
-        .insert_source(signals, move |_, _, data| on_stop(data))
+        .insert_source(signals, move |event, _, data| {
+            // SIGCHLD only wakes the loop so step() reaps exited children without blocking.
+            if event.signal() != Signal::SIGCHLD {
+                on_stop(data);
+            }
+        })
         .map_err(|err| err.error)?;
     Ok(())
 }
@@ -843,20 +893,97 @@ pub(crate) fn attach_display<D: 'static>(
 struct LoopFlags {
     stop: bool,
     tick: bool,
+    #[cfg(feature = "test-input")]
+    input: Vec<seat::SeatEvent>,
+    #[cfg(feature = "test-input")]
+    input_error: Option<String>,
+}
+
+#[cfg(feature = "test-input")]
+fn attach_test_input(handle: &LoopHandle<'_, LoopFlags>) -> Result<(), Box<dyn Error>> {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        thread,
+        time::Instant,
+    };
+    let Some(mode) = env::var_os("QTILE_TEST_INPUT") else {
+        return Ok(());
+    };
+    if mode != "stdin" {
+        return Err("QTILE_TEST_INPUT must be `stdin`".into());
+    }
+    let (tx, rx) = calloop::channel::sync_channel::<Result<seat::SeatEvent, String>>(256);
+    handle
+        .insert_source(rx, |msg, _, flags| {
+            if let calloop::channel::Event::Msg(item) = msg {
+                match item {
+                    Ok(event) => flags.input.push(event),
+                    Err(err) => {
+                        flags.input_error = Some(err);
+                        flags.stop = true;
+                    }
+                }
+            }
+        })
+        .map_err(|err| err.error)?;
+    // Spawn after attach_signals and listen_in so the thread inherits the signal mask
+    // and never races with the umask swap.
+    thread::spawn(move || {
+        let start = Instant::now();
+        let mut reader = BufReader::new(io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match (&mut reader).take(128).read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if !line.ends_with('\n') && line.len() >= 128 {
+                        let _ = tx.send(Err("test-input line exceeds 128 bytes".into()));
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let time = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let parsed = seat::parse_test_event(trimmed, time);
+                    let failed = parsed.is_err();
+                    if tx.send(parsed).is_err() || failed {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = tx.send(Err(format!("test-input read error: {err}")));
+                    break;
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Announce the bound socket to the launcher on its dedicated pipe.
-pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Box<dyn Error>> {
+pub fn run(
+    size: OutputSize,
+    core: Core,
+    keys: KeyMatcher<KeyAction>,
+    mut ready: impl Write,
+) -> Result<(), Box<dyn Error>> {
     let mut events = EventLoop::<LoopFlags>::try_new()?;
     let handle = events.handle();
     attach_signals(&handle, |flags| flags.stop = true)?;
     let mut display = Display::<State>::new()?;
-    let listener = listen_in(&runtime_dir()?, None)?;
+    let runtime = runtime_dir()?;
+    let listener = listen_in(&runtime, None)?;
     let name = listener.name().to_owned();
     let mut ipc = ipc::IpcRuntime::bind_env(&name, &handle)?;
     let mut state = State::new(&display.handle(), name.clone(), size, core, debug_log())?;
+    state.configure_input(keys, child_env(&name, &runtime));
     let mut backend = Headless::new(size)?;
     attach_display(&handle, listener, &display, &state)?;
+    #[cfg(feature = "test-input")]
+    attach_test_input(&handle)?;
     // Clear and sample the initial frame before readiness so it precedes any client map.
     backend.present(&mut state)?;
     writeln!(ready, "{name}")?;
@@ -866,6 +993,13 @@ pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Bo
         backend.schedule(&handle, state.dirty, |flags| flags.tick = true)?;
         events.dispatch(None, &mut flags)?;
         step(&mut display, &mut state)?;
+        #[cfg(feature = "test-input")]
+        if !flags.stop && !flags.input.is_empty() {
+            for event in mem::take(&mut flags.input) {
+                seat::handle_event(&mut state, event);
+            }
+            step(&mut display, &mut state)?;
+        }
         let ipc_handled = if !flags.stop {
             ipc.service(&mut state)?
         } else {
@@ -880,6 +1014,10 @@ pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Bo
             // Flush configures and focus events without waiting for the next frame tick.
             display.flush_clients()?;
         }
+    }
+    #[cfg(feature = "test-input")]
+    if let Some(err) = flags.input_error {
+        return Err(err.into());
     }
     Ok(())
 }
