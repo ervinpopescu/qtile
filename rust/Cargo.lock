@@ -1149,7 +1149,9 @@ version = "0.0.0"
 dependencies = [
  "calloop 0.14.5",
  "qtile-core",
+ "qtile-ipc",
  "rustix 1.1.7",
+ "serde_json",
  "smithay",
  "wayland-client",
 ]

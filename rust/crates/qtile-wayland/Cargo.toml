@@ -11,6 +11,8 @@ workspace = true
 calloop = { version = "0.14", features = ["signals"] }
 rustix = { version = "1", features = ["fs", "process"] }
 qtile-core = { path = "../qtile-core" }
+qtile-ipc = { path = "../qtile-ipc" }
+serde_json = "1"
 smithay = { version = "=0.7.1", default-features = false, features = [
     "wayland_frontend", "desktop", "renderer_pixman", "backend_winit",
 ] }

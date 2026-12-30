@@ -10,8 +10,8 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-const LIMIT: usize = 1 << 20;
-const TOO_LARGE: &str = "IPC frame exceeds 1 MiB";
+pub(crate) const LIMIT: usize = 1 << 20;
+pub(crate) const TOO_LARGE: &str = "IPC frame exceeds 1 MiB";
 
 fn deadline(timeout: Duration) -> io::Result<Instant> {
     Instant::now()

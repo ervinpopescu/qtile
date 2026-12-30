@@ -1,5 +1,6 @@
 """Verify session launcher cleanup when the binary is replaced mid-run."""
 
+import json
 import os
 import runpy
 import signal
@@ -398,3 +399,55 @@ def test_wait_nested_reports_server_stderr(monkeypatch):
             else:
                 with pytest.raises(RuntimeError, match=rf"unexpectedly: {rc}\b"), ctx:
                     pass
+
+
+def test_check_ipc_windows():
+    good = {
+        "id": 1,
+        "name": "one",
+        "group": "a",
+        "x": 0,
+        "y": 0,
+        "width": 800,
+        "height": 600,
+        "visible": True,
+    }
+    assert SESSION["check_ipc_windows"](json.dumps([good]), "one") == good
+    for raw, pattern in [
+        ("{", "invalid windows JSON"),
+        ("[]", "expected one window"),
+        (json.dumps([good, good]), "expected one window"),
+        (json.dumps(["one"]), "expected window object"),
+        (json.dumps([{**good, "name": "two"}]), "unexpected window name"),
+        (json.dumps([{**good, "width": True}]), "bad width"),
+        (json.dumps([{**good, "id": 0}]), "non-positive window"),
+        (json.dumps([{**good, "height": 0}]), "non-positive window"),
+        (json.dumps([{**good, "group": ""}]), "bad group"),
+        (json.dumps([{**good, "visible": False}]), "expected visible window"),
+    ]:
+        with pytest.raises(RuntimeError, match=pattern):
+            SESSION["check_ipc_windows"](raw, "one")
+
+
+def test_qticc_helpers_and_nested_child_env(monkeypatch):
+    assert SESSION["qticc_supports_json"]("  -j, --json  Output JSON\n")
+    assert not SESSION["qticc_supports_json"]("  -f, --function <FUNCTION>\n  -i, --info\n")
+    assert not SESSION["qticc_supports_json"]("  --json-lines\n")
+    assert SESSION["check_json_status"]('"OK"\n') == "OK"
+    for raw, pattern in [
+        ("OK\n", "invalid status JSON"),
+        ("", "invalid status JSON"),
+        ('"NO"\n', "unexpected status JSON"),
+        ('["OK"]\n', "unexpected status JSON"),
+    ]:
+        with pytest.raises(RuntimeError, match=pattern):
+            SESSION["check_json_status"](raw)
+
+    for key in ("DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK", "WAYLAND_DEBUG"):
+        monkeypatch.setenv(key, "parent-value")
+    env = SESSION["nested_child_env"]({"XDG_RUNTIME_DIR": "/rt"}, Path("/cache"), "qtile-2")
+    assert env["XDG_RUNTIME_DIR"] == "/rt"
+    assert env["XDG_CACHE_HOME"] == "/cache"
+    assert env["WAYLAND_DISPLAY"] == "qtile-2"
+    for key in ("DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK", "WAYLAND_DEBUG"):
+        assert key not in env

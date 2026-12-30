@@ -1,6 +1,7 @@
 //! Nested winit + GLES backend presenting the shared scene on a parent Wayland display.
 use crate::{
     display::{self, BoundSocket, State},
+    ipc,
     render::{self, Scene},
     shm,
     windows::Windows,
@@ -317,15 +318,21 @@ fn resolve_parent(
     Ok(Some(PathBuf::from(display)))
 }
 
-fn run_loop<B: Backend>(
-    mut events: EventLoop<'_, Pending>,
+struct Sockets<'l> {
     listener: BoundSocket,
+    ipc: ipc::IpcRuntime<'l, Pending>,
+}
+
+fn run_loop<'l, B: Backend>(
+    mut events: EventLoop<'l, Pending>,
+    sockets: Sockets<'l>,
     mut backend: B,
     size: OutputSize,
     core: Core,
     log: Option<Box<dyn Write>>,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
+    let Sockets { listener, mut ipc } = sockets;
     let handle = events.handle();
     let name = listener.name().to_owned();
     let mut display = Display::<State>::new()?;
@@ -358,6 +365,7 @@ fn run_loop<B: Backend>(
             resized = true;
         }
         display::step(&mut display, &mut state)?;
+        ipc.poll(|req| ipc::dispatch(&state, req))?;
         if mem::take(&mut pending.redraw) {
             let was_armed = mem::take(&mut presenter.redraw_armed);
             let force = resized || !was_armed || !state.dirty;
@@ -391,9 +399,10 @@ pub fn run(size: OutputSize, core: Core, ready: impl Write) -> Result<(), Box<dy
 
     let events = EventLoop::<Pending>::try_new()?;
     let handle = events.handle();
-    // Register signals and bind the socket while single-threaded, before EGL spawns workers.
+    // Register signals and bind sockets while single-threaded, before EGL spawns workers.
     display::attach_signals(&handle, |pending| pending.stop = true)?;
     let listener = display::listen_in(&runtime, parent.as_deref())?;
+    let ipc = ipc::IpcRuntime::bind_env(listener.name(), &handle)?;
 
     let (width, height) = size.dimensions();
     let attrs = Window::default_attributes()
@@ -410,7 +419,7 @@ pub fn run(size: OutputSize, core: Core, ready: impl Write) -> Result<(), Box<dy
 
     run_loop(
         events,
-        listener,
+        Sockets { listener, ipc },
         backend,
         size,
         core,
@@ -420,4 +429,4 @@ pub fn run(size: OutputSize, core: Core, ready: impl Write) -> Result<(), Box<dy
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -5,6 +5,7 @@ compile_error!("qtile-wayland requires Linux");
 
 pub mod display;
 mod headless;
+mod ipc;
 pub mod nested;
 mod render;
 mod seat;
