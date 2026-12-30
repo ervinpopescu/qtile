@@ -98,6 +98,10 @@ case "${1:-}" in
         cargo fmt --all -- --check
         cargo build --locked --workspace
         cargo clippy --locked --workspace --all-targets -- -D warnings
+        # Default (drm + xwayland) is already built, linted, and tested above.
+        cargo check --locked -p qtile-wayland --all-targets --no-default-features
+        cargo check --locked -p qtile-wayland --all-targets --no-default-features --features drm
+        cargo check --locked -p qtile-wayland --all-targets --no-default-features --features xwayland
         # Run S11 headless, S12 nested, and qtile-rs start checks without a display.
         env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET cargo test --locked --workspace
         bin=$(python3 -B tools/build_cli.py)
@@ -141,7 +145,8 @@ case "${1:-}" in
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl gcc libc6-dev pkg-config libpixman-1-dev libxkbcommon-dev \
-    libwayland-dev wayland-protocols libegl-dev libgles-dev python3
+    libwayland-dev wayland-protocols libegl-dev libgles-dev \
+    libdrm-dev libgbm-dev libinput-dev libudev-dev libseat-dev xwayland python3
 WORKDIR /work
 RUN chown ubuntu:ubuntu /work
 USER ubuntu
