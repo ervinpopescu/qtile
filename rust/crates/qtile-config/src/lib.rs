@@ -32,6 +32,37 @@ pub struct Config {
     pub keys: Vec<KeyBinding>,
 }
 
+impl Config {
+    /// Minimal valid built-in config so startup continues when the file fails to load.
+    pub fn safe_default(fallback_screen: OutputSize) -> Self {
+        let groups = ["a", "b"]
+            .into_iter()
+            .map(|name| Group {
+                name: name.into(),
+                layout_index: 0,
+            })
+            .collect();
+        let layouts = vec![
+            Layout::Max(Max::default()),
+            Layout::Columns(Columns::default()),
+        ];
+        Self {
+            groups,
+            layouts,
+            screens: vec![fallback_screen],
+            keys: Vec::new(),
+        }
+    }
+}
+
+/// Load a config file, falling back to `Config::safe_default` with the parse diagnostic.
+pub fn load_or_default(path: &Path, fallback_screen: OutputSize) -> (Config, Option<String>) {
+    match parse_file(path) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (Config::safe_default(fallback_screen), Some(err)),
+    }
+}
+
 #[derive(Debug)]
 pub struct Group {
     pub name: String,
@@ -1089,5 +1120,23 @@ mod tests {
         );
         assert_eq!(default_config_path(None, Some(OsStr::new("rel"))), None);
         assert_eq!(default_config_path(None, None), None);
+    }
+
+    #[test]
+    fn load_or_default_falls_back_with_diagnostic() {
+        let dir = TempDir::new();
+        let bad = dir.write("bad.toml", b"group=[{name='a'}]\nlayout=[\n");
+        let screen = OutputSize::new(1280, 720).unwrap();
+        let (cfg, err) = load_or_default(&bad, screen);
+        let names: Vec<_> = cfg.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(matches!(
+            &cfg.layouts[..],
+            [Layout::Max(_), Layout::Columns(_)]
+        ));
+        assert_eq!(cfg.screens, [screen]);
+        assert!(cfg.keys.is_empty());
+        let msg = err.unwrap();
+        assert!(msg.contains("bad.toml") && msg.contains("line 2"), "{msg}");
     }
 }
