@@ -14,6 +14,7 @@ from xml.etree import ElementTree as ET
 
 from build_cli import build_cli
 from normalize import encode, normalize
+from protocol import write_from_capture
 from surface import compare as compare_contract
 
 BASE = "621e266cf0440fee2d7ceb4e52ae6f59fe26924d"
@@ -123,10 +124,13 @@ def pilot(mode):
                 .strip()
             )
         subprocess.run(["tar", "-xf", archive, "-C", tree], check=True)
+        dockerfile = (tree / "Dockerfile").read_bytes()
+        if mode == "protocols":
+            dockerfile += b"\nRUN dnf install -y wayland-utils && dnf clean all\n"
         image = (
             subprocess.check_output(
                 ["docker", "build", "-q", "-"],
-                input=(tree / "Dockerfile").read_bytes(),
+                input=dockerfile,
                 timeout=540,
             )
             .decode()
@@ -176,6 +180,10 @@ def pilot(mode):
                     cat /etc/fedora-release
                     rpm -q wlroots wayland-devel
                 } > /out/versions.txt
+                if [[ $2 == protocols ]]; then
+                    uv run --python 3.14 python /tools/protocol.py capture /out/wayland-info.txt
+                    exit 0
+                fi
                 if [[ $2 == surface ]]; then
                     export PYTHONPATH=/tools
                     uv run --python 3.14 python -m pytest --backend=wayland -p resolve \
@@ -218,7 +226,7 @@ def pilot(mode):
             mode,
             out,
         )
-    if mode in {"corpus", "declarations"}:
+    if mode in {"corpus", "declarations", "protocols"}:
         return out
     nodes = check_results(ET.parse(out / "tests.xml"), cases)
     (out / "nodes.txt").write_text("\n".join(nodes) + "\n")
@@ -231,12 +239,18 @@ CONTRACTS = TOOLS.parent / "contracts"
 
 def contracts(mode, operation):
     out = pilot(mode)
-    files = ["declarations.json"]
-    if mode == "surface":
-        files.extend(["surface.json", "inventory.json"])
+    if mode == "protocols":
+        write_from_capture(out / "wayland-info.txt", out / "protocols.json", BASE)
+        files = ["protocols.json"]
+    else:
+        files = ["declarations.json"]
+        if mode == "surface":
+            files.extend(["surface.json", "inventory.json"])
     for name in files:
         target = CONTRACTS / name
-        if operation == "--write" and (mode == "declarations" or name != "declarations.json"):
+        if operation == "--write" and (
+            mode in {"declarations", "protocols"} or name != "declarations.json"
+        ):
             shutil.copyfile(out / name, target)
         compare_contract(target, out / name)
         print(f"Verified {name} at {BASE}")
@@ -300,13 +314,14 @@ if __name__ == "__main__":
         match sys.argv[1:]:
             case ["pilot"] | ["ipc"] | ["record", "max-updown"]:
                 pilot(sys.argv[1])
-            case ["declarations" | "surface", "--write" | "--check"]:
+            case ["declarations" | "protocols" | "surface", "--write" | "--check"]:
                 contracts(*sys.argv[1:])
             case ["twice"] | ["behavior", "--write" | "--check"]:
                 twice(sys.argv[-1])
             case _:
                 sys.exit(
-                    "usage: reference pilot | ipc | record max-updown | twice | {behavior,declarations,surface} --write|--check"
+                    "usage: reference pilot | ipc | record max-updown | twice | "
+                    "{behavior,declarations,protocols,surface} --write|--check"
                 )
     except subprocess.CalledProcessError as error:
         sys.exit(f"{error.cmd[0]} exited {error.returncode}")

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod drive;
+mod protocol;
 mod replay;
 mod report;
 mod surface;
@@ -19,6 +20,9 @@ fn main() -> Result<()> {
             surface::apply_deviations(&mut results)?;
             serde_json::to_string(&results)?
         }
+        [cmd, flag, path] if cmd == "protocol" && flag == "--actual" => {
+            return protocol::run(path);
+        }
         [cmd, rest @ ..] if cmd == "report" => return report::run(rest),
         [cmd, path] if cmd == "drive" => return drive::run(path),
         [cmd, flag, layout] if cmd == "replay" && flag == "--layout" => {
@@ -26,7 +30,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "usage: qtile-parity dump | compare --actual FILE | report MODE | drive FILE | replay --layout max|columns"
+                "usage: qtile-parity dump | compare --actual FILE | protocol --actual FILE | report MODE | drive FILE | replay --layout max|columns"
                     .into(),
             );
         }

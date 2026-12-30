@@ -257,10 +257,16 @@ struct Deviation {
 pub fn apply_deviations(results: &mut Contract<Outcome>) -> Result<()> {
     let rules: BTreeMap<String, Deviation> =
         toml::from_str(&fs::read_to_string("contracts/deviations.toml")?)?;
-    // Only the full report can validate test and extra IDs.
+    // Only the full report can validate IDs across all suites.
     let surface_only = results.items.values().all(|r| r.suite == Suite::Surface);
+    let protocol_only = results.items.values().all(|r| r.suite == Suite::Protocol);
     for (id, rule) in rules {
-        if surface_only && (id.starts_with("test/") || id.starts_with("extra:")) {
+        if surface_only
+            && (id.starts_with("test/") || id.starts_with("extra:") || id.starts_with("protocol:"))
+        {
+            continue;
+        }
+        if protocol_only && !id.starts_with("protocol:") {
             continue;
         }
         let row = results

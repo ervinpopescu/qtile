@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Build the 13 frozen Wayland test clients into ignored rust/tmp/clients/."""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+RUST = Path(__file__).resolve().parent.parent
+REPO = RUST.parent
+SRC = REPO / "test" / "wayland_clients" / "src"
+WLR_PROTOS = REPO / "libqtile" / "backend" / "wayland" / "proto"
+
+WP_XMLS = (
+    "stable/xdg-shell/xdg-shell.xml",
+    "staging/cursor-shape/cursor-shape-v1.xml",
+    "staging/ext-idle-notify/ext-idle-notify-v1.xml",
+    "unstable/idle-inhibit/idle-inhibit-unstable-v1.xml",
+    "staging/ext-session-lock/ext-session-lock-v1.xml",
+    "stable/tablet/tablet-v2.xml",
+    "unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml",
+    "staging/ext-workspace/ext-workspace-v1.xml",
+    "staging/xdg-system-bell/xdg-system-bell-v1.xml",
+)
+WLR_XMLS = (
+    "wlr-layer-shell-unstable-v1.xml",
+    "wlr-output-power-management-unstable-v1.xml",
+    "wlr-foreign-toplevel-management-unstable-v1.xml",
+    "virtual-keyboard-unstable-v1.xml",
+    "wlr-virtual-pointer-unstable-v1.xml",
+)
+CLIENTS = {
+    "idle-client": ("ext-idle-notify-v1", "idle-inhibit-unstable-v1"),
+    "session-lock": ("ext-session-lock-v1",),
+    "output-power-management": ("wlr-output-power-management-unstable-v1",),
+    "ftl-manager": ("wlr-foreign-toplevel-management-unstable-v1",),
+    "cursor-shape": ("cursor-shape-v1", "xdg-shell", "tablet-v2"),
+    "drag-and-drop": ("xdg-shell",),
+    "popup": ("xdg-shell",),
+    "layer-shell": ("wlr-layer-shell-unstable-v1", "xdg-shell"),
+    "virtual-keyboard": ("virtual-keyboard-unstable-v1",),
+    "shortcut-inhibitor": ("keyboard-shortcuts-inhibit-unstable-v1", "xdg-shell"),
+    "workspace-manager": ("ext-workspace-v1",),
+    "system-bell": ("xdg-system-bell-v1", "xdg-shell"),
+    "virtual-pointer": ("wlr-virtual-pointer-unstable-v1",),
+}
+SKIPPED = {"client-base.c", "client-template.c"}
+
+
+def locked_wayland_protocols_version(lock_path=RUST / "Cargo.lock"):
+    text = lock_path.read_text(encoding="utf-8")
+    match = re.search(r'name = "wayland-protocols"\s+version = "([^"]+)"', text)
+    if not match:
+        raise ValueError("wayland-protocols version not found in Cargo.lock")
+    return match.group(1)
+
+
+def find_protocols_dir(version):
+    homes = []
+    if env_home := os.environ.get("CARGO_HOME"):
+        homes.append(Path(env_home))
+    home = Path.home()
+    homes.extend([home / ".cargo", home / ".local" / "share" / "cargo"])
+    for cargo_home in homes:
+        registry = cargo_home / "registry" / "src"
+        if not registry.is_dir():
+            continue
+        for candidate in sorted(registry.glob(f"*/wayland-protocols-{version}/protocols")):
+            if all((candidate / rel).is_file() for rel in WP_XMLS):
+                return candidate, f"cargo:wayland-protocols-{version}"
+    try:
+        pkgdir = Path(
+            subprocess.check_output(
+                ["pkg-config", "--variable=pkgdatadir", "wayland-protocols"],
+                text=True,
+            ).strip()
+        )
+    except (OSError, subprocess.CalledProcessError) as err:
+        raise ValueError(
+            f"wayland-protocols {version} XMLs not found in Cargo cache or pkg-config"
+        ) from err
+    missing = [rel for rel in WP_XMLS if not (pkgdir / rel).is_file()]
+    if missing:
+        raise ValueError(f"system wayland-protocols at {pkgdir} lacks: {', '.join(missing)}")
+    return pkgdir, f"pkg-config:{pkgdir}"
+
+
+def resolve_tool(env_key, names, pkg_args=None):
+    if explicit := os.environ.get(env_key):
+        return explicit
+    for name in names:
+        if found := shutil.which(name):
+            return found
+    if pkg_args:
+        return subprocess.check_output(["pkg-config", *pkg_args], text=True).strip()
+    raise ValueError(f"required tool not found: {'/'.join(names)}")
+
+
+def resolve_output(raw=None):
+    out = Path(raw).resolve() if raw else (RUST / "tmp" / "clients").resolve()
+    for frozen in ((REPO / "test").resolve(), (REPO / "libqtile").resolve()):
+        if out.is_relative_to(frozen):
+            raise ValueError(f"refusing to write into frozen tree: {out}")
+    return out
+
+
+def verify_sources(src_dir=SRC):
+    found = {p.name for p in src_dir.glob("*.c")}
+    expected = {f"{name}.c" for name in CLIENTS} | SKIPPED
+    if found != expected:
+        raise ValueError(f"unexpected C client sources: {sorted(found ^ expected)}")
+
+
+def build(out_dir=None):
+    verify_sources()
+    out = resolve_output(out_dir)
+    version = locked_wayland_protocols_version()
+    wp_dir, wp_source = find_protocols_dir(version)
+    scanner = resolve_tool(
+        "QTILE_WAYLAND_SCANNER",
+        ("wayland-scanner",),
+        ("--variable=wayland_scanner", "wayland-scanner"),
+    )
+    cc = resolve_tool("CC", ("cc", "gcc"))
+    cflags = subprocess.check_output(
+        ["pkg-config", "--cflags", "wayland-client"], text=True
+    ).split()
+    libs = subprocess.check_output(["pkg-config", "--libs", "wayland-client"], text=True).split()
+
+    proto_out = out / "proto"
+    proto_out.mkdir(parents=True, exist_ok=True)
+    xmls = [*(wp_dir / rel for rel in WP_XMLS), *(WLR_PROTOS / name for name in WLR_XMLS)]
+    for xml in xmls:
+        stem = xml.stem
+        subprocess.run(
+            [scanner, "client-header", str(xml), str(proto_out / f"{stem}-client-protocol.h")],
+            check=True,
+        )
+        subprocess.run(
+            [scanner, "private-code", str(xml), str(proto_out / f"{stem}-protocol.c")],
+            check=True,
+        )
+
+    for name, protos in sorted(CLIENTS.items()):
+        target = out / name
+        sources = [
+            str(SRC / f"{name}.c"),
+            str(SRC / "client-base.c"),
+            *(str(proto_out / f"{p}-protocol.c") for p in protos),
+        ]
+        subprocess.run(
+            [
+                cc,
+                *cflags,
+                *sources,
+                "-I",
+                str(proto_out),
+                "-I",
+                str(SRC),
+                *libs,
+                "-o",
+                str(target),
+            ],
+            check=True,
+        )
+        if not target.is_file() or not os.access(target, os.X_OK):
+            raise ValueError(f"failed to produce executable: {target}")
+    print(
+        f"Built {len(CLIENTS)} baseline clients in {out} ({wp_source}; skipped client-template.c)"
+    )
+
+
+if __name__ == "__main__":
+    try:
+        match sys.argv[1:]:
+            case ["build"]:
+                build()
+            case ["build", "--out", dest]:
+                build(dest)
+            case _:
+                sys.exit("usage: wl-clients build [--out DIR]")
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
