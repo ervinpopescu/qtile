@@ -44,14 +44,19 @@ pub(crate) fn commit(state: &mut State, surface: &WlSurface) {
                 Effect::Show(id, _) if !state.windows.contains_id(id) => Some(id),
                 _ => None,
             });
+            let mut mapped = None;
             if let Some(id) = new_id {
                 state.windows.bind(surface, id);
                 log_event(state, "map", id);
                 let group = state.core.active_group().map(|g| g.name.clone());
                 // Emit managed before focus so observers learn the ID without client_new (baseline focuses first).
                 state.emit(EventKind::ClientManaged, Some(id.0), group, None);
+                mapped = Some(id);
             }
             apply(state, &effects);
+            if let Some(id) = mapped {
+                crate::proto::foreign_toplevel::on_map(state, id, surface);
+            }
         }
         Commit::Unmap(id) => {
             reparent_children(state, surface);
@@ -72,6 +77,17 @@ pub(crate) fn reap_dead(state: &mut State) {
 }
 
 pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
+    let mut focus_changed = false;
+    for effect in effects {
+        match *effect {
+            Effect::SyncToplevel(id) => crate::proto::foreign_toplevel::sync_toplevel(state, id),
+            Effect::Close(id) => {
+                let _ = crate::proto::foreign_toplevel::send_close(state, id);
+            }
+            Effect::Focus(_) => focus_changed = true,
+            _ => {}
+        }
+    }
     if effects.iter().all(|e| {
         matches!(
             e,
@@ -95,8 +111,14 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
         }
     }
     let Some(target) = state.windows.apply(effects) else {
+        if focus_changed {
+            crate::proto::foreign_toplevel::sync_focus(state);
+        }
         return;
     };
+    if focus_changed {
+        crate::proto::foreign_toplevel::sync_focus(state);
+    }
     let clear = target.is_none();
     if let Some(keyboard) = state.seat.seat.get_keyboard() {
         keyboard.set_focus(state, target, SERIAL_COUNTER.next_serial());
@@ -112,6 +134,7 @@ fn retire(state: &mut State, id: WindowId) {
     let effects = state.core.handle(Event::Remove(id));
     log_event(state, "remove", id);
     state.emit(EventKind::ClientKilled, Some(id.0), None, None);
+    crate::proto::foreign_toplevel::on_unmap(state, id);
     apply(state, &effects);
 }
 
@@ -250,6 +273,13 @@ impl XdgShellHandler for State {
         with_role(surface.wl_surface(), |role| {
             role.parent.take_if(|p| !self.windows.is_mapped(p));
         });
+        if let Some(id) = self
+            .proto
+            .foreign_toplevel
+            .window_for_surface(surface.wl_surface())
+        {
+            crate::proto::foreign_toplevel::sync_toplevel(self, id);
+        }
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
@@ -257,9 +287,13 @@ impl XdgShellHandler for State {
         let title = with_role(wl, |r| r.title.clone())
             .flatten()
             .unwrap_or_default();
-        if let Some(id) = self.windows.set_title(wl, title.clone()) {
-            self.core.set_title(id, title);
+        if self.windows.set_title(wl, title).is_some() {
+            crate::proto::foreign_toplevel::sync_role_meta(self, wl);
         }
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        crate::proto::foreign_toplevel::sync_role_meta(self, surface.wl_surface());
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {

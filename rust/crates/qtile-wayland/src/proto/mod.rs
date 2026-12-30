@@ -4,6 +4,8 @@
 //! `init`, `on_commit`, and `on_output_removed` hooks so parallel feature tracks
 //! keep edits to `display.rs` minimal.
 
+pub(crate) mod foreign_toplevel;
+
 use crate::display::State;
 use smithay::{
     reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
@@ -13,6 +15,7 @@ use smithay::{
 pub(crate) struct Protocols {
     #[allow(dead_code)] // Keeps the registered zxdg_output_manager_v1 global handle.
     pub(crate) output_manager: OutputManagerState,
+    pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
 }
 
 impl Protocols {
@@ -20,6 +23,7 @@ impl Protocols {
     pub(crate) fn new(display: &DisplayHandle) -> Self {
         Self {
             output_manager: OutputManagerState::new_with_xdg_output::<State>(display),
+            foreign_toplevel: foreign_toplevel::ForeignToplevelState::new(display),
         }
     }
 

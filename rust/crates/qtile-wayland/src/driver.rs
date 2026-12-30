@@ -115,11 +115,14 @@ impl Backend for State {
             }
             Effect::SetIdleInhibited(_)
             | Effect::SetIdleTimers(_)
-            | Effect::Close(_)
             | Effect::ChangeVt(_)
             | Effect::SyncWorkspaces
-            | Effect::SyncToplevel(_)
             | Effect::Shutdown => Err(BackendError::Unsupported),
+            Effect::Close(id) => crate::proto::foreign_toplevel::send_close(self, *id),
+            Effect::SyncToplevel(id) => {
+                crate::proto::foreign_toplevel::sync_toplevel(self, *id);
+                Ok(())
+            }
         }
     }
 }
