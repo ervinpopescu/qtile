@@ -304,8 +304,8 @@
     },
     "command:group.commands": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:237"
     },
     "command:group.doc": {
@@ -346,8 +346,8 @@
     },
     "command:group.info": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/group.py:211"
     },
     "command:group.info_by_name": {
@@ -358,8 +358,8 @@
     },
     "command:group.items": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:182"
     },
     "command:group.next_window": {
@@ -568,8 +568,8 @@
     },
     "command:layout.Columns.commands": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:237"
     },
     "command:layout.Columns.doc": {
@@ -622,14 +622,14 @@
     },
     "command:layout.Columns.info": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/columns.py:205"
     },
     "command:layout.Columns.items": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:182"
     },
     "command:layout.Columns.left": {
@@ -850,8 +850,8 @@
     },
     "command:layout.Max.commands": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:237"
     },
     "command:layout.Max.doc": {
@@ -880,14 +880,14 @@
     },
     "command:layout.Max.info": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/layout/base.py:508"
     },
     "command:layout.Max.items": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:182"
     },
     "command:layout.Max.next": {
@@ -2542,8 +2542,8 @@
     },
     "command:root.commands": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:237"
     },
     "command:root.critical": {
@@ -2608,14 +2608,14 @@
     },
     "command:root.get_groups": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1199"
     },
     "command:root.get_screens": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1358"
     },
     "command:root.get_state": {
@@ -2650,8 +2650,8 @@
     },
     "command:root.items": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:182"
     },
     "command:root.labelgroup": {
@@ -2680,8 +2680,8 @@
     },
     "command:root.next_layout": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1326"
     },
     "command:root.next_screen": {
@@ -2704,8 +2704,8 @@
     },
     "command:root.prev_layout": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1342"
     },
     "command:root.prev_screen": {
@@ -2746,8 +2746,8 @@
     },
     "command:root.restart": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:296"
     },
     "command:root.run_extension": {
@@ -2788,8 +2788,8 @@
     },
     "command:root.status": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1532"
     },
     "command:root.stop_repl_server": {
@@ -2878,14 +2878,14 @@
     },
     "command:root.windows": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:1565"
     },
     "command:screen.commands": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:237"
     },
     "command:screen.doc": {
@@ -2908,14 +2908,14 @@
     },
     "command:screen.info": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/config.py:720"
     },
     "command:screen.items": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:182"
     },
     "command:screen.next_group": {
@@ -6970,8 +6970,8 @@
     },
     "command:window.commands": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:237"
     },
     "command:window.disable_floating": {
@@ -7042,8 +7042,8 @@
     },
     "command:window.info": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/window.py:721"
     },
     "command:window.is_visible": {
@@ -7054,8 +7054,8 @@
     },
     "command:window.items": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/command/base.py:182"
     },
     "command:window.keep_above": {

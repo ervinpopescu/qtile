@@ -95,43 +95,78 @@ pub struct Outcome {
 
 pub fn dump() -> Result<Contract<Descriptor>> {
     let mut contract = Contract::new();
-    contract.items.insert("layout:Max".into(), Map::new());
-    contract.items.insert("layout:Columns".into(), Map::new());
-    use qtile_core::layout::{COLUMNS_COMMANDS, MAX_COMMANDS};
-    for (layout, name) in MAX_COMMANDS
-        .map(|(name, _)| ("Max", name))
-        .into_iter()
-        .chain(COLUMNS_COMMANDS.map(|(name, _)| ("Columns", name)))
-    {
-        let args = serde_json::json!({"arguments":[],"async":false,"returns":null});
-        contract.items.insert(
-            format!("command:layout.{layout}.{name}"),
-            serde_json::from_value(args)?,
-        );
+    let layouts = ["Max", "Columns"];
+    for layout in layouts {
+        contract
+            .items
+            .insert(format!("layout:{layout}"), Map::new());
     }
-    use qtile_core::command::{ToGroup, ToScreen};
-    let screen = ToScreen::default();
-    let group = ToGroup::default();
-    let arg = |name: &str, value: Value, annotation: Option<&str>| {
-        let mut field = Map::from_iter([
-            ("name".into(), name.into()),
-            ("default".into(), serde_json::json!({"value":value})),
-            ("kind".into(), "positional_or_keyword".into()),
-        ]);
-        if let Some(kind) = annotation {
-            field.insert("annotation".into(), kind.into());
+    use qtile_core::command::{DefaultValue, ObjectKind, registry};
+    for spec in registry() {
+        let mut arguments = Vec::with_capacity(spec.args.len());
+        for arg in spec.args {
+            let mut field = Map::from_iter([
+                ("name".into(), arg.name.into()),
+                ("kind".into(), "positional_or_keyword".into()),
+            ]);
+            match arg.default {
+                DefaultValue::None => {}
+                DefaultValue::Null => {
+                    field.insert("default".into(), serde_json::json!({"value": null}));
+                }
+                DefaultValue::Bool(b) => {
+                    field.insert("default".into(), serde_json::json!({"value": b}));
+                }
+            }
+            if let Some(annotation) = arg.annotation {
+                field.insert("annotation".into(), annotation.into());
+            }
+            arguments.push(Value::Object(field));
         }
-        field
-    };
-    contract.items.insert("command:group.toscreen".into(), serde_json::from_value(serde_json::json!({
-        "arguments":[arg("screen",screen.screen.into(),None), arg("toggle",screen.toggle.into(),None)],
-        "async":false,"returns":null
-    }))?);
-    contract.items.insert("command:window.togroup".into(), serde_json::from_value(serde_json::json!({
-        "arguments":[arg("group_name",group.group_name.into(),Some("str | None")),
-            arg("switch_group",group.switch_group.into(),Some("bool")),arg("toggle",group.toggle.into(),Some("bool"))],
-        "async":false,"returns":"None"
-    }))?);
+        let descriptor = Map::from_iter([
+            ("arguments".into(), Value::Array(arguments)),
+            ("async".into(), Value::Bool(false)),
+            (
+                "returns".into(),
+                spec.returns.map_or(Value::Null, Value::from),
+            ),
+        ]);
+        match (spec.object, spec.layout) {
+            (ObjectKind::Root, _) => {
+                contract
+                    .items
+                    .insert(format!("command:root.{}", spec.name), descriptor);
+            }
+            (ObjectKind::Group, _) => {
+                contract
+                    .items
+                    .insert(format!("command:group.{}", spec.name), descriptor);
+            }
+            (ObjectKind::Window, _) => {
+                contract
+                    .items
+                    .insert(format!("command:window.{}", spec.name), descriptor);
+            }
+            (ObjectKind::Screen, _) => {
+                contract
+                    .items
+                    .insert(format!("command:screen.{}", spec.name), descriptor);
+            }
+            (ObjectKind::Layout, Some(layout)) => {
+                contract
+                    .items
+                    .insert(format!("command:layout.{layout}.{}", spec.name), descriptor);
+            }
+            (ObjectKind::Layout, None) => {
+                for layout in layouts {
+                    contract.items.insert(
+                        format!("command:layout.{layout}.{}", spec.name),
+                        descriptor.clone(),
+                    );
+                }
+            }
+        }
+    }
     for (owner, defaults) in [
         (
             "max.Max",
