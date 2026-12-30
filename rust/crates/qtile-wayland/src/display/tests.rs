@@ -45,8 +45,8 @@ use wayland_client::{
     delegate_noop, event_created_child,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
-        wl_data_offer, wl_data_source, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_subcompositor, wl_subsurface, wl_surface,
+        wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
     },
 };
 
@@ -91,7 +91,9 @@ pub(crate) struct Probe {
     pub(crate) surface_events: Vec<String>,
     formats: HashSet<wl_shm::Format>,
     seat_name: Option<String>,
-    caps: Option<wl_seat::Capability>,
+    pub(crate) caps: Option<wl_seat::Capability>,
+    pub(crate) pointer_events: Vec<&'static str>,
+    pub(crate) touch_events: Vec<&'static str>,
     keymap: Option<(wl_keyboard::KeymapFormat, u32, bool)>,
     repeat: Option<(i32, i32)>,
     pub(crate) released: Vec<u32>,
@@ -185,6 +187,27 @@ on_event!(wl_seat::WlSeat, (), |s, ev, _d| match ev {
         capabilities: WEnum::Value(caps),
     } => s.caps = Some(caps),
     _ => {}
+});
+on_event!(wl_pointer::WlPointer, (), |s, ev, _d| {
+    s.pointer_events.push(match ev {
+        wl_pointer::Event::Enter { .. } => "enter",
+        wl_pointer::Event::Leave { .. } => "leave",
+        wl_pointer::Event::Motion { .. } => "motion",
+        wl_pointer::Event::Button { .. } => "button",
+        wl_pointer::Event::Axis { .. } => "axis",
+        wl_pointer::Event::Frame => "frame",
+        _ => "other",
+    });
+});
+on_event!(wl_touch::WlTouch, (), |s, ev, _d| {
+    s.touch_events.push(match ev {
+        wl_touch::Event::Down { .. } => "down",
+        wl_touch::Event::Motion { .. } => "motion",
+        wl_touch::Event::Up { .. } => "up",
+        wl_touch::Event::Frame => "frame",
+        wl_touch::Event::Cancel => "cancel",
+        _ => "other",
+    });
 });
 on_event!(wl_keyboard::WlKeyboard, (), |s, ev, _d| match ev {
     wl_keyboard::Event::Keymap {
@@ -541,7 +564,10 @@ fn globals_formats_keymap_and_subsurface() -> Result<(), Box<dyn Error>> {
     ]);
     assert_eq!(a.probe.formats, expected);
     assert_eq!(a.probe.seat_name.as_deref(), Some("seat0"));
-    assert_eq!(a.probe.caps, Some(wl_seat::Capability::Keyboard));
+    assert_eq!(
+        a.probe.caps,
+        Some(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard)
+    );
 
     let _kb = a.probe.seat.as_ref().unwrap().get_keyboard(&a.qh, ());
     let comp = a.probe.compositor.as_ref().unwrap();

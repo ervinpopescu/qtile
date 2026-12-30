@@ -2,7 +2,7 @@
 use crate::{
     driver::Driver,
     headless::Headless,
-    ipc,
+    input, ipc,
     outputs::{self, Outputs},
     proto::Protocols,
     reload::{self, DiagLogger, ReloadResult, ReloadWorker},
@@ -16,6 +16,7 @@ use calloop::{
     generic::Generic,
     signals::{Signal, Signals},
 };
+use qtile_config::GeneralConfig;
 use qtile_core::{
     Core, Effect, Event, GroupId, OutputSize,
     command::{CommandError, Target},
@@ -26,7 +27,11 @@ use qtile_ipc::events::EventKind;
 use rustix::fs::{FlockOperation, flock};
 use serde_json::{Map, Value};
 use smithay::{
-    backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
+    backend::{
+        input::InputEvent,
+        renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
+        winit::WinitInput,
+    },
     delegate_output,
     reexports::wayland_server::{
         Client, DataInit, Dispatch, Display, DisplayHandle, Resource,
@@ -85,6 +90,11 @@ struct ReloadState {
     worker: ReloadWorker,
 }
 
+pub(crate) enum PendingInput {
+    Seat(seat::SeatEvent),
+    Winit(InputEvent<WinitInput>),
+}
+
 #[derive(Default)]
 pub(crate) struct LoopState {
     pub(crate) stop: bool,
@@ -92,7 +102,7 @@ pub(crate) struct LoopState {
     pub(crate) reload: bool,
     pub(crate) redraw: bool,
     pub(crate) resize: Option<(i32, i32)>,
-    pub(crate) input: Vec<seat::SeatEvent>,
+    pub(crate) input: Vec<PendingInput>,
     #[cfg(feature = "test-input")]
     pub(crate) input_error: Option<String>,
 }
@@ -214,6 +224,7 @@ impl State {
         xdg::apply(self, &effects);
         self.sync_surface_outputs();
         self.sync_workspaces();
+        input::apply_effects(self, &effects);
         self.dirty = true;
     }
 
@@ -310,6 +321,7 @@ impl State {
             if output.effects.contains(&Effect::SyncWorkspaces) {
                 self.sync_workspaces();
             }
+            input::apply_effects(self, &output.effects);
         }
         if let Some((prev_active, prev_layouts)) = before {
             let active = self.core.active_group_id();
@@ -411,9 +423,11 @@ impl State {
         match self.core.reload_groups(prepared.groups) {
             Ok(effects) => {
                 self.seat.keys.replace_from(prepared.keys);
+                self.seat.general = prepared.general;
                 xdg::apply(self, &effects);
                 self.sync_surface_outputs();
                 self.sync_workspaces();
+                input::apply_effects(self, &effects);
                 let active = self.core.active_group().map(|g| g.name.as_str());
                 let switched = active != prev_active.as_deref();
                 let mut changed = Vec::new();
@@ -1068,7 +1082,7 @@ fn attach_test_input(handle: &LoopHandle<'static, State>) -> Result<(), Box<dyn 
         .insert_source(rx, |msg, _, state| {
             if let calloop::channel::Event::Msg(item) = msg {
                 match item {
-                    Ok(event) => state.loop_state.input.push(event),
+                    Ok(event) => state.loop_state.input.push(PendingInput::Seat(event)),
                     Err(err) => {
                         state.loop_state.input_error = Some(err);
                         state.loop_state.stop = true;
@@ -1119,6 +1133,7 @@ pub fn run(
     sizes: &[OutputSize],
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    general: GeneralConfig,
     config_path: PathBuf,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -1136,6 +1151,7 @@ pub fn run(
     let mut state =
         State::new_with_outputs(&display.handle(), name.clone(), sizes, core, debug_log())?;
     state.configure_input(keys, child_env(&name, &runtime));
+    state.seat.general = general;
     state.attach_reload(&handle, config_path, |state| {
         state.loop_state.reload = true;
     })?;
@@ -1162,7 +1178,10 @@ pub fn run(
         #[cfg(feature = "test-input")]
         if !state.loop_state.stop && !state.loop_state.input.is_empty() {
             for event in mem::take(&mut state.loop_state.input) {
-                seat::handle_event(&mut state, event);
+                match event {
+                    PendingInput::Seat(ev) => seat::handle_event(&mut state, ev),
+                    PendingInput::Winit(ev) => input::handle_event(&mut state, ev),
+                }
             }
             step(&mut display, &mut state)?;
         }

@@ -15,6 +15,7 @@ use smithay::{
             FilterResult, KeyboardHandle, KeyboardTarget, Keycode, Layout as XkbLayout,
             ModifiersState, XkbConfig, xkb,
         },
+        touch::TouchHandle,
     },
     reexports::wayland_server::{
         Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
@@ -38,6 +39,7 @@ const REPEAT_RATE_HZ: i32 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeatEvent {
+    #[cfg(any(test, feature = "test-input"))]
     Key {
         keycode: Keycode,
         state: KeyState,
@@ -50,7 +52,8 @@ pub(crate) struct SeatGlobals {
     state: SeatState<State>,
     pub(crate) seat: Seat<State>,
     pub(crate) keys: KeyMatcher<KeyAction>,
-    last_time: u32,
+    pub(crate) general: qtile_config::GeneralConfig,
+    pub(crate) last_time: u32,
     // Track devices directly: Smithay 0.7.1 keeps SeatData private and removes
     // wl_data_device only on release, leaking a device and seat ref on disconnect.
     data_devices: Vec<WlDataDevice>,
@@ -72,16 +75,25 @@ impl SeatGlobals {
         // shortcut: default XKB keymap and repeat only (no keymap field in qtile-config yet), wire wl_input_rules in phase 2 input parity.
         seat.add_keyboard(xkb, REPEAT_DELAY_MS, REPEAT_RATE_HZ)
             .map_err(|err| format!("failed to load XKB keymap: {err}"))?;
+        seat.add_pointer();
         display.create_global::<State, WlDataDeviceManager, _>(3, ());
         Ok(Self {
             state,
             seat,
             keys: KeyMatcher::default(),
+            general: qtile_config::GeneralConfig::default(),
             last_time: 0,
             data_devices: Vec::new(),
             clipboard_focus: None,
             selection: None,
         })
+    }
+
+    /// Add `wl_touch` only when a touch-capable device attaches, matching baseline seats.
+    pub(crate) fn ensure_touch(&mut self) -> TouchHandle<State> {
+        self.seat
+            .get_touch()
+            .unwrap_or_else(|| self.seat.add_touch())
     }
 
     pub(crate) fn set_clipboard_focus(&mut self, dh: &DisplayHandle, focus: Option<ClientId>) {
@@ -160,6 +172,25 @@ pub(crate) fn clear_dead_focus(state: &mut State) {
         // Smithay 0.7.1 skips focus_changed when clearing focus.
         state.seat.set_clipboard_focus(&state.display, None);
     }
+    if let Some(pointer) = state.seat.seat.get_pointer()
+        && pointer
+            .current_focus()
+            .is_some_and(|s| !is_surface_alive(&s))
+    {
+        if pointer.is_grabbed() {
+            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), state.seat.last_time);
+        }
+        pointer.motion(
+            state,
+            None,
+            &smithay::input::pointer::MotionEvent {
+                location: pointer.current_location(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: state.seat.last_time,
+            },
+        );
+        pointer.frame(state);
+    }
 }
 
 fn to_modifiers(mods: &ModifiersState) -> Modifiers {
@@ -199,6 +230,7 @@ fn sync_modifiers(state: &mut State, keyboard: &KeyboardHandle<State>) {
 
 pub(crate) fn handle_event(state: &mut State, event: SeatEvent) {
     match event {
+        #[cfg(any(test, feature = "test-input"))]
         SeatEvent::Key {
             keycode,
             state: key_state,
@@ -283,9 +315,10 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
     }
 }
 
-/// Release all held keys and clear modifiers and consumed presses after losing host focus.
+/// Release all held keys, cancel grabs, and clear modifiers after losing host focus.
 pub(crate) fn focus_lost(state: &mut State) {
     clear_dead_focus(state);
+    crate::input::cancel_grabs(state);
     let Some(keyboard) = state.seat.seat.get_keyboard() else {
         state.seat.keys.on_focus_lost();
         return;

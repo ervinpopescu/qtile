@@ -732,6 +732,7 @@ fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(),
                 size,
                 core: Core::new(size),
                 keys: KeyMatcher::default(),
+                general: qtile_config::GeneralConfig::default(),
                 child_env: ChildEnv {
                     wayland_display: "qtile-1".into(),
                     xdg_cache_home: None,
@@ -1090,6 +1091,7 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
             size,
             core,
             keys: KeyMatcher::default(),
+            general: qtile_config::GeneralConfig::default(),
             child_env: ChildEnv {
                 wayland_display: "qtile-1".into(),
                 xdg_cache_home: None,
@@ -1127,7 +1129,10 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
     let mut loop_state = LoopState::default();
     record_winit(&mut loop_state, WinitEvent::Focus(true));
     record_winit(&mut loop_state, WinitEvent::Focus(false));
-    assert_eq!(loop_state.input, [SeatEvent::FocusLost]);
+    assert!(matches!(
+        loop_state.input.as_slice(),
+        [display::PendingInput::Seat(SeatEvent::FocusLost)]
+    ));
     Ok(())
 }
 
