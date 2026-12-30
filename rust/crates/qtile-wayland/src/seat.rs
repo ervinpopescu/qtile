@@ -49,7 +49,7 @@ impl SeatGlobals {
         })
     }
 
-    fn set_clipboard_focus(&mut self, dh: &DisplayHandle, focus: Option<ClientId>) {
+    pub(crate) fn set_clipboard_focus(&mut self, dh: &DisplayHandle, focus: Option<ClientId>) {
         if self.clipboard_focus != focus {
             self.clipboard_focus = focus;
             self.send_selection(dh);

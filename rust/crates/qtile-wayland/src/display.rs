@@ -1,11 +1,11 @@
 //! Headless Wayland display and core terminal globals. No physical input is required.
-use crate::{seat, shm};
+use crate::{seat, shm, windows::Windows, xdg};
 use calloop::{
     EventLoop, Interest, Mode, PostAction,
     generic::Generic,
     signals::{Signal, Signals},
 };
-use qtile_core::OutputSize;
+use qtile_core::{Core, OutputSize};
 use rustix::fs::{FlockOperation, flock};
 use smithay::{
     backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
@@ -29,6 +29,7 @@ use smithay::{
             RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceUserData, get_children,
             is_sync_subsurface, with_states,
         },
+        shell::xdg::XdgShellState,
         shm::ShmState,
     },
 };
@@ -51,6 +52,10 @@ pub(crate) struct State {
     compositor: CompositorState,
     pub(crate) shm: ShmState,
     pub(crate) seat: seat::SeatGlobals,
+    pub(crate) xdg: XdgShellState,
+    pub(crate) core: Core,
+    pub(crate) windows: Windows,
+    pub(crate) log: Option<Box<dyn Write>>,
 }
 
 impl State {
@@ -58,6 +63,8 @@ impl State {
         display: &DisplayHandle,
         name: String,
         size: OutputSize,
+        core: Core,
+        log: Option<Box<dyn Write>>,
     ) -> Result<Self, Box<dyn Error>> {
         display.create_global::<Self, WlOutput, _>(4, Output { name, size });
         Ok(Self {
@@ -65,12 +72,16 @@ impl State {
             compositor: CompositorState::new::<Self>(display),
             shm: shm::init(display)?,
             seat: seat::SeatGlobals::new(display)?,
+            xdg: XdgShellState::new_with_capabilities::<Self>(display, []),
+            core,
+            windows: Windows::default(),
+            log,
         })
     }
 }
 
 #[derive(Default)]
-struct Peer {
+pub(crate) struct Peer {
     compositor: CompositorClientState,
 }
 
@@ -278,6 +289,7 @@ impl CompositorHandler for State {
     fn commit(&mut self, surface: &WlSurface) {
         drain_cached_buffers(surface, true);
         on_commit_buffer_handler::<Self>(surface);
+        xdg::commit(self, surface);
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -523,14 +535,15 @@ fn insert_peer(display: &mut DisplayHandle, stream: UnixStream) -> io::Result<Cl
     display.insert_client(stream, Arc::new(Peer::default()))
 }
 
-fn step(display: &mut Display<State>, state: &mut State) -> io::Result<()> {
+pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Result<()> {
     display.dispatch_clients(state)?;
+    xdg::reap_dead(state);
     seat::clear_dead_focus(state);
     display.flush_clients()
 }
 
 /// Announce the bound socket to the launcher on its dedicated pipe.
-pub fn run(size: OutputSize, mut ready: impl Write) -> Result<(), Box<dyn Error>> {
+pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Box<dyn Error>> {
     let signals = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?;
     let mut events = EventLoop::<bool>::try_new()?;
     let handle = events.handle();
@@ -539,7 +552,10 @@ pub fn run(size: OutputSize, mut ready: impl Write) -> Result<(), Box<dyn Error>
     let mut clients = display.handle();
     let listener = listen()?;
     let name = listener.name.clone();
-    let mut state = State::new(&clients, name.clone(), size)?;
+    // shortcut: emit map/remove IDs on stderr under WAYLAND_DEBUG=server|1, replace with IPC in S13/S18.
+    let log = matches!(env::var_os("WAYLAND_DEBUG"), Some(v) if v == "1" || v == "server")
+        .then(|| Box::new(io::stderr()) as Box<dyn Write>);
+    let mut state = State::new(&clients, name.clone(), size, core, log)?;
     handle.insert_source(
         Generic::new(listener, Interest::READ, Mode::Level),
         move |_, socket, _| {
@@ -572,4 +588,4 @@ pub fn run(size: OutputSize, mut ready: impl Write) -> Result<(), Box<dyn Error>
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

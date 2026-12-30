@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::{Peer, State, insert_peer, step};
-use qtile_core::OutputSize;
+use qtile_core::{Core, OutputSize};
 use rustix::fs::{MemfdFlags, memfd_create};
 use smithay::{
     backend::{
@@ -11,12 +11,18 @@ use smithay::{
             utils::with_renderer_surface_state,
         },
     },
-    reexports::wayland_server::{
-        Client, Display, Resource,
-        protocol::{
-            wl_buffer::WlBuffer as ServerBuffer, wl_data_device::WlDataDevice as ServerDataDevice,
-            wl_data_source::WlDataSource as ServerDataSource, wl_seat::WlSeat as ServerSeat,
-            wl_surface::WlSurface as ServerSurface,
+    reexports::{
+        wayland_protocols::xdg::shell::client::{
+            xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+        },
+        wayland_server::{
+            Client, Display, Resource,
+            protocol::{
+                wl_buffer::WlBuffer as ServerBuffer,
+                wl_data_device::WlDataDevice as ServerDataDevice,
+                wl_data_source::WlDataSource as ServerDataSource, wl_seat::WlSeat as ServerSeat,
+                wl_surface::WlSurface as ServerSurface,
+            },
         },
     },
     utils::{Rectangle, SERIAL_COUNTER, Transform},
@@ -45,20 +51,24 @@ use wayland_client::{
 };
 
 #[derive(Default)]
-struct Probe {
+pub(crate) struct Probe {
     globals: HashMap<String, u32>,
-    compositor: Option<wl_compositor::WlCompositor>,
+    pub(crate) compositor: Option<wl_compositor::WlCompositor>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
-    seat: Option<wl_seat::WlSeat>,
-    ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
+    pub(crate) seat: Option<wl_seat::WlSeat>,
+    pub(crate) ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
+    pub(crate) wm_base: Option<xdg_wm_base::XdgWmBase>,
     formats: HashSet<wl_shm::Format>,
     seat_name: Option<String>,
     caps: Option<wl_seat::Capability>,
     keymap: Option<(wl_keyboard::KeymapFormat, u32, bool)>,
     repeat: Option<(i32, i32)>,
     released: Vec<u32>,
-    selections: Vec<bool>,
+    pub(crate) selections: Vec<bool>,
+    pub(crate) serials: Vec<u32>,
+    pub(crate) trace: Vec<String>,
+    pub(crate) popup_done: usize,
     syncs: usize,
 }
 
@@ -86,6 +96,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
             "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
             "wl_seat" => state.seat = Some(reg.bind(name, 5, qh, ())),
             "wl_data_device_manager" => state.ddm = Some(reg.bind(name, 3, qh, ())),
+            "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(6), qh, ())),
             _ => {}
         }
     }
@@ -140,6 +151,8 @@ on_event!(wl_keyboard::WlKeyboard, (), |s, ev, _d| match ev {
         s.keymap = Some((fmt, size, ok));
     }
     wl_keyboard::Event::RepeatInfo { rate, delay } => s.repeat = Some((rate, delay)),
+    wl_keyboard::Event::Enter { .. } => s.trace.push("enter".into()),
+    wl_keyboard::Event::Leave { .. } => s.trace.push("leave".into()),
     _ => {}
 });
 on_event!(wl_callback::WlCallback, (), |s, ev, _d| {
@@ -155,6 +168,34 @@ on_event!(wl_data_device::WlDataDevice, (), |s, ev, _d| {
     wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
 ]););
 
+on_event!(xdg_toplevel::XdgToplevel, (), |s, ev, _d| {
+    if let xdg_toplevel::Event::Configure {
+        width,
+        height,
+        states,
+    } = ev
+    {
+        let activated = u32::from(xdg_toplevel::State::Activated);
+        let active = states
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&b| u32::from_ne_bytes(b) == activated);
+        s.trace.push(format!("top:{width}x{height}:{active}"));
+    }
+});
+on_event!(xdg_surface::XdgSurface, (), |s, ev, _d| {
+    if let xdg_surface::Event::Configure { serial } = ev {
+        s.serials.push(serial);
+        s.trace.push("cfg".into());
+    }
+});
+on_event!(xdg_popup::XdgPopup, (), |s, ev, _d| {
+    if matches!(ev, xdg_popup::Event::PopupDone) {
+        s.popup_done += 1;
+    }
+});
+
 delegate_noop!(Probe: ignore wl_compositor::WlCompositor);
 delegate_noop!(Probe: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(Probe: ignore wl_surface::WlSurface);
@@ -163,18 +204,23 @@ delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(Probe: ignore wl_data_source::WlDataSource);
 delegate_noop!(Probe: ignore wl_data_offer::WlDataOffer);
+delegate_noop!(Probe: ignore xdg_wm_base::XdgWmBase);
+delegate_noop!(Probe: ignore xdg_positioner::XdgPositioner);
 
-struct Harness {
+pub(crate) struct Harness {
     client: Client,
-    peer: Weak<Peer>,
+    pub(crate) peer: Weak<Peer>,
     conn: Connection,
     queue: EventQueue<Probe>,
-    qh: QueueHandle<Probe>,
-    probe: Probe,
+    pub(crate) qh: QueueHandle<Probe>,
+    pub(crate) probe: Probe,
 }
 
 impl Harness {
-    fn connect(display: &mut Display<State>, state: &mut State) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn connect(
+        display: &mut Display<State>,
+        state: &mut State,
+    ) -> Result<Self, Box<dyn Error>> {
         let (server_fd, client_fd) = UnixStream::pair()?;
         let peer = Arc::new(Peer::default());
         let weak = Arc::downgrade(&peer);
@@ -196,7 +242,7 @@ impl Harness {
         Ok(h)
     }
 
-    fn sync(
+    pub(crate) fn sync(
         &mut self,
         display: &mut Display<State>,
         state: &mut State,
@@ -224,7 +270,7 @@ impl Harness {
         Ok(())
     }
 
-    fn pool(&self, size: i32) -> wl_shm_pool::WlShmPool {
+    pub(crate) fn pool(&self, size: i32) -> wl_shm_pool::WlShmPool {
         self.pool_with(&vec![0; usize::try_from(size).unwrap()])
     }
 
@@ -276,16 +322,23 @@ impl Harness {
         Some(u32::from_ne_bytes(bytes.try_into().unwrap()))
     }
 
-    fn focus(&self, display: &Display<State>, state: &mut State, surf: &wl_surface::WlSurface) {
-        let srv = self
-            .client
+    pub(crate) fn server_surface(
+        &self,
+        display: &Display<State>,
+        surf: &wl_surface::WlSurface,
+    ) -> ServerSurface {
+        self.client
             .object_from_protocol_id::<ServerSurface>(&display.handle(), surf.id().protocol_id())
-            .unwrap();
+            .unwrap()
+    }
+
+    fn focus(&self, display: &Display<State>, state: &mut State, surf: &wl_surface::WlSurface) {
+        let srv = self.server_surface(display, surf);
         let kb = state.seat.seat.get_keyboard().unwrap();
         kb.set_focus(state, Some(srv), SERIAL_COUNTER.next_serial());
     }
 
-    fn object_weak<R: Resource + 'static>(
+    pub(crate) fn object_weak<R: Resource + 'static>(
         &self,
         display: &Display<State>,
         proxy: &impl Proxy,
@@ -298,11 +351,15 @@ impl Harness {
     }
 }
 
-fn setup() -> (Display<State>, State) {
+pub(crate) fn setup_with(core: Core, log: Option<Box<dyn Write>>) -> (Display<State>, State) {
     let display = Display::<State>::new().unwrap();
     let size = OutputSize::new(800, 600).unwrap();
-    let state = State::new(&display.handle(), "qtile-1".into(), size).unwrap();
+    let state = State::new(&display.handle(), "qtile-1".into(), size, core, log).unwrap();
     (display, state)
+}
+
+fn setup() -> (Display<State>, State) {
+    setup_with(Core::new(OutputSize::new(800, 600).unwrap()), None)
 }
 
 #[test]
@@ -316,13 +373,13 @@ fn globals_formats_keymap_and_subsurface() -> Result<(), Box<dyn Error>> {
         ("wl_seat", 5),
         ("wl_output", 2),
         ("wl_data_device_manager", 3),
+        ("xdg_wm_base", 2),
     ] {
         assert!(
             a.probe.globals.get(iface).is_some_and(|&v| v >= min),
             "{iface}"
         );
     }
-    assert!(!a.probe.globals.contains_key("xdg_wm_base"));
     let expected = HashSet::from([
         wl_shm::Format::Argb8888,
         wl_shm::Format::Xrgb8888,

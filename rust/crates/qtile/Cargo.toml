@@ -17,6 +17,7 @@ qtile-wayland = { path = "../qtile-wayland", optional = true }
 
 [dependencies]
 qtile-config = { path = "../qtile-config" }
+qtile-core = { path = "../qtile-core" }
 qtile-ipc = { path = "../qtile-ipc" }
 
 [dev-dependencies]
