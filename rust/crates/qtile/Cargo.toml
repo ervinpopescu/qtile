@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 default = ["wayland"]
 wayland = ["dep:qtile-wayland"]
+test-input = ["wayland", "qtile-wayland/test-input"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 qtile-wayland = { path = "../qtile-wayland", optional = true }

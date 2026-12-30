@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use qtile_core::command::{self, ObjectKind, Value as JsonValue};
+use qtile_core::command::{self, ObjectKind, Target, Value as JsonValue};
 pub use qtile_core::keys::Modifier;
-use qtile_core::keys::canonical_keysym_name;
+use qtile_core::keys::{KeyAction as RuntimeAction, KeyCombo, Modifiers, canonical_keysym_name};
 use serde::Deserialize;
 use toml::{Spanned, de::DeValue};
 
@@ -40,6 +40,38 @@ pub struct KeyBinding {
     pub key: String,
     pub desc: Option<String>,
     pub actions: Vec<KeyAction>,
+}
+
+impl KeyBinding {
+    /// Convert a validated binding into the portable runtime representation.
+    pub fn build(&self) -> Result<(KeyCombo, Vec<RuntimeAction>), String> {
+        let combo = KeyCombo::new(
+            Modifiers::from_modifiers(self.modifiers.iter().copied()),
+            self.key.clone(),
+        );
+        let actions = self
+            .actions
+            .iter()
+            .map(|action| match action {
+                KeyAction::Command {
+                    target,
+                    name,
+                    args,
+                    when_layouts,
+                } => Ok(RuntimeAction::Command {
+                    target: parse_target(target, &format!("{target}.{name}"))?,
+                    name: name.clone(),
+                    args: to_json_args(args)?,
+                    when_layouts: when_layouts.clone(),
+                }),
+                KeyAction::Spawn { argv, when_layouts } => Ok(RuntimeAction::Spawn {
+                    argv: argv.clone(),
+                    when_layouts: when_layouts.clone(),
+                }),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok((combo, actions))
+    }
 }
 
 #[derive(Deserialize)]
@@ -403,6 +435,28 @@ pub(crate) fn to_json_args(args: &[toml::Value]) -> Result<Vec<JsonValue>, Strin
         .collect()
 }
 
+fn parse_target(target: &str, raw: &str) -> Result<Target, String> {
+    match target {
+        "root" => Ok(Target::Root),
+        "layout" => Ok(Target::Layout {
+            group: None,
+            layout: None,
+        }),
+        "window" => Ok(Target::Window(None)),
+        "group" => Ok(Target::Group(None)),
+        "screen" => Ok(Target::Screen(None)),
+        _ if target.starts_with("group[") && target.ends_with(']') => {
+            let group = target
+                .strip_prefix("group[")
+                .and_then(|s| s.strip_suffix(']'))
+                .filter(|g| !g.is_empty())
+                .ok_or_else(|| format!("invalid group selector in `{raw}`"))?;
+            Ok(Target::Group(Some(group.to_owned())))
+        }
+        _ => Err(format!("unknown command `{raw}`")),
+    }
+}
+
 fn validate_command(
     raw: &str,
     args: &[toml::Value],
@@ -414,24 +468,18 @@ fn validate_command(
         .rsplit_once('.')
         .filter(|(t, n)| !t.is_empty() && !n.is_empty())
         .ok_or_else(|| format!("command `{raw}` must be <target>.<name>"))?;
-    let kind = match target {
-        "root" => ObjectKind::Root,
-        "layout" => ObjectKind::Layout,
-        "window" => ObjectKind::Window,
-        "group" => ObjectKind::Group,
-        "screen" => ObjectKind::Screen,
-        _ if target.starts_with("group[") && target.ends_with(']') => {
-            let group = target
-                .strip_prefix("group[")
-                .and_then(|s| s.strip_suffix(']'))
-                .filter(|g| !g.is_empty())
-                .ok_or_else(|| format!("invalid group selector in `{raw}`"))?;
-            if !groups.contains(group) {
+    let kind = match parse_target(target, raw)? {
+        Target::Root => ObjectKind::Root,
+        Target::Layout { .. } => ObjectKind::Layout,
+        Target::Window(_) => ObjectKind::Window,
+        Target::Group(Some(group)) => {
+            if !groups.contains(&group) {
                 return Err(format!("unknown group `{group}`"));
             }
             ObjectKind::Group
         }
-        _ => return Err(format!("unknown command `{raw}`")),
+        Target::Group(None) => ObjectKind::Group,
+        Target::Screen(_) => ObjectKind::Screen,
     };
     let json_args = to_json_args(args)?;
     // shortcut: allow zero-arg root.reload_config until S17 adds it to qtile_core::command

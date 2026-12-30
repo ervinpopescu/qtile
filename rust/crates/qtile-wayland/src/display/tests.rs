@@ -88,6 +88,9 @@ pub(crate) struct Probe {
     pub(crate) selections: Vec<bool>,
     pub(crate) serials: Vec<u32>,
     pub(crate) trace: Vec<String>,
+    pub(crate) keys: Vec<(u32, bool)>,
+    pub(crate) modifiers: Vec<(u32, u32, u32, u32)>,
+    pub(crate) enter_keys: Vec<Vec<u32>>,
     pub(crate) popup_done: usize,
     syncs: usize,
 }
@@ -171,8 +174,32 @@ on_event!(wl_keyboard::WlKeyboard, (), |s, ev, _d| match ev {
         s.keymap = Some((fmt, size, ok));
     }
     wl_keyboard::Event::RepeatInfo { rate, delay } => s.repeat = Some((rate, delay)),
-    wl_keyboard::Event::Enter { .. } => s.trace.push("enter".into()),
+    wl_keyboard::Event::Enter { keys, .. } => {
+        let mut codes: Vec<u32> = keys
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_ne_bytes(b))
+            .collect();
+        codes.sort_unstable();
+        s.enter_keys.push(codes);
+        s.trace.push("enter".into());
+    }
     wl_keyboard::Event::Leave { .. } => s.trace.push("leave".into()),
+    wl_keyboard::Event::Key {
+        key,
+        state: WEnum::Value(state),
+        ..
+    } => s.keys.push((key, state == wl_keyboard::KeyState::Pressed)),
+    wl_keyboard::Event::Modifiers {
+        mods_depressed,
+        mods_latched,
+        mods_locked,
+        group,
+        ..
+    } => s
+        .modifiers
+        .push((mods_depressed, mods_latched, mods_locked, group)),
     _ => {}
 });
 on_event!(wl_callback::WlCallback, (), |s, ev, _d| {

@@ -613,3 +613,168 @@ def test_parse_ndjson_and_check_events():
     ]:
         with pytest.raises(RuntimeError, match=pattern):
             check_stream(bad, expected)
+
+
+def test_keys_ipc_state_encoding_and_focused_node():
+    win_spec = SESSION["win_spec"]
+    check = SESSION["check_keys_state"]
+    groups = {
+        "a": {"name": "a", "layout": "columns", "windows": ["term-1", "term-2"], "screen": 0},
+        "b": {"name": "b", "layout": "max", "windows": [], "screen": None},
+    }
+    cols = [
+        win_spec(1, "term-1", "a", 0, 396, 596, True),
+        win_spec(2, "term-2", "a", 400, 396, 596, True),
+    ]
+    expected = [(1, "term-1", "a", True), (2, "term-2", "a", True)]
+    assert check(
+        json.dumps(groups),
+        json.dumps(cols),
+        json.dumps(cols[1]),
+        active="a",
+        layout_a="columns",
+        expected=expected,
+        focus_id=2,
+        split=True,
+    ) == [1, 2]
+    for bad_wins, pattern in [
+        ([cols[0]], "window count mismatch"),
+        ([{**cols[0], "width": True}, cols[1]], "bad width"),
+        ([{**cols[0], "width": 0}, cols[1]], "non-positive window"),
+        ([cols[0], {**cols[1], "x": 0}], "side-by-side columns"),
+        ([cols[0], {**cols[1], "id": 3}], "windows mismatch"),
+    ]:
+        with pytest.raises(RuntimeError, match=pattern):
+            check(
+                json.dumps(groups),
+                json.dumps(bad_wins),
+                json.dumps(bad_wins[-1]),
+                active="a",
+                layout_a="columns",
+                expected=expected,
+                focus_id=2,
+                split=True,
+            )
+
+    cli = "\n".join(
+        [
+            "[1.0] wl_keyboard#4.key(5, 10, 29, 1)",
+            "[1.1] wl_keyboard@4.key(6, 11, 25, 1)",
+            "[1.2] wl_keyboard#4.key(7, 12, 25, 0)",
+            "[1.3]  -> wl_keyboard#4.key(8, 13, 99, 1)",
+            "[1.4] wl_keyboard#4.modifiers(9, 4, 0, 0, 0)",
+        ]
+    )
+    assert SESSION["parse_key_events"](cli) == [(29, 1), (25, 1), (25, 0)]
+
+    codes = SESSION["encode_text"](SESSION["TYPED_CMD"])
+    assert len(codes) == len(SESSION["TYPED_CMD"])
+    assert codes[0] == 25 and codes[-1] == 40
+    with pytest.raises(KeyError):
+        SESSION["encode_text"]("Z")
+
+    sent = []
+    SESSION["send_combo"](lambda c, p: sent.append((c, p)), (29, 56), 28)
+    assert sent == [(29, True), (56, True), (28, True), (28, False), (56, False), (29, False)]
+
+    assert SESSION["wl_string"]("wl_seat") == b"\x08\x00\x00\x00wl_seat\x00"
+    assert len(SESSION["wl_string"]("a")) == 8
+
+    tree = {
+        "nodes": [
+            {"id": 1, "pid": 10, "focused": False, "nodes": []},
+            {"id": 2, "pid": 20, "focused": True, "nodes": []},
+        ]
+    }
+    assert SESSION["tree_focused_node"](tree, 10) is None
+    assert SESSION["tree_focused_node"](tree, 20) == 2
+
+
+def test_keys_env_enter_released_wrapper_and_stop_term_pid(monkeypatch, tmp_path):
+    import shutil
+    import signal
+    import subprocess
+    import time
+
+    env = SESSION["keys_env"](
+        {"QTILE_TEST_INPUT": "stdin", "WAYLAND_DEBUG": "1", "SWAYSOCK": "s", "I3SOCK": "i"},
+        tmp_path / "bin",
+        tmp_path / "cache",
+    )
+    for key in ("QTILE_TEST_INPUT", "WAYLAND_DEBUG", "SWAYSOCK", "I3SOCK"):
+        assert key not in env
+
+    released = SESSION["enter_released"]
+    assert not released([])
+    assert not released([(28, 1)])
+    assert released([(28, 1), (28, 0)])
+    assert not released([(96, 1)])
+    assert released([(96, 1), (96, 0)])
+    assert not released([(28, 1), (96, 1), (28, 0)])
+    assert released([(28, 1), (96, 1), (28, 0), (96, 0)])
+
+    ctrl = tmp_path / "ctrl"
+    ctrl.mkdir()
+    wrapper = SESSION["make_foot_wrapper"](ctrl, "/bin/true", "/bin/true") / "foot"
+    copy = tmp_path / "foot-copy"
+    shutil.copy2(wrapper, copy)
+    shutil.rmtree(ctrl)
+    assert subprocess.run([str(copy)], timeout=2, check=False).returncode == 1
+
+    stop = SESSION["stop_term_pid"]
+    proc_dir = tmp_path / "proc" / "42"
+    proc_dir.mkdir(parents=True)
+    cmdline = proc_dir / "cmdline"
+    base = tmp_path / "run" / "term-1"
+    foot_cmd = b"/usr/bin/foot\0" + os.fsencode(str(base)) + b"\0"
+    monkeypatch.setitem(stop.__globals__, "Path", lambda p: tmp_path / p.lstrip("/"))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    for initial, after, want_sigs, want_raise in [
+        (foot_cmd, foot_cmd, [signal.SIGTERM, signal.SIGKILL], True),
+        (foot_cmd, b"/bin/other\0", [signal.SIGTERM], False),
+        (b"", b"", [], True),
+    ]:
+        cmdline.write_bytes(initial)
+        sigs = []
+        ticks = iter([0.0, 5.0])
+        monkeypatch.setattr(time, "monotonic", lambda it=ticks: next(it))
+
+        def fake_kill(pid, sig, *, next_cmd=after, out=sigs):
+            assert pid == 42
+            out.append(sig)
+            if sig == signal.SIGTERM:
+                cmdline.write_bytes(next_cmd)
+
+        monkeypatch.setattr(os, "kill", fake_kill)
+        if want_raise:
+            with pytest.raises(RuntimeError, match="not terminated and reaped"):
+                stop(42, "/usr/bin/foot", base, require_reaped=True)
+        else:
+            stop(42, "/usr/bin/foot", base, require_reaped=True)
+        assert sigs == want_sigs
+
+
+def test_build_cli_passes_optional_features(monkeypatch):
+    import subprocess
+
+    import build_cli
+
+    seen = []
+
+    def fake_output(cmd, **kwargs):
+        seen.append(cmd)
+        return (
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "qtile-rs"},
+                    "executable": "/tmp/qtile-rs",
+                }
+            )
+            + "\n"
+        ).encode()
+
+    monkeypatch.setattr(subprocess, "check_output", fake_output)
+    build_cli.build_cli(features=("test-input",))
+    assert seen[0][-2:] == ["--features", "test-input"]

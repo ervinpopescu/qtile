@@ -62,6 +62,8 @@ impl Spawner {
             .env_remove("LISTEN_FDS")
             .env_remove("LISTEN_PID")
             .env_remove("LISTEN_FDNAMES");
+        #[cfg(feature = "test-input")]
+        cmd.env_remove("QTILE_TEST_INPUT");
         if let Some(cache) = &self.env.xdg_cache_home {
             cmd.env("XDG_CACHE_HOME", cache);
         }

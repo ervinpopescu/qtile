@@ -10,7 +10,6 @@ pub mod nested;
 mod render;
 mod seat;
 mod shm;
-#[allow(dead_code)]
 mod spawn;
 mod windows;
 mod xdg;
