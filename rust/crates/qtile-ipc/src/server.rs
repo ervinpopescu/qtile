@@ -113,6 +113,19 @@ pub fn discover_socket(
     ))
 }
 
+fn shell_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let safe = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'-'));
+    if safe {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -126,13 +139,30 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         Ok(_) => {}
     }
     let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o777 != 0o700 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "IPC directory must be a 0700 directory owned by the current user",
-        ));
-    }
-    Ok(())
+    let euid = geteuid().as_raw();
+    let msg = if !meta.is_dir() {
+        format!(
+            "IPC directory {} must be a 0700 directory owned by the current user",
+            dir.display()
+        )
+    } else if meta.uid() != euid {
+        format!(
+            "IPC directory {} is owned by uid {}, expected uid {}; it must be owned by the current user with mode 0700",
+            dir.display(),
+            meta.uid(),
+            euid
+        )
+    } else if meta.mode() & 0o777 != 0o700 {
+        format!(
+            "IPC directory {} has mode {:04o}, expected 0700; run: chmod 700 {}",
+            dir.display(),
+            meta.mode() & 0o777,
+            shell_quote(dir)
+        )
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, msg))
 }
 
 fn ensure_unoccupied(path: &Path) -> io::Result<()> {

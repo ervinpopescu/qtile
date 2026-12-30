@@ -88,6 +88,7 @@ user names, and hostnames redacted. Never commit files from `rust/tmp/`.
 - IPC: JSON-only over `$XDG_CACHE_HOME/qtile/qtilesocket.<display>` (fallback
   `$HOME/.cache/qtile`, `0700` directory, `0600` socket). Explicit named calls
   (`status`, `windows`) work with `qtile-cmd-client` (`qticc`) `0.1.1`.
+  If Python Qtile created `~/.cache/qtile` with mode `0755`, run `chmod 700 ~/.cache/qtile` (or `$XDG_CACHE_HOME/qtile`) before starting `qtile-rs`.
 - Events: `client_managed`, `client_focus`, `client_killed`, and
   `layout_change` (emitted on IPC commands, keyboard-bound commands, and
   completed reloads that change a group layout or the active group). Slow
