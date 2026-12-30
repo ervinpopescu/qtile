@@ -160,11 +160,17 @@ pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent
     match event {
         InputEvent::DeviceAdded { device } => {
             if device.has_capability(DeviceCapability::Touch) {
-                state.seat.ensure_touch();
+                state.seat.add_touch_device(device.id());
             }
         }
-        // shortcut: keep wl_touch until seat teardown; track touch device IDs to call remove_touch on unplug in DRM track.
-        InputEvent::DeviceRemoved { .. } => {}
+        InputEvent::DeviceRemoved { device } => {
+            if state.seat.remove_touch_device(&device.id()) {
+                if let Some(touch) = state.seat.seat.get_touch() {
+                    touch.cancel(state);
+                }
+                state.seat.seat.remove_touch();
+            }
+        }
         InputEvent::Keyboard { event } => {
             on_activity(state);
             seat::handle_key(state, event.key_code(), event.state(), event.time_msec());
@@ -230,17 +236,17 @@ mod tests {
 
     struct FakeInput;
     #[derive(PartialEq, Eq, Hash)]
-    struct FakeDev(bool);
+    struct FakeDev(&'static str, bool);
     impl Device for FakeDev {
         fn id(&self) -> String {
-            if self.0 { "touch" } else { "mouse" }.into()
+            self.0.into()
         }
         fn name(&self) -> String {
-            self.id()
+            self.0.into()
         }
         fn has_capability(&self, cap: DeviceCapability) -> bool {
-            (self.0 && cap == DeviceCapability::Touch)
-                || (!self.0 && cap == DeviceCapability::Pointer)
+            (self.1 && cap == DeviceCapability::Touch)
+                || (!self.1 && cap == DeviceCapability::Pointer)
         }
         fn usb_id(&self) -> Option<(u32, u32)> {
             None
@@ -253,7 +259,7 @@ mod tests {
         ($($t:ty),+) => {
             $(impl smithay::backend::input::Event<FakeInput> for $t {
                 fn time(&self) -> u64 { 1000 }
-                fn device(&self) -> FakeDev { FakeDev(false) }
+                fn device(&self) -> FakeDev { FakeDev("mouse", false) }
             })+
         };
     }
@@ -566,7 +572,7 @@ mod tests {
         handle_event(
             &mut st,
             InputEvent::<FakeInput>::DeviceAdded {
-                device: FakeDev(false),
+                device: FakeDev("mouse", false),
             },
         );
         c.h.sync(&mut d, &mut st)?;
@@ -574,7 +580,7 @@ mod tests {
         handle_event(
             &mut st,
             InputEvent::<FakeInput>::DeviceAdded {
-                device: FakeDev(true),
+                device: FakeDev("touch-1", true),
             },
         );
         c.h.sync(&mut d, &mut st)?;
@@ -613,6 +619,44 @@ mod tests {
             c.h.probe.touch_events,
             ["down", "motion", "frame", "up", "down", "cancel"]
         );
+        // Removing one of two touch devices keeps wl_touch; removing the last cancels and drops it.
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::DeviceAdded {
+                device: FakeDev("touch-2", true),
+            },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::DeviceRemoved {
+                device: FakeDev("mouse", false),
+            },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::DeviceRemoved {
+                device: FakeDev("touch-1", true),
+            },
+        );
+        c.h.sync(&mut d, &mut st)?;
+        assert_eq!(c.h.probe.caps, Some(pk | wl_seat::Capability::Touch));
+        assert!(st.seat.seat.get_touch().is_some());
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::TouchDown {
+                event: TPos(2, 0.25, 0.25),
+            },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::DeviceRemoved {
+                device: FakeDev("touch-2", true),
+            },
+        );
+        c.h.sync(&mut d, &mut st)?;
+        assert_eq!(c.h.probe.caps, Some(pk));
+        assert!(st.seat.seat.get_touch().is_none());
+        assert_eq!(c.h.probe.touch_events.last().copied(), Some("cancel"));
         Ok(())
     }
 

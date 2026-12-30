@@ -30,7 +30,7 @@ use smithay::{
     },
     utils::SERIAL_COUNTER,
 };
-use std::{error::Error, os::fd::AsFd, sync::Mutex};
+use std::{collections::BTreeSet, error::Error, os::fd::AsFd, sync::Mutex};
 
 // Match baseline seat name and keyboard repeat defaults (qw/server.c, inputs.py).
 const SEAT_NAME: &str = "seat0";
@@ -57,6 +57,7 @@ pub(crate) struct SeatGlobals {
     // Track devices directly: Smithay 0.7.1 keeps SeatData private and removes
     // wl_data_device only on release, leaking a device and seat ref on disconnect.
     data_devices: Vec<WlDataDevice>,
+    touch_devices: BTreeSet<String>,
     clipboard_focus: Option<ClientId>,
     selection: Option<WlDataSource>,
 }
@@ -84,6 +85,7 @@ impl SeatGlobals {
             general: qtile_config::GeneralConfig::default(),
             last_time: 0,
             data_devices: Vec::new(),
+            touch_devices: BTreeSet::new(),
             clipboard_focus: None,
             selection: None,
         })
@@ -94,6 +96,16 @@ impl SeatGlobals {
         self.seat
             .get_touch()
             .unwrap_or_else(|| self.seat.add_touch())
+    }
+
+    pub(crate) fn add_touch_device(&mut self, id: String) -> TouchHandle<State> {
+        self.touch_devices.insert(id);
+        self.ensure_touch()
+    }
+
+    /// Drop a tracked touch device ID; returns `true` when the last touch device disconnects.
+    pub(crate) fn remove_touch_device(&mut self, id: &str) -> bool {
+        self.touch_devices.remove(id) && self.touch_devices.is_empty()
     }
 
     pub(crate) fn set_clipboard_focus(&mut self, dh: &DisplayHandle, focus: Option<ClientId>) {

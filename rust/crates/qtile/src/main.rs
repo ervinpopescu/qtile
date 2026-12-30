@@ -56,10 +56,15 @@ fn main() -> ExitCode {
         [cmd, backend, mode, flag, file]
             if cmd == "start"
                 && backend == "--backend"
-                && (mode == "headless" || mode == "nested")
+                && matches!(mode.to_str(), Some("headless" | "nested" | "drm"))
                 && flag == "--config" =>
         {
-            match start::run(mode == "nested", Path::new(file)) {
+            let kind = match mode.to_str() {
+                Some("nested") => start::Backend::Nested,
+                Some("drm") => start::Backend::Drm,
+                _ => start::Backend::Headless,
+            };
+            match start::run(kind, Path::new(file)) {
                 Ok(()) => return ExitCode::SUCCESS,
                 Err(error) => eprintln!("start: {error}"),
             }
@@ -81,7 +86,7 @@ fn main() -> ExitCode {
                 "usage: qtile-rs check [--config FILE] | cmd-obj [-s PATH] [-o OBJECT [SELECTOR]]... -f NAME [-a ARG ...] | subscribe [-s PATH | --socket PATH] EVENT ... | events [-s PATH | --socket PATH] [EVENT ...]"
             );
             #[cfg(all(target_os = "linux", feature = "wayland"))]
-            eprintln!("       qtile-rs start --backend headless|nested --config FILE");
+            eprintln!("       qtile-rs start --backend headless|nested|drm --config FILE");
         }
     }
     ExitCode::from(2)

@@ -5,19 +5,25 @@ use qtile_core::{Backend, BackendError, Capabilities, Effect, OutputId, OutputIn
 use smithay::utils::Point;
 use std::slice;
 
-/// Internal mode driver so protocol handlers never branch on headless vs nested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Internal mode driver so protocol handlers never branch on backend mode.
+#[derive(Debug)]
 pub(crate) enum Driver {
     Headless,
     Nested,
+    #[cfg(feature = "drm")]
+    Drm(crate::drm::session::DrmSession),
 }
 
 impl Driver {
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         "wayland"
     }
 
-    pub(crate) fn capabilities(self) -> Capabilities {
+    pub(crate) fn capabilities(&self) -> Capabilities {
+        #[cfg(feature = "drm")]
+        let drm = matches!(self, Self::Drm(_));
+        #[cfg(not(feature = "drm"))]
+        let drm = false;
         Capabilities {
             supports_restart: false,
             owns_clients: true,
@@ -25,16 +31,31 @@ impl Driver {
             wallpaper: true,
             pointer_grab: false,
             clear_focus: true,
-            output_control: false,
+            output_control: drm,
             session_lock: false,
-            vt_switch: false,
+            vt_switch: drm,
             workspace_export: true,
+        }
+    }
+
+    pub(crate) fn session_active(&self) -> bool {
+        match self {
+            Self::Headless | Self::Nested => true,
+            #[cfg(feature = "drm")]
+            Self::Drm(session) => session.is_active(),
+        }
+    }
+
+    #[cfg(feature = "drm")]
+    pub(crate) fn set_session_active(&mut self, active: bool) {
+        if let Self::Drm(session) = self {
+            session.set_active(active);
         }
     }
 
     #[allow(dead_code)] // Hook for output-management and DRM tracks.
     pub(crate) fn test_mode(
-        self,
+        &self,
         _output: OutputId,
         _size: OutputSize,
         refresh: i32,
@@ -43,6 +64,8 @@ impl Driver {
             Self::Headless if refresh > 0 => Ok(()),
             Self::Headless => Err(BackendError::Failed("refresh rate must be positive".into())),
             Self::Nested => Err(BackendError::Unsupported),
+            #[cfg(feature = "drm")]
+            Self::Drm(_) => Err(BackendError::Unsupported),
         }
     }
 
@@ -79,9 +102,13 @@ impl Driver {
         Ok(())
     }
 
-    #[allow(dead_code)] // Hook for libseat VT switch track.
-    pub(crate) fn change_vt(&mut self, _vt: u32) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported)
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
+    pub(crate) fn change_vt(&mut self, vt: u32) -> Result<(), BackendError> {
+        match self {
+            Self::Headless | Self::Nested => Err(BackendError::Unsupported),
+            #[cfg(feature = "drm")]
+            Self::Drm(session) => session.change_vt(vt),
+        }
     }
 }
 
@@ -122,10 +149,10 @@ impl Backend for State {
                 self.sync_workspaces();
                 Ok(())
             }
-            Effect::SetIdleInhibited(_)
-            | Effect::SetIdleTimers(_)
-            | Effect::ChangeVt(_)
-            | Effect::Shutdown => Err(BackendError::Unsupported),
+            Effect::ChangeVt(vt) => self.driver.change_vt(*vt),
+            Effect::SetIdleInhibited(_) | Effect::SetIdleTimers(_) | Effect::Shutdown => {
+                Err(BackendError::Unsupported)
+            }
             Effect::Close(id) => crate::proto::foreign_toplevel::send_close(self, *id),
             Effect::SyncToplevel(id) => {
                 crate::proto::foreign_toplevel::sync_toplevel(self, *id);
