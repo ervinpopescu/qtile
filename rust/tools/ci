@@ -98,8 +98,29 @@ case "${1:-}" in
         cargo fmt --all -- --check
         cargo build --locked --workspace
         cargo clippy --locked --workspace --all-targets -- -D warnings
-        cargo test --locked --workspace
-        env -u DISPLAY -u WAYLAND_DISPLAY cargo run --locked -p qtile-wayland --example probe -- headless
+        # Run S11 headless, S12 nested, and qtile-rs start checks without a display.
+        env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET cargo test --locked --workspace
+        bin=$(python3 -B tools/build_cli.py)
+        if [[ ! -f "$bin" || ! -r "$bin" || ! -x "$bin" ]]; then
+            echo "Production qtile-rs binary is missing or not readable/executable: $bin" >&2
+            exit 1
+        fi
+        env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+            -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV \
+            "$bin" check --config fixtures/slice.toml
+        rc=0
+        LC_ALL=C grep -aqF QTILE_TEST_INPUT "$bin" || rc=$?
+        case "$rc" in
+            0)
+                echo 'Production qtile-rs binary contains QTILE_TEST_INPUT' >&2
+                exit 1
+                ;;
+            1) ;;
+            *)
+                echo "Failed to inspect production qtile-rs binary (grep exit $rc): $bin" >&2
+                exit 1
+                ;;
+        esac
         ;;
     dependencies)
         cargo deny --locked check
@@ -120,7 +141,7 @@ case "${1:-}" in
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl gcc libc6-dev pkg-config libpixman-1-dev libxkbcommon-dev \
-    libwayland-dev wayland-protocols libegl-dev libgles-dev
+    libwayland-dev wayland-protocols libegl-dev libgles-dev python3
 WORKDIR /work
 RUN chown ubuntu:ubuntu /work
 USER ubuntu
@@ -131,7 +152,7 @@ RUN curl -fsSL --max-time 90 -o rustup-init \
     chmod +x rustup-init && ./rustup-init -y --no-modify-path --default-toolchain none
 DOCKER
         )
-        tar -cf - Cargo.toml Cargo.lock rust-toolchain.toml crates fixtures contracts/behavior tools/ci |
+        tar -cf - Cargo.toml Cargo.lock rust-toolchain.toml crates fixtures contracts/behavior tools/ci tools/build_cli.py |
             docker run --rm --init -i "$image" bash -ec 'tar -xf -; rustup toolchain install; ./tools/ci linux'
         ;;
     *) echo 'usage: tools/ci portable|linux|dependencies|reference|parity|workflow' >&2; exit 2 ;;

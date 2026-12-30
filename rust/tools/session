@@ -3,6 +3,7 @@
 
 import array
 import json
+import math
 import os
 import re
 import select
@@ -2040,6 +2041,7 @@ def run_keys_flow(
     *,
     swaysock=None,
     parent_env=None,
+    before_close=None,
 ):
     timeout = 15 if send_key is not None else 45
     srv_sockets = proc_sockets(proc.pid)
@@ -2253,6 +2255,8 @@ def run_keys_flow(
         require(
             not selectors_readable(proc.stdout, 0.05), "spawned child wrote to readiness pipe"
         )
+        if before_close is not None:
+            before_close(ipc_ids, pids, bases)
 
         for pid, base in recorded:
             stop_term_pid(pid, real_foot, base, require_reaped=True)
@@ -2472,10 +2476,13 @@ def check_reload_error(result, keys_path, srv_text):
         str(keys_path) in detail and "line 6" in detail and "$missing" in detail,
         f"unexpected broken reload diagnostic: {detail!r}",
     )
-    require(
-        f"qtile: reload error: {detail}" in srv_text,
-        f"server log missing reload error {detail!r}:\n{srv_text}",
-    )
+    if f"qtile: reload error: {detail}" not in srv_text:
+        snippet = cap_utf8_tail(log_tail(srv_text), ERROR_SNIPPET_BYTES)
+        suffix = f":\n{snippet}" if snippet else ""
+        raise RuntimeError(
+            f"server log missing reload error {detail!r} "
+            f"(see server.stderr.log for full capped log){suffix}"
+        )
     return detail
 
 
@@ -2573,12 +2580,7 @@ def run_reload_flow(
     for key in ("SWAYSOCK", "I3SOCK", "QTILE_TEST_INPUT"):
         child_env.pop(key, None)
     foot_bin = find_foot(child_env)
-    # Stop via a marker so foot exits 0; foot exits 230 on SIGTERM (same as internal failure).
     stop_file = cfg_path.parent / "stop-foot"
-    wait_script = (
-        'i=0; while [ ! -e "$1" ] && [ "$i" -lt 1200 ]; do '
-        'sleep 0.05; i=$((i + 1)); done; [ -e "$1" ]'
-    )
 
     max_two = [(1, "one", "a", False), (2, "two", "a", True)]
     cols = [(1, "one", "a", True), (2, "two", "a", True)]
@@ -2595,7 +2597,7 @@ def run_reload_flow(
                     f"--title={title}",
                     "sh",
                     "-c",
-                    wait_script,
+                    FOOT_WAIT_SCRIPT,
                     "sh",
                     str(stop_file),
                 ]
@@ -2929,10 +2931,1005 @@ def nested_reload(directory, binary):
     )
 
 
+# Stop via a marker so foot exits 0; foot exits 230 on SIGTERM (same as internal failure).
+FOOT_WAIT_SCRIPT = 'i=0; while [ ! -e "$1" ] && [ "$i" -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done; [ -e "$1" ]'
+ACCEPTANCE_CYCLES = 100
+ACCEPTANCE_DEADLINE_S = 540
+DIAG_MAX_BYTES = 1 << 20
+SUMMARY_ERROR_MAX_BYTES = 16 * 1024
+ERROR_SNIPPET_BYTES = 2048
+FAIL_CHILD_EXIT = 42
+DEFAULT_INSPECT_SECONDS = 30
+MAX_INSPECT_SECONDS = 300
+VISUAL_UNVERIFIED = "UNVERIFIED (non-interactive)"
+PYTHON_ENV_KEYS = (
+    "VIRTUAL_ENV",
+    "VIRTUAL_ENV_PROMPT",
+    "CONDA_PREFIX",
+    "CONDA_DEFAULT_ENV",
+    "PIPENV_ACTIVE",
+    "POETRY_ACTIVE",
+    "UV_PROJECT_ENVIRONMENT",
+    "QTILE_TEST_INPUT",
+)
+FAIL_CHILD_KEY = '\n[[key]]\nbind = "$mod+n"\nrun = [{ spawn = ["/bin/sh", "-c", "exit 7"] }]\n'
+
+
+def production_env(env):
+    clean = {
+        k: v for k, v in env.items() if not k.startswith("PYTHON") and k not in PYTHON_ENV_KEYS
+    }
+    drop_bins = {
+        os.path.normpath(os.path.join(env[k], "bin"))
+        for k in ("VIRTUAL_ENV", "CONDA_PREFIX")
+        if env.get(k)
+    }
+    if drop_bins and "PATH" in clean:
+        clean["PATH"] = os.pathsep.join(
+            p for p in clean["PATH"].split(os.pathsep) if os.path.normpath(p) not in drop_bins
+        )
+    return clean
+
+
+def require_production_binary(binary):
+    require(
+        b"QTILE_TEST_INPUT" not in Path(binary).read_bytes(),
+        f"binary {Path(binary).name} includes test-input controls",
+    )
+
+
+def redact_local(text, extra_paths=()):
+    pairs = [(str(ROOT), "<rust>"), (str(ROOT.parent), "<repo>")]
+    pairs.extend((str(p), "<tmp>") for p in extra_paths if p)
+    if home := os.environ.get("HOME"):
+        pairs.append((home, "<home>"))
+    hosts = {socket.gethostname(), os.uname().nodename, os.environ.get("HOSTNAME", "")}
+    pairs.extend((host, "<host>") for host in hosts if "." in host)
+    for raw, tag in sorted(set(pairs), key=lambda item: len(item[0]), reverse=True):
+        if raw != "/":
+            text = text.replace(raw, tag)
+    tokens = [
+        (short, "<host>")
+        for host in hosts
+        if len(short := host.split(".", 1)[0]) >= 3 and short != "localhost"
+    ]
+    for key in ("USER", "LOGNAME"):
+        val = os.environ.get(key, "")
+        if len(val) >= 2 and val != "root":
+            tokens.append((val, "<user>"))
+    for raw, tag in sorted(set(tokens), key=lambda item: len(item[0]), reverse=True):
+        text = re.sub(rf"\b{re.escape(raw)}\b", tag, text)
+    return text
+
+
+def cap_utf8_tail(text, max_bytes=DIAG_MAX_BYTES):
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return raw.decode("utf-8")
+    cut = len(raw) - max_bytes
+    tail = raw[cut:]
+    # Drop a split leading line (and any split UTF-8 prefix; 0x0a is always a boundary)
+    # so a truncated path or hostname cannot bypass redaction.
+    if raw[cut - 1] != 0x0A:
+        nl = tail.find(b"\n")
+        tail = tail[nl + 1 :] if nl != -1 else b""
+    return tail.decode("utf-8")
+
+
+def cap_json_error(text, max_bytes=SUMMARY_ERROR_MAX_BYTES):
+    clean = text.encode("utf-8", errors="replace").decode("utf-8")
+
+    def encoded_len(value):
+        return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+    if len(clean) < max_bytes and encoded_len(clean) <= max_bytes:
+        return clean
+    suffix = "... [truncated]"
+    if encoded_len(suffix) > max_bytes:
+        suffix = ""
+    # Slice on codepoints so JSON-encoded UTF-8 stays valid and within max_bytes.
+    lo, hi = 0, min(len(clean), max_bytes)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if encoded_len(clean[:mid] + suffix) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return clean[:lo] + suffix
+
+
+def save_failure_diagnostics(case, step, error, artifacts, *, extra_paths=(), diag_root=None):
+    root = ROOT / "tmp" / "acceptance" if diag_root is None else Path(diag_root)
+    root.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=f"{case}-", dir=root))
+    saved = []
+    for filename, content in artifacts.items():
+        if not content:
+            continue
+        tail = cap_utf8_tail(content, DIAG_MAX_BYTES)
+        redacted = cap_utf8_tail(redact_local(tail, extra_paths), DIAG_MAX_BYTES)
+        (out / filename).write_text(redacted, encoding="utf-8")
+        saved.append(filename)
+    err_limit = min(SUMMARY_ERROR_MAX_BYTES, DIAG_MAX_BYTES)
+    summary = {
+        "case": case,
+        "step": step,
+        "error": cap_json_error(redact_local(str(error), extra_paths), err_limit),
+        "files": saved,
+    }
+    (out / "summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return out
+
+
+def proc_children(pid):
+    children = set()
+    try:
+        tasks = list(Path(f"/proc/{pid}/task").iterdir())
+    except FileNotFoundError:
+        return children
+    for task in tasks:
+        children.update(int(tok) for tok in read_text(task / "children").split() if tok.isdigit())
+    return children
+
+
+def proc_fd_count(pid):
+    return len(list(Path(f"/proc/{pid}/fd").iterdir()))
+
+
+def proc_state(pid):
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+
+
+def wait_pids_gone(pids, timeout=4):
+    deadline = time.monotonic() + timeout
+    while True:
+        alive = sorted(pid for pid in pids if Path(f"/proc/{pid}").exists())
+        if not alive:
+            return
+        require(time.monotonic() < deadline, f"orphan child pids remained: {alive}")
+        time.sleep(0.01)
+
+
+def copy_slice_config(ctrl):
+    cfg_path = ctrl / "slice.toml"
+    keys_path = ctrl / "keys.toml"
+    orig_keys = (ROOT / "fixtures" / "keys.toml").read_text()
+    cfg_path.write_text((ROOT / "fixtures" / "slice.toml").read_text())
+    keys_path.write_text(orig_keys)
+    return cfg_path, keys_path, orig_keys
+
+
+def spawn_foot(env, name, title, cli_log, argv=("sh", "-c", "exec sleep 60")):
+    cmd = ["foot", "--config=/dev/null", "--font=monospace:size=10", f"--title={title}", *argv]
+    proc = subprocess.Popen(
+        cmd,
+        cwd=ROOT,
+        env=dict(env, WAYLAND_DISPLAY=name, WAYLAND_DEBUG="client"),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=cli_log,
+    )
+    return proc, [os.fsencode(arg) for arg in cmd]
+
+
+def reset_log(handle):
+    handle.seek(0)
+    handle.truncate(0)
+
+
+def wait_stable(proc, srv_log, timeout, label, sample, *, ready=None, quiet=0.05):
+    last = None
+    since = 0.0
+
+    def settled():
+        nonlocal last, since
+        cur = sample()
+        now = time.monotonic()
+        if ready is not None and not ready(cur):
+            last = None
+            return None
+        if cur != last:
+            last, since = cur, now
+            return None
+        return (cur,) if now - since >= quiet else None
+
+    return wait_until(proc, srv_log, timeout, label, settled)[0]
+
+
+def require_exit_code(rc, expected, label):
+    require(
+        type(rc) is int and rc == expected, f"{label} exited with {rc!r}, expected {expected}"
+    )
+
+
+def run_failing_foot(env, name, cli_log, *, expected_rc=FAIL_CHILD_EXIT, timeout=15):
+    reset_log(cli_log)
+    fail, fail_exp = spawn_foot(env, name, "fail", cli_log, ("sh", "-c", f"exit {expected_rc}"))
+    try:
+        fail_rc = fail.wait(timeout=timeout)
+    finally:
+        stop_child(fail, fail_exp)
+    require_exit_code(fail_rc, expected_rc, "failing foot child")
+    return fail_rc
+
+
+@contextmanager
+def checked_foot(env, name, title, cli_log, stop_file, *, deadline=None):
+    reset_log(cli_log)
+    stop_file = Path(stop_file)
+    stop_file.unlink(missing_ok=True)
+    argv = ("sh", "-c", FOOT_WAIT_SCRIPT, "sh", str(stop_file))
+    foot, expected = spawn_foot(env, name, title, cli_log, argv)
+    kids = set()
+    try:
+        yield foot
+        require(foot.poll() is None, f"{title} foot exited {foot.returncode} before stop")
+        kids = proc_children(foot.pid)
+        stop_file.touch()
+        timeout = 4 if deadline is None else min(4, max(0.0, deadline - time.monotonic()))
+        try:
+            foot.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{title} foot did not exit cleanly") from exc
+    finally:
+        stop_child(foot, expected)
+        stop_file.unlink(missing_ok=True)
+    require_exit_code(foot.returncode, 0, f"{title} foot")
+    timeout = 4 if deadline is None else min(4, max(0.0, deadline - time.monotonic()))
+    wait_pids_gone(kids, timeout=timeout)
+    errs = parse_client_trace(read_log(cli_log))["errors"]
+    require(not errs, f"{title} client protocol error: {errs}")
+
+
+def wait_framed(foot, proc, srv_log, cli_log, timeout, *, size=(800, 600), min_enters=1):
+    # Wait for the placed frame callback before shutdown: foot 1.27.0 can
+    # dispatch an in-flight frame callback after its own unmap commit.
+    def settled():
+        require(foot.poll() is None, f"foot exited {foot.returncode} before frame {size}")
+        trace = parse_client_trace(read_log(cli_log))
+        return (
+            trace["enters"] >= min_enters
+            and trace["committed_sizes"]
+            and trace["committed_sizes"][-1] == size
+            and trace["framed_sizes"] == trace["committed_sizes"]
+        )
+
+    wait_until(proc, srv_log, timeout, f"foot framed {size[0]}x{size[1]}", settled)
+
+
+def check_clean_ipc_dir(cache, ipc_sock, ipc_lock):
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    require(list((cache / "qtile").iterdir()) == [], "unexpected IPC cache files")
+
+
+def headless_acceptance(directory, binary):
+    require_production_binary(binary)
+    cache, raw_env = private_env(directory)
+    env = production_env(raw_env)
+    require(shutil.which("foot", path=env.get("PATH")) is not None, "missing foot executable")
+    all_events = ["client_managed", "client_focus", "client_killed", "layout_change"]
+    sub_cmd = [binary, "subscribe", *all_events]
+    sub_exp = [os.fsencode(arg) for arg in sub_cmd]
+    with (
+        tempfile.TemporaryDirectory(prefix="qha-") as ctrl_dir,
+        tempfile.TemporaryFile("a+b") as srv_log,
+        tempfile.TemporaryFile("a+b") as keep_log,
+        tempfile.TemporaryFile("a+b") as cli_log,
+        tempfile.TemporaryFile("a+b") as sub_out,
+        tempfile.TemporaryFile("a+b") as sub_err,
+    ):
+        ctrl = Path(ctrl_dir)
+        cfg_path, keys_path, orig_keys = copy_slice_config(ctrl)
+        step = "start server"
+        sub = None
+        expected = []
+        last_id = 0
+        try:
+            try:
+                srv_env = dict(env, WAYLAND_DEBUG="server")
+                with server(
+                    srv_env,
+                    binary,
+                    stderr=srv_log,
+                    stdin=subprocess.DEVNULL,
+                    config=cfg_path,
+                ) as (name, _, proc):
+                    ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+
+                    def snap():
+                        return (
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "get_groups"),
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "windows"),
+                            cmd_obj(binary, env, name, "-o", "window", "-f", "info"),
+                        )
+
+                    def expect_events(extra, timeout=5):
+                        expected.extend(extra)
+                        got = wait_events(sub, sub_out, sub_err, len(expected), timeout)
+                        check_event_stream(got, expected)
+                        return got
+
+                    def expect_map(timeout=15):
+                        nonlocal last_id
+                        got = wait_events(sub, sub_out, sub_err, len(expected) + 2, timeout)
+                        ev = got[len(expected)]
+                        require(isinstance(ev, dict), f"expected event object: {ev!r}")
+                        wid = ev.get("window_id")
+                        require(
+                            isinstance(wid, int) and not isinstance(wid, bool) and wid > last_id,
+                            f"non-monotonic window id {wid!r} after {last_id}",
+                        )
+                        last_id = wid
+                        expected.extend(
+                            [
+                                {"event": "client_managed", "window_id": wid, "group": "a"},
+                                {"event": "client_focus", "window_id": wid},
+                            ]
+                        )
+                        check_event_stream(got, expected)
+                        return wid
+
+                    step = "subscribe"
+                    sub = subprocess.Popen(
+                        sub_cmd,
+                        cwd=ROOT,
+                        env=dict(env, WAYLAND_DISPLAY=name),
+                        stdin=subprocess.DEVNULL,
+                        stdout=sub_out,
+                        stderr=sub_err,
+                    )
+                    wait_subscriber_ready(sub, sub_err, 5)
+                    require(
+                        parse_json(
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "windows"), "windows"
+                        )
+                        == [],
+                        "expected empty initial windows",
+                    )
+                    init_frames = parse_frames(read_log(srv_log))
+                    require(init_frames, "missing initial headless frame")
+                    bg_sample = init_frames[0][1:]
+                    init_sockets = wait_stable(
+                        proc,
+                        srv_log,
+                        2,
+                        "initial socket baseline",
+                        lambda: proc_sockets(proc.pid),
+                    )
+
+                    step = "kill client during resize"
+                    with checked_foot(env, name, "keep", keep_log, ctrl / "stop-keep") as keep:
+                        keep_id = expect_map()
+                        sockets_with_keep = wait_until(
+                            proc,
+                            srv_log,
+                            2,
+                            "keep socket baseline",
+                            lambda: s if init_sockets < (s := proc_sockets(proc.pid)) else None,
+                        )
+                        victim, victim_exp = spawn_foot(env, name, "victim", cli_log)
+                        stopped = False
+                        try:
+                            victim_id = expect_map()
+                            victim_kids = proc_children(victim.pid)
+                            argv = (
+                                Path(f"/proc/{victim.pid}/cmdline")
+                                .read_bytes()
+                                .rstrip(b"\0")
+                                .split(b"\0")
+                            )
+                            require(argv[-len(victim_exp) :] == victim_exp, "unexpected child")
+                            # Pause victim so SIGKILL lands while its resize configure is unacked.
+                            victim.send_signal(signal.SIGSTOP)
+                            stopped = True
+                            wait_until(
+                                proc,
+                                srv_log,
+                                2,
+                                "victim stopped",
+                                lambda: proc_state(victim.pid) == "T",
+                            )
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "next_layout")
+                            victim.kill()
+                            stopped = False
+                            victim.wait(timeout=4)
+                        finally:
+                            if stopped and victim.poll() is None:
+                                victim.send_signal(signal.SIGCONT)
+                            stop_child(victim, victim_exp)
+                        require(
+                            victim.returncode == -signal.SIGKILL,
+                            f"expected victim SIGKILL, got {victim.returncode}",
+                        )
+                        wait_pids_gone(victim_kids)
+                        expect_events(
+                            [
+                                {"event": "layout_change", "group": "a", "layout": "columns"},
+                                {"event": "client_killed", "window_id": victim_id},
+                                {"event": "client_focus", "window_id": keep_id},
+                            ]
+                        )
+                        check_keys_state(
+                            *snap(),
+                            active="a",
+                            layout_a="columns",
+                            expected=[(keep_id, "keep", "a", True)],
+                            focus_id=keep_id,
+                        )
+                        wait_until(
+                            proc,
+                            srv_log,
+                            2,
+                            "victim socket cleanup",
+                            lambda: proc_sockets(proc.pid) == sockets_with_keep,
+                        )
+
+                        step = "failing child"
+                        lc_before = len(parse_lifecycle(read_log(srv_log)))
+                        fail_rc = run_failing_foot(env, name, cli_log)
+                        wait_until(
+                            proc,
+                            srv_log,
+                            5,
+                            "failing child disconnect",
+                            lambda: proc_sockets(proc.pid) == sockets_with_keep,
+                        )
+                        fail_errs = parse_client_trace(read_log(cli_log))["errors"]
+                        require(not fail_errs, f"failing child protocol error: {fail_errs}")
+                        delta = parse_lifecycle(read_log(srv_log))[lc_before:]
+                        if delta:
+                            require(
+                                len(delta) == 2
+                                and delta[0][0] == "map"
+                                and delta[1] == ("remove", delta[0][1])
+                                and delta[0][1] > last_id,
+                                f"unexpected failing child lifecycle: {delta}",
+                            )
+                            last_id = delta[0][1]
+                            expect_events(
+                                [
+                                    {
+                                        "event": "client_managed",
+                                        "window_id": last_id,
+                                        "group": "a",
+                                    },
+                                    {"event": "client_focus", "window_id": last_id},
+                                    {"event": "client_killed", "window_id": last_id},
+                                    {"event": "client_focus", "window_id": keep_id},
+                                ]
+                            )
+
+                        step = "reject bad config reload"
+                        before = snap()
+                        write_atomic(keys_path, RELOAD_KEYS_BROKEN)
+                        bad_reload = run_cmd_obj(
+                            binary, env, name, "-o", "root", "-f", "reload_config"
+                        )
+                        check_reload_error(bad_reload, keys_path, read_log(srv_log))
+                        require(snap() == before, "rejected reload changed state")
+
+                        step = "reject bad IPC requests"
+                        for args, want_rc, want_err in (
+                            (
+                                ("-o", "root", "-f", "no_such_cmd"),
+                                1,
+                                "no such command: no_such_cmd",
+                            ),
+                            (
+                                ("-o", "root", "-f", "eval", "-a", "1+1"),
+                                2,
+                                "cmd-obj: invalid root command",
+                            ),
+                            (("-o", "root", "-f", "restart"), 1, RESTART_ERROR),
+                        ):
+                            res = run_cmd_obj(binary, env, name, *args)
+                            require(
+                                res.returncode == want_rc
+                                and res.stdout == ""
+                                and res.stderr.strip() == want_err,
+                                f"unexpected reply for {args}: rc={res.returncode} "
+                                f"out={res.stdout!r} err={res.stderr!r}",
+                            )
+                        raw_eval = raw_ipc_call(ipc_sock, b'[[],"eval",["1+1"],{},true]')
+                        require(
+                            raw_eval == [1, "no such command: eval"] and type(raw_eval[0]) is int,
+                            f"unexpected raw eval IPC reply: {raw_eval!r}",
+                        )
+                        malformed = raw_ipc_call(ipc_sock, b"{not json")
+                        require(
+                            isinstance(malformed, list)
+                            and len(malformed) == 2
+                            and malformed[0] == 2
+                            and type(malformed[0]) is int
+                            and isinstance(malformed[1], str),
+                            f"unexpected malformed IPC reply: {malformed!r}",
+                        )
+                        require(snap() == before, "bad IPC request changed state")
+
+                        step = "open terminal after faults"
+                        with checked_foot(
+                            env, name, "after", cli_log, ctrl / "stop-after"
+                        ) as after:
+                            after_id = expect_map()
+                            check_keys_state(
+                                *snap(),
+                                active="a",
+                                layout_a="columns",
+                                expected=[
+                                    (keep_id, "keep", "a", True),
+                                    (after_id, "after", "a", True),
+                                ],
+                                focus_id=after_id,
+                                split=True,
+                            )
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "next_layout")
+                            expect_events(
+                                [{"event": "layout_change", "group": "a", "layout": "max"}]
+                            )
+                            max_snap = snap()
+                            write_atomic(keys_path, orig_keys)
+                            ok_reload = cmd_obj(
+                                binary, env, name, "-o", "root", "-f", "reload_config"
+                            )
+                            require(
+                                parse_json(ok_reload, "reload_config") is None,
+                                f"unexpected reload_config reply: {ok_reload!r}",
+                            )
+                            require(snap() == max_snap, "valid reload changed state")
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "next_layout")
+                            expect_events(
+                                [{"event": "layout_change", "group": "a", "layout": "columns"}]
+                            )
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "reload_config")
+                            expect_events(
+                                [{"event": "layout_change", "group": "a", "layout": "max"}]
+                            )
+                            require(snap() == max_snap, "layout-reset reload changed state")
+                            wait_framed(after, proc, srv_log, cli_log, 10)
+                            keep_enters = parse_client_trace(read_log(keep_log))["enters"]
+                        expect_events(
+                            [
+                                {"event": "client_killed", "window_id": after_id},
+                                {"event": "client_focus", "window_id": keep_id},
+                            ]
+                        )
+                        wait_framed(keep, proc, srv_log, keep_log, 10, min_enters=keep_enters + 1)
+                    expect_events(
+                        [
+                            {"event": "client_killed", "window_id": keep_id},
+                            {"event": "client_focus"},
+                        ]
+                    )
+                    require(
+                        parse_json(
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "windows"), "windows"
+                        )
+                        == [],
+                        "windows remained after fault sequence",
+                    )
+                    require(proc_children(proc.pid) == set(), "compositor kept orphan children")
+
+                    # Wait for sockets to close, the background frame tick to land, and
+                    # fd/socket counts to stay steady past the 16 ms frame interval.
+                    base_fds, base_sockets = wait_stable(
+                        proc,
+                        srv_log,
+                        2,
+                        "fault-phase fd/socket baseline",
+                        lambda: (proc_fd_count(proc.pid), proc_sockets(proc.pid)),
+                        ready=lambda cur: (
+                            cur[1] == init_sockets
+                            and parse_frames(read_log(srv_log))[-1][1:] == bg_sample
+                        ),
+                    )
+                    cycle_start = time.monotonic()
+                    cycle_deadline = cycle_start + ACCEPTANCE_DEADLINE_S
+                    first_cycle_id = None
+                    for idx in range(1, ACCEPTANCE_CYCLES + 1):
+                        step = f"cycle {idx}/{ACCEPTANCE_CYCLES}"
+                        rem = cycle_deadline - time.monotonic()
+                        require(rem > 0, f"cycle deadline exceeded ({ACCEPTANCE_DEADLINE_S}s)")
+                        with checked_foot(
+                            env,
+                            name,
+                            f"cycle-{idx}",
+                            cli_log,
+                            ctrl / "stop-cycle",
+                            deadline=cycle_deadline,
+                        ) as foot:
+                            wid = expect_map(timeout=min(15, rem))
+                            if first_cycle_id is None:
+                                first_cycle_id = wid
+                            if idx == ACCEPTANCE_CYCLES:
+                                check_ipc_windows(
+                                    cmd_obj(binary, env, name, "-o", "root", "-f", "windows"),
+                                    f"cycle-{idx}",
+                                )
+                            rem = cycle_deadline - time.monotonic()
+                            require(
+                                rem > 0, f"cycle deadline exceeded ({ACCEPTANCE_DEADLINE_S}s)"
+                            )
+                            wait_framed(foot, proc, srv_log, cli_log, min(15, rem))
+                        rem = cycle_deadline - time.monotonic()
+                        require(rem > 0, f"cycle deadline exceeded ({ACCEPTANCE_DEADLINE_S}s)")
+                        expect_events(
+                            [
+                                {"event": "client_killed", "window_id": wid},
+                                {"event": "client_focus"},
+                            ],
+                            timeout=min(5, rem),
+                        )
+                    cycle_elapsed = time.monotonic() - cycle_start
+                    require(
+                        cycle_elapsed <= ACCEPTANCE_DEADLINE_S,
+                        f"cycles took {cycle_elapsed:.2f}s > {ACCEPTANCE_DEADLINE_S}s",
+                    )
+
+                    step = "post-cycle health"
+                    status = cmd_obj(binary, env, name, "-o", "root", "-f", "status").strip()
+                    require(status == "OK", f"unexpected status after cycles: {status!r}")
+                    require(
+                        parse_json(
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "windows"), "windows"
+                        )
+                        == [],
+                        "windows remained after cycles",
+                    )
+                    require(
+                        run_cmd_obj(binary, env, name, "-o", "window", "-f", "info").returncode
+                        == 1,
+                        "expected no focused window after cycles",
+                    )
+                    require(sub.poll() is None, "subscriber exited before server shutdown")
+                    wait_until(
+                        proc,
+                        srv_log,
+                        2,
+                        f"fd/socket cleanup (base fds={base_fds}, sockets={len(base_sockets)})",
+                        lambda: (
+                            proc_fd_count(proc.pid) == base_fds
+                            and proc_sockets(proc.pid) == base_sockets
+                        ),
+                    )
+                    end_fds = proc_fd_count(proc.pid)
+                    end_sockets = proc_sockets(proc.pid)
+                    require(proc_children(proc.pid) == set(), "compositor kept orphan children")
+                    step = "shutdown cleanup"
+                sub.wait(timeout=4)
+            finally:
+                if sub is not None:
+                    stop_child(sub, sub_exp)
+            sub_stderr = read_log(sub_err)
+            require(
+                sub.returncode == 0 and not sub_stderr,
+                f"subscriber failed: {sub.returncode} {sub_stderr!r}",
+            )
+            sub_text = read_log(sub_out)
+            require(sub_text.endswith("\n"), "truncated subscriber output")
+            final_events = parse_ndjson(sub_text)
+            check_event_stream(final_events, expected)
+            check_clean_ipc_dir(cache, ipc_sock, ipc_lock)
+            require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+            require(proc_children(os.getpid()) == set(), "runner kept orphan children")
+        except Exception as err:
+            extra = (directory, ctrl, cache)
+            diag = save_failure_diagnostics(
+                "headless-acceptance",
+                step,
+                err,
+                {
+                    "server.stderr.log": read_log(srv_log),
+                    "keep.trace.log": read_log(keep_log),
+                    "client.trace.log": read_log(cli_log),
+                    "subscriber.stdout.ndjson": read_log(sub_out),
+                    "subscriber.stderr.log": read_log(sub_err),
+                },
+                extra_paths=extra,
+            )
+            raise RuntimeError(
+                f"headless-acceptance failed at {step}: "
+                f"{cap_json_error(redact_local(str(err), extra))} "
+                f"(diagnostics: {diag.relative_to(ROOT)})"
+            ) from err
+    print(
+        f"Headless acceptance passed (child={name}, test_input=absent, python_env=stripped, "
+        f"faults=kill_during_resize/fail_child_rc{fail_rc}/bad_reload_rc1/bad_ipc_5/recover#{after_id}, "
+        f"cycles={ACCEPTANCE_CYCLES}/{ACCEPTANCE_CYCLES} in {cycle_elapsed:.2f}s "
+        f"[deadline={ACCEPTANCE_DEADLINE_S}s, NOT a 24-hour soak], "
+        f"cycle_ids={first_cycle_id}..{last_id}, events={len(final_events)}, "
+        f"fds={base_fds}->{end_fds}, sockets={len(base_sockets)}->{len(end_sockets)}, "
+        f"orphans=0, status={status}, visual={VISUAL_UNVERIFIED}; "
+        "run './tools/session headless pixels' separately for S11 frame checks)"
+    )
+
+
+def await_visual_inspection(
+    name, *, live, inspect_seconds=DEFAULT_INSPECT_SECONDS, stdin=None, stdout=None
+):
+    require(
+        math.isfinite(inspect_seconds) and 0 < inspect_seconds <= MAX_INSPECT_SECONDS,
+        f"inspect-seconds must be in (0, {MAX_INSPECT_SECONDS}], got {inspect_seconds!r}",
+    )
+    stream = sys.stdin if stdin is None else stdin
+    if not live or stream is None or not stream.isatty():
+        return VISUAL_UNVERIFIED
+    print(
+        f"Inspect 'Qtile ({name})' now while both terminals remain open (text legibility "
+        f"and ghost pixels). Type 'ok' to confirm or 'fail' to reject within "
+        f"{inspect_seconds:g}s: ",
+        end="",
+        file=sys.stdout if stdout is None else stdout,
+        flush=True,
+    )
+    if not selectors_readable(stream, inspect_seconds):
+        raise RuntimeError(
+            f"visual inspection timed out after {inspect_seconds:g}s without confirmation"
+        )
+    line = stream.readline()
+    require(bool(line), "visual inspection closed without confirmation")
+    reply = line.strip().lower()
+    require(reply in {"ok", "y", "yes"}, f"visual inspection rejected: {reply!r}")
+    return "verified (operator confirmed)"
+
+
+def nested_acceptance(directory, binary, *, inspect_seconds=DEFAULT_INSPECT_SECONDS):
+    require_production_binary(binary)
+    real_foot = shutil.which("foot", path=production_env(os.environ).get("PATH"))
+    require(real_foot is not None, "missing foot executable")
+    cache = directory / "c"
+    cache.mkdir(mode=0o700)
+    with (
+        parent_session(directory) as (
+            parent_kind,
+            parent_env,
+            parent_display,
+            swaysock,
+            isolated,
+        ),
+        tempfile.TemporaryDirectory(prefix="qna-") as ctrl_dir,
+        tempfile.TemporaryFile("a+b") as srv_log,
+    ):
+        ctrl = Path(ctrl_dir)
+        cfg_path, keys_path, orig_keys = copy_slice_config(ctrl)
+        bin_dir = make_foot_wrapper(ctrl, real_foot, binary)
+        srv_env = production_env(
+            dict(keys_env(parent_env, bin_dir, cache), LISTEN_FDS="1", WAYLAND_DEBUG="server")
+        )
+        step = "start nested server"
+        term_kids = set()
+        fail_note = "skipped (live parent)"
+        visual_status = VISUAL_UNVERIFIED
+        try:
+            with nested_keyboard_server(
+                parent_env,
+                parent_display,
+                swaysock,
+                isolated,
+                srv_env,
+                binary,
+                srv_log,
+                config=cfg_path,
+            ) as (name, proc, send_key):
+                ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+                ipc_env = production_env(nested_child_env(parent_env, cache, name))
+                if send_key is not None:
+                    mode_note = (
+                        "SIMULATED: zwp_virtual_keyboard_v1 on isolated headless Sway; "
+                        "GAP: physical keyboard and live-monitor text legibility/ghost-pixel "
+                        "inspection not checked"
+                    )
+                else:
+                    interactive = sys.stdin is not None and sys.stdin.isatty()
+                    tail = (
+                        "After reload, inspect text legibility and ghost pixels and confirm in "
+                        "this terminal before closing the window."
+                        if interactive
+                        else f"Visual inspection is {VISUAL_UNVERIFIED}; close the window after "
+                        "reload."
+                    )
+                    print(
+                        f"Focus 'Qtile ({name})' on {parent_display}: press Ctrl+Alt+Return "
+                        f"twice, type {TYPED_CMD} and Enter, then Ctrl+Alt+Space, Ctrl+Alt+h, "
+                        f"Ctrl+Alt+Shift+b, Ctrl+Alt+b. {tail}",
+                        flush=True,
+                    )
+                    mode_note = "input=physical (live parent)"
+
+                def after_s16(ipc_ids, pids, bases):
+                    nonlocal step, fail_note, visual_status
+                    id1, id2 = ipc_ids
+                    t1, t2 = bases
+                    want = [(id1, "term-1", "b", False), (id2, "term-2", "a", True)]
+
+                    step = "switch back to max"
+                    cmd_obj(binary, ipc_env, name, "-o", "group", "a", "-f", "toscreen")
+                    wait_ipc_state(
+                        binary,
+                        ipc_env,
+                        name,
+                        proc,
+                        srv_log,
+                        10,
+                        "group a active",
+                        extra=lambda: (
+                            parse_client_trace(read_text(t2.with_suffix(".wl")))["enters"] >= 3
+                        ),
+                        active="a",
+                        layout_a="columns",
+                        expected=want,
+                        focus_id=id2,
+                    )
+                    if send_key is not None:
+                        send_combo(send_key, (KEY_CTRL, KEY_ALT), KEY_SPACE)
+                    else:
+                        cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "next_layout")
+                    got_ids = wait_ipc_state(
+                        binary,
+                        ipc_env,
+                        name,
+                        proc,
+                        srv_log,
+                        10,
+                        "group a back to max",
+                        active="a",
+                        layout_a="max",
+                        expected=want,
+                        focus_id=id2,
+                    )
+                    require(got_ids == ipc_ids, f"IDs changed on switch to max: {got_ids}")
+
+                    step = "reload_config with both terminals alive"
+                    write_atomic(keys_path, orig_keys + FAIL_CHILD_KEY)
+                    out = cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "reload_config")
+                    require(
+                        parse_json(out, "reload_config") is None,
+                        f"unexpected reload_config reply: {out!r}",
+                    )
+                    require(
+                        "qtile: reload error:" not in read_log(srv_log),
+                        "unexpected reload error in server log",
+                    )
+                    for pid in pids:
+                        require(
+                            proc_state(pid) != "Z",
+                            f"terminal pid {pid} became zombie after reload",
+                        )
+                    reloaded_ids = check_keys_state(
+                        cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "get_groups"),
+                        cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows"),
+                        cmd_obj(binary, ipc_env, name, "-o", "window", "-f", "info"),
+                        active="a",
+                        layout_a="max",
+                        expected=want,
+                        focus_id=id2,
+                    )
+                    require(reloaded_ids == ipc_ids, f"IDs changed on reload: {reloaded_ids}")
+
+                    if send_key is not None:
+                        step = "failing spawned child and continued input"
+                        send_combo(send_key, (KEY_CTRL, KEY_ALT), KEY_N)
+                        match = wait_until(
+                            proc,
+                            srv_log,
+                            5,
+                            "failing spawned child reaped",
+                            lambda: re.search(
+                                r"^qtile: child (\d+) exited with exit status: 7$",
+                                read_log(srv_log),
+                                re.MULTILINE,
+                            ),
+                        )
+                        wait_pids_gone([int(match.group(1))], timeout=2)
+                        for code in [*encode_text(TYPED_CMD), KEY_ENTER]:
+                            send_key(code, True)
+                            send_key(code, False)
+                        wait_until(
+                            proc,
+                            srv_log,
+                            10,
+                            "continued input on term-2",
+                            lambda: read_text(t2.with_suffix(".out")) == "ready\nready\n",
+                        )
+                        require(read_text(t1.with_suffix(".out")) == "", "term-1 got stray input")
+                        fail_note = "rc7_reaped"
+
+                    for idx, base in ((1, t1), (2, t2)):
+                        errs = parse_client_trace(read_text(base.with_suffix(".wl")))["errors"]
+                        require(not errs, f"term-{idx} protocol error after reload: {errs}")
+                    require(
+                        cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "status").strip()
+                        == "OK",
+                        "unexpected status after reload",
+                    )
+                    require(
+                        proc_children(proc.pid) == set(pids),
+                        f"unexpected compositor children: {sorted(proc_children(proc.pid))}",
+                    )
+                    step = "visual inspection"
+                    visual_status = await_visual_inspection(
+                        name, live=send_key is None, inspect_seconds=inspect_seconds
+                    )
+                    for pid in pids:
+                        require(
+                            proc_state(pid) != "Z",
+                            f"terminal pid {pid} died during inspection",
+                        )
+                        term_kids.update(proc_children(pid))
+
+                step = "s16 keys flow"
+                ipc_ids, pids = run_keys_flow(
+                    binary,
+                    ipc_env,
+                    ctrl,
+                    real_foot,
+                    name,
+                    cache,
+                    proc,
+                    srv_log,
+                    send_key,
+                    swaysock=swaysock,
+                    parent_env=parent_env,
+                    before_close=after_s16,
+                )
+                step = "verify reaped children"
+                require(proc_children(proc.pid) == set(), "compositor kept orphan children")
+                wait_pids_gone(term_kids)
+                if send_key is None:
+                    if visual_status == VISUAL_UNVERIFIED:
+                        mode_note = f"{mode_note}; GAP: visual inspection {visual_status}"
+                    if not swaysock:
+                        print(
+                            f"Close 'Qtile ({name})' on {parent_display} to finish.", flush=True
+                        )
+                step = "shutdown cleanup"
+            presents = parse_presents(read_log(srv_log))
+            require(len(presents) >= 2, f"expected presented nested frames, got {presents}")
+            check_clean_ipc_dir(cache, ipc_sock, ipc_lock)
+        except Exception as err:
+            extra = (directory, ctrl, cache)
+            artifacts = {"server.stderr.log": read_log(srv_log)}
+            for wl_path in sorted(ctrl.glob("term-*.wl")):
+                artifacts[wl_path.name] = read_text(wl_path)
+            diag = save_failure_diagnostics(
+                "nested-acceptance", step, err, artifacts, extra_paths=extra
+            )
+            raise RuntimeError(
+                f"nested-acceptance failed at {step}: "
+                f"{cap_json_error(redact_local(str(err), extra))} "
+                f"(diagnostics: {diag.relative_to(ROOT)})"
+            ) from err
+    require(proc_children(os.getpid()) == set(), "runner kept orphan children")
+    print(
+        f"Nested acceptance passed (parent={parent_kind}, parent_display={parent_display}, "
+        f"child={name}, test_input=absent, python_env=stripped, ipc_ids={ipc_ids}, "
+        f"final=a/max/focus={ipc_ids[1]}/a:{ipc_ids[1]};b:{ipc_ids[0]}, reload=ok, "
+        f"fail_child={fail_note}, presents={len(presents)}, reaped={len(pids)}, orphans=0, "
+        f"exit=0, parent_ok=true, visual={visual_status}; {mode_note})"
+    )
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
         return ready.select(timeout)
+
+
+def parse_cli_args(argv, cases):
+    key = tuple(argv[:2])
+    rest = list(argv[2:])
+    if key not in cases:
+        raise ValueError("unknown case")
+    if not rest:
+        return key, DEFAULT_INSPECT_SECONDS
+    if key != ("nested", "acceptance") or len(rest) != 2 or rest[0] != "--inspect-seconds":
+        raise ValueError("unexpected arguments")
+    seconds = float(rest[1])
+    if not (math.isfinite(seconds) and 0 < seconds <= MAX_INSPECT_SECONDS):
+        raise ValueError(f"--inspect-seconds must be in (0, {MAX_INSPECT_SECONDS}]")
+    return key, seconds
 
 
 if __name__ == "__main__":
@@ -2946,22 +3943,30 @@ if __name__ == "__main__":
         ("headless", "keys"): headless_keys,
         ("headless", "events"): events_check,
         ("headless", "reload"): headless_reload,
+        ("headless", "acceptance"): headless_acceptance,
         ("nested", "resize"): nested_resize,
         ("nested", "qticc"): nested_qticc,
         ("nested", "keys"): nested_keys,
         ("nested", "reload"): nested_reload,
+        ("nested", "acceptance"): nested_acceptance,
     }
-    key = tuple(sys.argv[1:])
-    if key not in cases:
+    try:
+        key, inspect_seconds = parse_cli_args(sys.argv[1:], cases)
+    except ValueError:
         sys.exit(
             "usage: session headless registry|globals|map|pixels|ipc|route|keys|events|reload"
-            " | nested resize|qticc|keys|reload"
+            "|acceptance | nested resize|qticc|keys|reload|acceptance [--inspect-seconds SECONDS]"
         )
     features = ("test-input",) if key in {("headless", "keys"), ("headless", "reload")} else ()
     binary = build_cli(features=features)
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)
-    signal.alarm(60)
+    alarm = {
+        ("headless", "acceptance"): ACCEPTANCE_DEADLINE_S,
+        ("nested", "acceptance"): 120 + math.ceil(inspect_seconds),
+    }.get(key, 60)
+    signal.alarm(alarm)
     # Keep the runtime directory short so Unix sockets fit sun_path.
     with tempfile.TemporaryDirectory(prefix="qrs-") as work:
-        cases[key](Path(work), binary)
+        kwargs = {"inspect_seconds": inspect_seconds} if key == ("nested", "acceptance") else {}
+        cases[key](Path(work), binary, **kwargs)

@@ -35,23 +35,30 @@ their named target lands. Add each card's exact check here with its tool.
 | --- | --- | --- |
 | Playbooks | `test -s AUTHORING.md && test -s SHIPPING.md && gh pr create --help` | Walk a layout change and a workflow change through this table. Text alone has no runtime gate. |
 | Portable crates, including layouts | On Linux and macOS: `cargo build --locked && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings` | `cargo tree --locked -p qtile-core` must exclude Smithay. From S03 use `cargo run --locked -p qtile-parity -- replay --layout max` or the corresponding Columns case. |
-| Workspace, Linux backend or dependencies | On Linux: `cargo fmt --all -- --check && cargo build --locked --workspace && cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets -- -D warnings` | Run the two renderer checks below. Inspect `cargo tree --locked -e features -p qtile-wayland`. From F05 run `cargo deny --locked check`. |
+| Workspace, Linux backend or dependencies | On Linux: `cargo fmt --all -- --check && cargo build --locked --workspace && cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets -- -D warnings` | Run the renderer and acceptance checks below. Inspect `cargo tree --locked -e features -p qtile-wayland`. From F05 run `cargo deny --locked check`. |
 | Reference tooling | Run the card's tests and `./tools/reference pilot` in the baseline container. | Compare real Wayland cases twice with `./tools/reference twice` from F04. Reject missing cases and nondeterminism. |
 | Contract changes | Generate with `./tools/reference declarations --write`, `./tools/reference surface --write`, `./tools/reference behavior --write` for accepted traces and `cargo run --locked -p qtile-parity -- report --write` as applicable. | Run the corresponding `--check` commands and `./tools/ci parity`. Reject regressions and stale deviations. |
 | `.github/workflows/**` | `actionlint .github/workflows/*.yml` | From F05, `cd rust && ./tools/ci workflow` in a disposable environment. Verify real events on the authorized SHA. Always require human review. |
 
-From F01 on Linux, verify both colors without a display. On
-a Linux machine with a Wayland session, inspect the nested pattern, resize the window and close it.
+S19 retired the F01 `probe` example; S11 and S12 cover both renderer paths.
+On Linux, run the headless frame and acceptance checks without a display (keep
+`headless pixels` separate from `headless acceptance`). On a Linux machine
+with a Wayland session, run the nested resize and acceptance checks, inspect
+text legibility and ghost pixels, and close the window. Failure traces write
+to ignored `rust/tmp/acceptance/` with local identifiers redacted. The
+100-cycle acceptance check is not the 24-hour soak.
 
 ```sh
-env -u DISPLAY -u WAYLAND_DISPLAY cargo run --locked -p qtile-wayland --example probe -- headless
-env -u DISPLAY cargo run --locked -p qtile-wayland --example probe -- nested
+./tools/session headless pixels
+./tools/session headless acceptance
+./tools/session nested resize
+./tools/session nested acceptance
 ```
 
 ### Card checks
 
-Run the card's row as well as the path checks. F00 uses the playbook row
-and F01 uses both renderer checks. `p` means `cargo run --locked -q -p
+Run the card's row as well as the path checks. F00 uses the playbook row;
+F01's probe checks are replaced by S11 and S12 above. `p` means `cargo run --locked -q -p
 qtile-parity --`. `q` means `cargo run --locked -q -p qtile --bin qtile-rs --`.
 Commands below are acceptance targets, not tools available on the baseline.
 
@@ -83,16 +90,18 @@ Commands below are acceptance targets, not tools available on the baseline.
 | S16 | `./tools/session nested keys`: physical keys spawn and move terminals. `./tools/session headless keys` simulates input only. |
 | S17 | `./tools/session headless reload` and `./tools/session nested reload`: retain clients and good bindings. |
 | S18 | `./tools/session headless events`: a stalled subscriber cannot block another. |
-| S19 | `./tools/session headless acceptance` and `./tools/session nested acceptance`: complete both flows and repeat CI. |
+| S19 | `./tools/session headless acceptance` (faults + 100 cycles, 540 s limit, not a 24-hour soak), separate `./tools/session headless pixels`, and `./tools/session nested acceptance` (S16, back to Max, reload with both terminals alive); repeat CI and workflow dry run. |
 
 Use portable checks on Linux and macOS. Run reference checks in the pinned
 Linux container and nested checks on a Linux machine with a Wayland session.
 If F04 stops, run the pilot and `cargo test --locked -p qtile-core --test max`
 or `--test columns` for manual ports. Keep missing coverage visible. Never hand-write a trace.
 
-Use the headless probe on later cards until S08. Then run
-`./tools/session headless registry`, adding `./tools/session headless pixels`
-from S11. Test the changed path too. Use real terminals, sockets and input.
+Run `./tools/session headless registry` and `./tools/session headless pixels`
+for headless compositor changes, plus the Phase 1 acceptance commands above.
+Test the changed path too. Use real terminals, sockets and input.
+See [rust/README.md](rust/README.md) for explicit unsupported items and
+Phase 2 boundaries (no DRM, XWayland, widgets, `eval`, or 24-hour soak).
 Do not substitute unit tests for end-to-end evidence. Limit checks to ten
 minutes. Keep local notes specific to the card, SHA, host, commands, results
 and gaps. Confirm the note only after verifying the signed, clean tree.

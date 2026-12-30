@@ -829,3 +829,283 @@ def test_check_reload_error_and_write_atomic(monkeypatch, tmp_path):
         with pytest.raises(RuntimeError) as dup:
             wrap(handle, "already\nqtile: boom")
         assert str(dup.value) == "already\nqtile: boom"
+
+
+def test_production_env_and_binary_guard(tmp_path):
+    raw = {
+        "PATH": "/opt/venv/bin/:/usr/bin:/opt/conda/bin:/bin",
+        "PYTHONPATH": "/repo/libqtile",
+        "PYTHONHOME": "/opt/py",
+        "PYTHONWARNINGS": "error",
+        "VIRTUAL_ENV": "/opt/venv",
+        "VIRTUAL_ENV_PROMPT": "(venv)",
+        "CONDA_PREFIX": "/opt/conda",
+        "QTILE_TEST_INPUT": "stdin",
+        "XDG_RUNTIME_DIR": "/rt",
+    }
+    clean = SESSION["production_env"](raw)
+    assert clean == {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": "/rt"}
+
+    good = tmp_path / "qtile-rs"
+    good.write_bytes(b"\x7fELF-production-binary")
+    SESSION["require_production_binary"](good)
+    bad = tmp_path / "qtile-rs-test"
+    bad.write_bytes(b"\x7fELF-QTILE_TEST_INPUT-stdin")
+    with pytest.raises(RuntimeError, match="test-input"):
+        SESSION["require_production_binary"](bad)
+
+
+def test_save_failure_diagnostics_redacts_and_caps(tmp_path, monkeypatch):
+    import socket
+
+    monkeypatch.setenv("HOME", "/srv/users/alice")
+    monkeypatch.setenv("USER", "alice")
+    monkeypatch.setenv("LOGNAME", "alice")
+    monkeypatch.setenv("HOSTNAME", "box99.example.invalid")
+    monkeypatch.setattr(socket, "gethostname", lambda: "box99.example.invalid")
+    monkeypatch.setattr(
+        os,
+        "uname",
+        lambda: os.uname_result(("Linux", "box99.example.invalid", "6", "1", "x86_64")),
+    )
+    work = tmp_path / "work"
+    diag_root = tmp_path / "diag"
+    repo_root = SESSION["ROOT"]
+    msg = f"failed in {repo_root} and {work} for alice on box99.example.invalid (box99) /srv/users/alice/x"
+    cap = SESSION["DIAG_MAX_BYTES"]
+    # Place a hostname across the cap boundary to verify the split leading line is dropped.
+    tail = f"z\n{msg}\n"
+    pad = "z" * (cap - len(tail) - 10)
+    big = f"box99.example.invalid\n{pad}{tail}"
+    # Fewer chars than cap, more UTF-8 bytes; odd 9-byte suffix splits a 2-byte codepoint.
+    mb = "\u00e9" * (cap // 2 + 10) + "\nkeep-\u00e9\n"
+    assert len(mb) < cap < len(mb.encode("utf-8"))
+    nonl = "box99.example.invalid" + "z" * (cap - 10)
+    out = SESSION["save_failure_diagnostics"](
+        "headless-acceptance",
+        "cycle 3/100",
+        RuntimeError(msg),
+        {"server.stderr.log": big, "mb.log": mb, "nonl.log": nonl, "empty.log": ""},
+        extra_paths=(work,),
+        diag_root=diag_root,
+    )
+    assert out.parent == diag_root and (out.stat().st_mode & 0o777) == 0o700
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["case"] == "headless-acceptance"
+    assert summary["step"] == "cycle 3/100"
+    assert summary["files"] == ["server.stderr.log", "mb.log", "nonl.log"]
+    assert not (out / "empty.log").exists()
+    saved_bytes = (out / "server.stderr.log").read_bytes()
+    assert len(saved_bytes) <= cap
+    saved = saved_bytes.decode("utf-8")
+    assert (out / "mb.log").read_bytes() == "keep-\u00e9\n".encode()
+    assert (out / "nonl.log").read_bytes() == b""
+    for text in (summary["error"], saved):
+        for secret in (
+            str(repo_root),
+            str(work),
+            "/srv/users/alice",
+            "alice",
+            "box99.example.invalid",
+            "e.invalid",
+            "box99",
+        ):
+            assert secret not in text
+    assert "<rust>" in summary["error"] and "<tmp>" in summary["error"]
+    assert "<user>" in summary["error"] and "<host>" in summary["error"]
+    assert "<home>" in summary["error"]
+    monkeypatch.setenv("HOSTNAME", "dev")
+    assert SESSION["redact_local"]("wl_data_device dev") == "wl_data_device <host>"
+    assert SESSION["cap_utf8_tail"]("drop\n" + "\u00e9" * 4, 8) == "\u00e9" * 4
+    assert SESSION["cap_utf8_tail"]("\u00e9" * 5, 5) == ""
+    monkeypatch.setenv("USER", "al")
+    save = SESSION["save_failure_diagnostics"]
+    monkeypatch.setitem(save.__globals__, "DIAG_MAX_BYTES", 16)
+    grown = save("grow", "s", "e", {"a.log": "al\n" * 5}, diag_root=diag_root)
+    assert (grown / "a.log").read_bytes() == b"<user>\n<user>\n"
+
+
+def test_summary_error_and_reload_error_are_bounded(tmp_path, monkeypatch):
+    import socket
+    import subprocess
+
+    monkeypatch.setenv("HOSTNAME", "box99.example.invalid")
+    monkeypatch.setattr(socket, "gethostname", lambda: "box99.example.invalid")
+    monkeypatch.setattr(
+        os,
+        "uname",
+        lambda: os.uname_result(("Linux", "box99.example.invalid", "6", "1", "x86_64")),
+    )
+    cap = SESSION["DIAG_MAX_BYTES"]
+    err_cap = SESSION["SUMMARY_ERROR_MAX_BYTES"]
+    keys = tmp_path / "keys.toml"
+    res = subprocess.CompletedProcess(
+        ["qtile-rs"], 1, "", f"{keys}: line 6: unknown `$missing`\n"
+    )
+    for huge_log in ("noise line\n" * 150_000, "x" * (cap + 1024)):
+        with pytest.raises(RuntimeError, match="server log missing reload error") as exc_info:
+            SESSION["check_reload_error"](res, keys, huge_log)
+        msg = str(exc_info.value)
+        assert "server.stderr.log" in msg and len(msg.encode("utf-8")) < 4096
+
+    # Place a hostname across the error cap and exceed 1 MiB with multibyte and escaped bytes.
+    pad = "a" * (err_cap - 25)
+    cases = (
+        ("head: ", f"head: {pad}box99.example.invalid" + "\u00e9" * (cap + 100)),
+        ("utf8: ", "utf8: " + "\u00e9" * (cap + 100)),
+        ("ctrl: ", "ctrl: " + '\x00"' * (cap // 2 + 100)),
+    )
+    for prefix, huge_err in cases:
+        out = SESSION["save_failure_diagnostics"](
+            "headless-acceptance", "reload", RuntimeError(huge_err), {}, diag_root=tmp_path / "d"
+        )
+        raw = (out / "summary.json").read_bytes()
+        assert len(raw) <= err_cap + 256 < cap
+        data = json.loads(raw.decode("utf-8"))
+        assert len(json.dumps(data["error"], ensure_ascii=False).encode("utf-8")) <= err_cap
+        assert data["error"].startswith(prefix) and data["error"].endswith("... [truncated]")
+        assert "\ufffd" not in data["error"]
+        for secret in ("box99", "example", "invalid"):
+            assert secret not in data["error"]
+
+
+def test_proc_children_and_wait_pids_gone():
+    import subprocess
+
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        assert child.pid in SESSION["proc_children"](os.getpid())
+        assert SESSION["proc_fd_count"](os.getpid()) >= 3
+        with pytest.raises(RuntimeError, match="orphan child pids"):
+            SESSION["wait_pids_gone"]([child.pid], timeout=0.02)
+    finally:
+        child.terminate()
+        child.wait(timeout=4)
+    SESSION["wait_pids_gone"]([child.pid], timeout=1)
+    assert child.pid not in SESSION["proc_children"](os.getpid())
+
+
+def test_checked_foot_and_failing_foot_exit_codes(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+    from types import SimpleNamespace
+
+    checked, failing = SESSION["checked_foot"], SESSION["run_failing_foot"]
+    ns = failing.__globals__
+    stop_file = tmp_path / "stop"
+    seen = []
+
+    def install(rc, *, early=None, timeout=False):
+        seen.clear()
+
+        def wait(timeout=None, *, _t=timeout):
+            seen.append(("wait", stop_file.exists(), timeout))
+            if _t:
+                raise subprocess.TimeoutExpired("foot", timeout)
+            proc.returncode = rc
+            return rc
+
+        proc = SimpleNamespace(pid=99, returncode=early, poll=lambda: proc.returncode, wait=wait)
+        monkeypatch.setitem(
+            ns,
+            "spawn_foot",
+            lambda _e, _n, _t, _l, argv: (seen.append(argv), (proc, [b"foot"]))[1],
+        )
+        monkeypatch.setitem(ns, "stop_child", lambda _p, _exp: seen.append("stop"))
+        monkeypatch.setitem(ns, "proc_children", lambda _pid: set())
+
+    with (tmp_path / "cli.log").open("a+b") as log:
+        install(0)
+        with checked({}, "qtile-1", "cycle-1", log, stop_file):
+            assert not stop_file.exists()
+        assert seen[0] == ("sh", "-c", SESSION["FOOT_WAIT_SCRIPT"], "sh", str(stop_file))
+        assert seen[1][1] is True and not stop_file.exists()
+        for bad in (1, 230, -signal.SIGTERM):
+            install(bad)
+            with pytest.raises(RuntimeError, match="expected 0"):
+                with checked({}, "qtile-1", "cycle-1", log, stop_file):
+                    pass
+        for kw, pattern in (
+            ({"early": 0}, "before stop"),
+            ({"timeout": True}, "did not exit cleanly"),
+        ):
+            install(0, **kw)
+            with pytest.raises(RuntimeError, match=pattern):
+                with checked({}, "qtile-1", "cycle-1", log, stop_file):
+                    pass
+            assert "stop" in seen and not stop_file.exists()
+
+        install(42)
+        assert failing({}, "qtile-1", log) == 42
+        assert seen[0] == ("sh", "-c", "exit 42")
+        for bad in (0, 1, 230, -signal.SIGSEGV):
+            install(bad)
+            with pytest.raises(RuntimeError, match="expected 42"):
+                failing({}, "qtile-1", log)
+
+
+def test_visual_inspection_gate_cli_args_and_wait_stable(monkeypatch):
+    import io
+    import time
+    from types import SimpleNamespace
+
+    gate, parse_args = SESSION["await_visual_inspection"], SESSION["parse_cli_args"]
+    unverified = "UNVERIFIED (non-interactive)"
+    waits = []
+
+    def run_gate(live, tty, line="", ready=True, secs=10):
+        waits.clear()
+        out = io.StringIO()
+        stream = SimpleNamespace(isatty=lambda: tty, readline=lambda: line)
+        monkeypatch.setitem(
+            gate.__globals__,
+            "selectors_readable",
+            lambda _s, t: (waits.append(t), [1] if ready else [])[1],
+        )
+        return gate(
+            "qtile-1", live=live, inspect_seconds=secs, stdin=stream, stdout=out
+        ), out.getvalue()
+
+    for live, tty in ((False, True), (False, False), (True, False)):
+        assert run_gate(live, tty) == (unverified, "") and waits == []
+    for reply in ("ok\n", " Y \n"):
+        status, prompt = run_gate(True, True, reply, secs=12)
+        assert (
+            status == "verified (operator confirmed)"
+            and "both terminals" in prompt
+            and waits == [12]
+        )
+    for line, ready, pattern in (
+        ("fail\n", True, "rejected"),
+        ("\n", True, "rejected"),
+        ("", True, "closed without confirmation"),
+        ("", False, "timed out"),
+    ):
+        with pytest.raises(RuntimeError, match=pattern):
+            run_gate(True, True, line, ready=ready)
+
+    cases = {("headless", "acceptance"), ("nested", "acceptance")}
+    assert parse_args(["nested", "acceptance"], cases) == (("nested", "acceptance"), 30)
+    assert parse_args(["nested", "acceptance", "--inspect-seconds", "7.5"], cases) == (
+        ("nested", "acceptance"),
+        7.5,
+    )
+    for bad in (["0"], ["-1"], ["301"], ["nan"], ["abc"], []):
+        with pytest.raises(ValueError):
+            parse_args(["nested", "acceptance", "--inspect-seconds", *bad], cases)
+    with pytest.raises(ValueError):
+        parse_args(["headless", "acceptance", "--inspect-seconds", "5"], cases)
+
+    clock = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+    proc = SimpleNamespace(poll=lambda: None)
+    vals = iter([19, 18, 17, 17, 17, 17])
+    assert (
+        SESSION["wait_stable"](
+            proc, None, 1, "fds", lambda: next(vals), ready=lambda v: v <= 18, quiet=0.05
+        )
+        == 17
+    )
+    with pytest.raises(RuntimeError, match="timed out"):
+        SESSION["wait_stable"](proc, None, 0.1, "fds", lambda: clock[0], quiet=0.05)
