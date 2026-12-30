@@ -179,17 +179,129 @@ impl Core {
         size: OutputSize,
         specs: impl IntoIterator<Item = (String, Vec<Layout>, usize)>,
     ) -> Option<Self> {
+        Some(Self::start(size, Self::parse_groups(specs).ok()?))
+    }
+
+    fn parse_groups(
+        specs: impl IntoIterator<Item = (String, Vec<Layout>, usize)>,
+    ) -> Result<BTreeMap<GroupId, Group>, &'static str> {
         let mut groups = BTreeMap::new();
         let mut names = std::collections::BTreeSet::new();
         for (i, (name, layouts, layout_index)) in specs.into_iter().enumerate() {
-            layouts.get(layout_index)?;
-            if name.trim().is_empty() || !names.insert(name.clone()) {
-                return None;
+            layouts.get(layout_index).ok_or("invalid layout index")?;
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                return Err("empty group name");
             }
-            let id = GroupId(u32::try_from(i).ok()?);
+            if !names.insert(name.clone()) {
+                return Err("duplicate group name");
+            }
+            let id = GroupId(u32::try_from(i).map_err(|_| "too many groups")?);
             groups.insert(id, Group::new(name, layouts, layout_index));
         }
-        (!groups.is_empty()).then(|| Self::start(size, groups))
+        if groups.is_empty() {
+            return Err("empty groups");
+        }
+        Ok(groups)
+    }
+
+    /// Replace group definitions atomically, keeping all windows and rejecting
+    /// invalid specs or removal of occupied groups without mutating `self`.
+    pub fn reload_groups(
+        &mut self,
+        specs: impl IntoIterator<Item = (String, Vec<Layout>, usize)>,
+    ) -> Result<Vec<Effect>, &'static str> {
+        let mut new_groups = Self::parse_groups(specs)?;
+        let old_ids: BTreeMap<&str, GroupId> = self
+            .groups
+            .iter()
+            .map(|(&id, g)| (g.name.as_str(), id))
+            .collect();
+        let mut id_map = BTreeMap::new();
+        for (&new_id, new_group) in &new_groups {
+            if let Some(&old_id) = old_ids.get(new_group.name.as_str()) {
+                id_map.insert(old_id, new_id);
+            }
+        }
+        if self
+            .groups
+            .iter()
+            .any(|(old_id, g)| !g.members.is_empty() && !id_map.contains_key(old_id))
+        {
+            return Err("cannot remove occupied group");
+        }
+        for (&old_id, &new_id) in &id_map {
+            if let (Some(old_group), Some(new_group)) =
+                (self.groups.get(&old_id), new_groups.get_mut(&new_id))
+            {
+                for &win in &old_group.members {
+                    new_group.add(win);
+                }
+                for &win in &old_group.focus_history {
+                    new_group.focus(win);
+                }
+            }
+        }
+        let new_windows = self
+            .windows
+            .iter()
+            .map(|(&win_id, win)| {
+                let group = id_map
+                    .get(&win.group)
+                    .copied()
+                    .ok_or("cannot remove occupied group")?;
+                Ok((
+                    win_id,
+                    Window {
+                        title: win.title.clone(),
+                        group,
+                        visible: win.visible,
+                        placement: win.placement,
+                    },
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, &'static str>>()?;
+        let new_screens = self
+            .screens
+            .iter()
+            .map(|(&screen_id, screen)| {
+                let group = id_map.get(&screen.group).copied().unwrap_or(GroupId(0));
+                let previous = screen
+                    .previous
+                    .and_then(|prev| id_map.get(&prev).copied())
+                    .filter(|&prev| prev != group);
+                (
+                    screen_id,
+                    Screen {
+                        group,
+                        previous,
+                        size: screen.size,
+                    },
+                )
+            })
+            .collect();
+        let (old, previous_layout) = self
+            .screens
+            .get(&ScreenId(0))
+            .and_then(|s| {
+                let g = self.groups.get(&s.group)?;
+                let old = g.focus_history.last().copied();
+                let was_raising = g
+                    .layouts
+                    .get(g.layout_index)
+                    .is_some_and(|l| l.arrange(s.size, old).raise.is_some());
+                // Force a raise when switching into a layered layout at the same index.
+                let (gid, idx) = match id_map.get(&s.group) {
+                    Some(&new_id) if was_raising => (new_id, g.layout_index),
+                    _ => (GroupId(0), usize::MAX),
+                };
+                Some((old, (gid, idx)))
+            })
+            .unwrap_or((None, (GroupId(0), 0)));
+        self.groups = new_groups;
+        self.windows = new_windows;
+        self.screens = new_screens;
+        Ok(self.arrange(old, previous_layout))
     }
 
     fn start(size: OutputSize, groups: BTreeMap<GroupId, Group>) -> Self {
@@ -755,5 +867,160 @@ mod tests {
                 prop_assert!(visible.iter().all(|id| core.members().contains(id)));
             }
         }
+    }
+
+    fn assert_invariants(core: &Core) {
+        let mut seen = BTreeSet::new();
+        for (&gid, group) in &core.groups {
+            let members: BTreeSet<_> = group.members.iter().copied().collect();
+            assert_eq!(members.len(), group.members.len());
+            assert_eq!(members, group.focus_history.iter().copied().collect());
+            for layout in &group.layouts {
+                assert_eq!(members, layout.clients().into_iter().collect());
+            }
+            for id in members {
+                assert!(seen.insert(id));
+                assert_eq!(core.windows.get(&id).map(|w| w.group), Some(gid));
+            }
+        }
+        assert_eq!(seen.len(), core.windows.len());
+        for screen in core.screens.values() {
+            assert!(core.groups.contains_key(&screen.group));
+            assert!(
+                screen
+                    .previous
+                    .is_none_or(|p| p != screen.group && core.groups.contains_key(&p))
+            );
+        }
+    }
+
+    #[test]
+    fn reload_rejects_invalid_specs_without_mutating_state() -> Result<(), &'static str> {
+        let size = OutputSize::new(800, 600).ok_or("size")?;
+        let max = || vec![Layout::max(true, 0, [0; 4])];
+        let mut core = Core::with_groups(size, [("a".into(), max(), 0), ("b".into(), max(), 0)])
+            .ok_or("groups")?;
+        core.handle(Event::Map("one".into()));
+        let snap = |c: &Core| -> Result<_, &'static str> {
+            Ok((serde_json::to_value(c).map_err(|_| "json")?, c.last_id))
+        };
+        let before = snap(&core)?;
+        let cases = [
+            vec![],
+            vec![("".into(), max(), 0)],
+            vec![(" \t ".into(), max(), 0)],
+            vec![("a".into(), max(), 0), ("a".into(), max(), 0)],
+            vec![("a".into(), max(), 0), (" a ".into(), max(), 0)],
+            vec![("a".into(), max(), 1)],
+            vec![("a".into(), vec![], 0)],
+            vec![("b".into(), max(), 0)],
+        ];
+        for specs in cases {
+            assert!(core.reload_groups(specs).is_err());
+            assert_eq!(snap(&core)?, before);
+            assert_invariants(&core);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reload_preserves_windows_order_focus_and_emits_effects() -> Result<(), &'static str> {
+        let size = OutputSize::new(800, 600).ok_or("size")?;
+        let cols = std::num::NonZeroU32::new(2).ok_or("cols")?;
+        let max = |only, border| Layout::max(only, border, [0; 4]);
+        let pair = |a: &str, l, b: &str| [(a.into(), l, 0), (b.into(), vec![max(true, 0)], 0)];
+        let prev = |c: &Core| c.screens.get(&ScreenId(0)).and_then(|s| s.previous);
+        let tiled = || Layout::columns(cols, 2, 0, [0; 4], [0; 4]);
+        let mut core = Core::with_groups(
+            size,
+            [
+                ("empty".into(), vec![max(true, 0)], 0),
+                ("work".into(), vec![max(true, 0), tiled()], 0),
+            ],
+        )
+        .ok_or("groups")?;
+        core.handle(Event::ToScreen(GroupId(1)));
+        for title in ["one", "two", "three"] {
+            core.handle(Event::Map(title.into()));
+        }
+        let [w1, w2, w3] = [WindowId(1), WindowId(2), WindowId(3)];
+        core.handle(Event::Focus(w2));
+        core.handle(Event::Focus(w1));
+
+        // Drop empty group, add "docs", reorder, and switch layout 0 to layered Max with border.
+        let (bordered, full) = (
+            Placement::inset(size, 4, [0; 4]),
+            Placement::inset(size, 0, [0; 4]),
+        );
+        let fx = core.reload_groups(pair("work", vec![max(false, 4), tiled()], "docs"))?;
+        assert_invariants(&core);
+        assert_eq!(
+            (core.active_group_id(), prev(&core)),
+            (Some(GroupId(0)), None)
+        );
+        assert_eq!(
+            (core.members(), core.focus_history()),
+            (&[w1, w2, w3][..], &[w3, w2, w1][..])
+        );
+        assert_eq!(
+            [w1, w2, w3].map(|id| core.title(id)),
+            [Some("one"), Some("two"), Some("three")]
+        );
+        assert_eq!(
+            fx,
+            [
+                Effect::Place(w1, bordered),
+                Effect::Show(w2, bordered),
+                Effect::Show(w3, bordered),
+                Effect::Raise(w1)
+            ]
+        );
+
+        // Same group ID and layout index: toggling only_focused off raises focus; identical reload is empty.
+        let fx = core.reload_groups(pair("work", vec![max(true, 0)], "docs"))?;
+        assert_eq!(
+            fx,
+            [Effect::Hide(w2), Effect::Hide(w3), Effect::Place(w1, full)]
+        );
+        let fx = core.reload_groups(pair("work", vec![max(false, 0)], "docs"))?;
+        assert_eq!(
+            fx,
+            [
+                Effect::Show(w2, full),
+                Effect::Show(w3, full),
+                Effect::Raise(w1)
+            ]
+        );
+        assert!(
+            core.reload_groups(pair("work", vec![max(false, 0)], "docs"))?
+                .is_empty()
+        );
+        // Reordering groups while keeping the same active layered layout emits no spurious raise.
+        assert!(
+            core.reload_groups([
+                ("docs".into(), vec![max(true, 0)], 0),
+                ("work".into(), vec![max(false, 0)], 0),
+            ])?
+            .is_empty()
+        );
+        assert!(
+            core.reload_groups(pair("work", vec![max(false, 0)], "docs"))?
+                .is_empty()
+        );
+        // Reloading from Columns back into layered Max at index 0 also raises focus.
+        core.reload_groups(pair("work", vec![tiled()], "docs"))?;
+        let fx = core.reload_groups(pair("work", vec![max(false, 0)], "docs"))?;
+        assert_eq!(fx.last(), Some(&Effect::Raise(w1)));
+
+        // Drop active empty "docs"; active falls back to "work" and previous clears instead of self-referencing.
+        core.handle(Event::ToScreen(GroupId(1)));
+        let fx = core.reload_groups(pair("work", vec![max(true, 0)], "tmp"))?;
+        assert_invariants(&core);
+        assert_eq!(
+            (core.active_group_id(), prev(&core)),
+            (Some(GroupId(0)), None)
+        );
+        assert_eq!(fx, [Effect::Show(w1, full), Effect::Focus(Some(w1))]);
+        Ok(())
     }
 }
