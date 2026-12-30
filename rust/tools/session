@@ -36,6 +36,7 @@ PRESENT_RE = re.compile(r"^qtile: present ([0-9]+) ([0-9]+)x([0-9]+)\n", re.MULT
 MSG_RE = re.compile(r"(->\s+)?([a-z0-9_]+)[@#](\d+)\.([a-z0-9_]+)\((.*)\)\s*$")
 COLOR_A = 0xFFFF0000
 COLOR_B = 0xFF00FF00
+RESTART_ERROR = "Backend does not support restarting: wayland"
 
 
 def require(ok, message):
@@ -186,25 +187,49 @@ def parse_presents(text):
     return [(int(seq), int(w), int(h)) for seq, w, h in PRESENT_RE.findall(text)]
 
 
-def check_pixel_frames(frames, color_a, color_b):
+def check_frame_sequence(frames, steps):
     require(bool(frames), "no frame samples recorded")
     for prev, curr in pairwise(frames):
         require(curr[0] > prev[0], f"non-increasing frame sequence: {prev} -> {curr}")
         require(curr[1:] != prev[1:], f"duplicate frame sample: {prev} -> {curr}")
     bg = frames[0][1:]
     require(bg[0] == bg[1], f"non-uniform initial background: {bg}")
-    target_a = (color_a, color_a)
-    target_b = (color_b, color_b)
-    require(len({bg, target_a, target_b}) == 3, f"expected distinct colors: {bg}")
-    idx_a = next((i for i, f in enumerate(frames) if i > 0 and f[1:] == target_a), None)
-    require(idx_a is not None, f"missing first color {color_a:#010x} in {frames}")
-    idx_b = next((i for i, f in enumerate(frames) if i > idx_a and f[1:] == target_b), None)
-    require(idx_b is not None, f"missing second color {color_b:#010x} in {frames}")
+    require(all(target != bg for _, target in steps), f"expected distinct colors: {bg}")
+    cursor = 0
+    for label, target in steps:
+        idx = next((i for i, f in enumerate(frames) if i > cursor and f[1:] == target), None)
+        require(idx is not None, f"missing {label} in {frames}")
+        cursor = idx
     require(
-        len(frames) - 1 > idx_b and frames[-1][1:] == bg,
+        len(frames) - 1 > cursor and frames[-1][1:] == bg,
         f"background {bg} not restored in {frames}",
     )
     return bg
+
+
+def check_pixel_frames(frames, color_a, color_b):
+    require(color_a != color_b, f"expected distinct colors: {color_a:#010x}")
+    return check_frame_sequence(
+        frames,
+        [
+            (f"first color {color_a:#010x}", (color_a, color_a)),
+            (f"second color {color_b:#010x}", (color_b, color_b)),
+        ],
+    )
+
+
+def check_route_frames(frames, color_a, color_b):
+    require(color_a != color_b, f"expected distinct colors: {color_a:#010x}")
+    return check_frame_sequence(
+        frames,
+        [
+            ("initial one frame", (color_a, color_a)),
+            ("initial two frame", (color_b, color_b)),
+            ("columns split frame", (color_a, color_b)),
+            ("togroup frame", (color_a, color_a)),
+            ("toscreen frame", (color_b, color_b)),
+        ],
+    )
 
 
 def parse_client_trace(text):
@@ -410,24 +435,41 @@ def map_check(directory, binary):
     print(f"Toplevel map passed (id=1, ack={trace['acked']}, 1 map, 1 removal)")
 
 
-def wait_frame(srv_log, after_seq, target, timeout, child=None, cli_log=None):
+def wait_frame(srv_log, after_seq, target, timeout, children=()):
     deadline = time.monotonic() + timeout
     while True:
         frames = parse_frames(read_log(srv_log))
-        match = next((f for f in frames if f[0] > after_seq and f[1:] == target), None)
-        exited = child is not None and child.poll() is not None
-        if match is not None and not exited:
-            return match
-        if exited or time.monotonic() >= deadline:
-            cli_tail = log_tail(read_log(cli_log)) if cli_log is not None else ""
+        dead = next(((p, log) for p, log in children if p.poll() is not None), None)
+        if dead is None and frames and frames[-1][0] > after_seq and frames[-1][1:] == target:
+            return frames[-1]
+        if dead is not None or time.monotonic() >= deadline:
+            logs = [dead[1]] if dead is not None else [log for _, log in children]
+            cli_tail = "\n---\n".join(log_tail(read_log(log)) for log in logs)
             tail = f"{cli_tail}{server_tail(srv_log)}"
-            if exited:
+            if dead is not None:
                 raise RuntimeError(
-                    f"foot exited {child.returncode} waiting for {target}: {frames}\n{tail}"
+                    f"foot exited {dead[0].returncode} waiting for {target}: {frames}\n{tail}"
                 )
             raise RuntimeError(
                 f"timed out waiting for {target} after seq {after_seq}: {frames}\n{tail}"
             )
+        time.sleep(0.02)
+
+
+def wait_size(child, cli_log, size, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        cli_text = read_log(cli_log)
+        trace = parse_client_trace(cli_text)
+        if trace["committed_sizes"] and trace["committed_sizes"][-1] == size:
+            return trace
+        if child.poll() is not None or time.monotonic() >= deadline:
+            tail = log_tail(cli_text)
+            if child.poll() is not None:
+                raise RuntimeError(
+                    f"foot exited {child.returncode} waiting for size {size}: {trace}\n{tail}"
+                )
+            raise RuntimeError(f"timed out waiting for size {size}: {trace}\n{tail}")
         time.sleep(0.02)
 
 
@@ -478,9 +520,9 @@ def pixels_check(directory, binary):
             bg_seq, bg0, bg1 = initial[0]
             bg = (bg0, bg1)
             with color_foot(env, name, "pixels", gate, cli_log, srv_log, foot_bin) as foot:
-                first = wait_frame(srv_log, bg_seq, (COLOR_A, COLOR_A), 15, foot, cli_log)
+                first = wait_frame(srv_log, bg_seq, (COLOR_A, COLOR_A), 15, ((foot, cli_log),))
                 gate.touch()
-                second = wait_frame(srv_log, first[0], (COLOR_B, COLOR_B), 15, foot, cli_log)
+                second = wait_frame(srv_log, first[0], (COLOR_B, COLOR_B), 15, ((foot, cli_log),))
             restored = wait_frame(srv_log, second[0], bg, 5)
             inspect(env, name)
         trace = parse_client_trace(read_log(cli_log))
@@ -833,8 +875,8 @@ def nested_resize(directory, binary):
     )
 
 
-def cmd_obj(binary, env, name, *args, timeout=5):
-    result = subprocess.run(
+def run_cmd_obj(binary, env, name, *args, timeout=5):
+    return subprocess.run(
         [binary, "cmd-obj", *args],
         cwd=ROOT,
         env=dict(env, WAYLAND_DISPLAY=name),
@@ -842,11 +884,22 @@ def cmd_obj(binary, env, name, *args, timeout=5):
         text=True,
         timeout=timeout,
     )
+
+
+def cmd_obj(binary, env, name, *args, timeout=5):
+    result = run_cmd_obj(binary, env, name, *args, timeout=timeout)
     require(
         result.returncode == 0,
         f"{Path(binary).name} cmd-obj {args} failed ({result.returncode}): {result.stderr.strip()}",
     )
     return result.stdout
+
+
+def parse_json(text, label):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid {label} JSON: {text!r}") from exc
 
 
 def qticc_supports_json(help_text):
@@ -855,10 +908,7 @@ def qticc_supports_json(help_text):
 
 
 def check_json_status(text):
-    try:
-        status = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"invalid status JSON: {text!r}") from exc
+    status = parse_json(text, "status")
     require(status == "OK", f"unexpected status JSON: {status!r}")
     return status
 
@@ -879,10 +929,7 @@ def check_ipc_socket(cache, name):
 
 
 def check_ipc_windows(text, expected_name):
-    try:
-        windows = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"invalid windows JSON: {text!r}") from exc
+    windows = parse_json(text, "windows")
     require(isinstance(windows, list) and len(windows) == 1, f"expected one window: {windows!r}")
     win = windows[0]
     require(isinstance(win, dict), f"expected window object: {win!r}")
@@ -915,7 +962,7 @@ def ipc_check(directory, binary):
             bg_seq, bg0, bg1 = initial[0]
             bg = (bg0, bg1)
             with color_foot(env, name, "one", gate, cli_log, srv_log, foot_bin) as foot:
-                first = wait_frame(srv_log, bg_seq, (COLOR_A, COLOR_A), 15, foot, cli_log)
+                first = wait_frame(srv_log, bg_seq, (COLOR_A, COLOR_A), 15, ((foot, cli_log),))
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stalled:
                     stalled.settimeout(2)
                     stalled.connect(str(ipc_sock))
@@ -940,7 +987,7 @@ def ipc_check(directory, binary):
                     )
                     gate.touch()
                     second = wait_frame(
-                        srv_log, first[0], (COLOR_B, COLOR_B), remaining(), foot, cli_log
+                        srv_log, first[0], (COLOR_B, COLOR_B), remaining(), ((foot, cli_log),)
                     )
                     require(
                         not selectors_readable(stalled, 0),
@@ -1059,6 +1106,197 @@ def nested_qticc(directory, binary):
     )
 
 
+def exact_dict(actual, expected):
+    return (
+        isinstance(actual, dict)
+        and actual.keys() == expected.keys()
+        and all(type(actual[k]) is type(v) and actual[k] == v for k, v in expected.items())
+    )
+
+
+def check_route_state(
+    groups_text, windows_text, focus_text, *, active, layouts, expected_windows, focus_id
+):
+    groups = parse_json(groups_text, "groups")
+    windows = parse_json(windows_text, "windows")
+    focus = parse_json(focus_text, "focus")
+    require(
+        isinstance(groups, dict) and set(groups) == set(layouts),
+        f"unexpected groups: {groups!r}",
+    )
+    for gname, layout in layouts.items():
+        grp = groups[gname]
+        require(isinstance(grp, dict), f"expected group object for {gname}: {grp!r}")
+        want_members = [w["name"] for w in expected_windows if w["group"] == gname]
+        want_screen = 0 if gname == active else None
+        require(grp.get("layout") == layout, f"group {gname} layout mismatch: {grp!r}")
+        require(grp.get("windows") == want_members, f"group {gname} members mismatch: {grp!r}")
+        screen = grp.get("screen")
+        require(
+            type(screen) is type(want_screen) and screen == want_screen,
+            f"group {gname} screen mismatch: {grp!r}",
+        )
+    require(
+        isinstance(windows, list)
+        and len(windows) == len(expected_windows)
+        and all(exact_dict(got, want) for got, want in zip(windows, expected_windows)),
+        f"windows mismatch: got {windows!r}, want {expected_windows!r}",
+    )
+    want_focus = next(w for w in expected_windows if w["id"] == focus_id)
+    require(exact_dict(focus, want_focus), f"focus mismatch: got {focus!r}, want {want_focus!r}")
+
+
+def win_spec(wid, title, group, x, width, height, visible):
+    return {
+        "id": wid,
+        "name": title,
+        "group": group,
+        "x": x,
+        "y": 0,
+        "width": width,
+        "height": height,
+        "visible": visible,
+    }
+
+
+def route_check(directory, binary):
+    cache, env = private_env(directory)
+    foot_bin = find_foot(env)
+    with (
+        tempfile.TemporaryDirectory(prefix="qrt-") as ctrl,
+        tempfile.TemporaryFile("a+b") as srv_log,
+        tempfile.TemporaryFile("a+b") as log_a,
+        tempfile.TemporaryFile("a+b") as log_b,
+    ):
+        gate_a = Path(ctrl) / "a"
+        gate_b = Path(ctrl) / "b"
+        # Pre-touch gate_b so the second terminal paints COLOR_B while the first stays COLOR_A.
+        gate_b.touch()
+        with server(dict(env, WAYLAND_DEBUG="server"), binary, stderr=srv_log) as (name, _, _):
+            ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+            initial = parse_frames(read_log(srv_log))
+            require(len(initial) == 1, f"expected one initial frame sample, got {initial}")
+            bg_seq, bg0, bg1 = initial[0]
+            bg = (bg0, bg1)
+
+            def verify_state(active, layout_a, expected_windows, focus_id):
+                check_route_state(
+                    cmd_obj(binary, env, name, "-o", "root", "-f", "get_groups"),
+                    cmd_obj(binary, env, name, "-o", "root", "-f", "windows"),
+                    cmd_obj(binary, env, name, "-o", "window", "-f", "info"),
+                    active=active,
+                    layouts={"a": layout_a, "b": "max"},
+                    expected_windows=expected_windows,
+                    focus_id=focus_id,
+                )
+
+            with color_foot(env, name, "one", gate_a, log_a, srv_log, foot_bin) as foot_a:
+                f_one = wait_frame(srv_log, bg_seq, (COLOR_A, COLOR_A), 15, ((foot_a, log_a),))
+                with color_foot(env, name, "two", gate_b, log_b, srv_log, foot_bin) as foot_b:
+                    both = ((foot_a, log_a), (foot_b, log_b))
+                    f_two = wait_frame(srv_log, f_one[0], (COLOR_B, COLOR_B), 15, both)
+                    verify_state(
+                        "a",
+                        "max",
+                        [
+                            win_spec(1, "one", "a", 0, 800, 600, False),
+                            win_spec(2, "two", "a", 0, 800, 600, True),
+                        ],
+                        2,
+                    )
+
+                    cmd_obj(binary, env, name, "-o", "root", "-f", "next_layout")
+                    verify_state(
+                        "a",
+                        "columns",
+                        [
+                            win_spec(1, "one", "a", 0, 396, 596, True),
+                            win_spec(2, "two", "a", 400, 396, 596, True),
+                        ],
+                        2,
+                    )
+                    # Wait for 396x596 commits so later 800x600 checks skip old buffers.
+                    wait_size(foot_a, log_a, (396, 596), 15)
+                    wait_size(foot_b, log_b, (396, 596), 15)
+                    f_cols = wait_frame(srv_log, f_two[0], (COLOR_A, COLOR_B), 15, both)
+
+                    cmd_obj(binary, env, name, "-o", "window", "-f", "togroup", "-a", "b")
+                    verify_state(
+                        "a",
+                        "columns",
+                        [
+                            win_spec(1, "one", "a", 0, 800, 600, True),
+                            win_spec(2, "two", "b", 400, 396, 596, False),
+                        ],
+                        1,
+                    )
+                    trace_a = wait_size(foot_a, log_a, (800, 600), 15)
+                    require(trace_a["enters"] == 2, f"expected refocus on one: {trace_a}")
+                    f_moved = wait_frame(srv_log, f_cols[0], (COLOR_A, COLOR_A), 15, both)
+
+                    cmd_obj(binary, env, name, "-o", "group", "b", "-f", "toscreen")
+                    on_b = [
+                        win_spec(1, "one", "a", 0, 800, 600, False),
+                        win_spec(2, "two", "b", 0, 800, 600, True),
+                    ]
+                    verify_state("b", "columns", on_b, 2)
+                    trace_b = wait_size(foot_b, log_b, (800, 600), 15)
+                    require(trace_b["enters"] == 2, f"expected refocus on two: {trace_b}")
+                    f_screen = wait_frame(srv_log, f_moved[0], (COLOR_B, COLOR_B), 15, both)
+
+                    restart = run_cmd_obj(binary, env, name, "-o", "root", "-f", "restart")
+                    require(
+                        restart.returncode == 1
+                        and restart.stdout == ""
+                        and restart.stderr.strip() == RESTART_ERROR,
+                        f"unexpected restart result ({restart.returncode}): "
+                        f"out={restart.stdout!r} err={restart.stderr!r}",
+                    )
+                    require(
+                        foot_a.poll() is None and foot_b.poll() is None,
+                        f"client exited after restart: a={foot_a.poll()} b={foot_b.poll()}",
+                    )
+                    verify_state("b", "columns", on_b, 2)
+                    live_events = parse_lifecycle(read_log(srv_log))
+                    require(
+                        live_events == [("map", 1), ("map", 2)],
+                        f"unexpected lifecycle after restart: {live_events}",
+                    )
+                    latest = parse_frames(read_log(srv_log))[-1]
+                    require(
+                        latest == f_screen,
+                        f"frame changed after restart: {f_screen} -> {latest}",
+                    )
+            restored = wait_frame(srv_log, f_screen[0], bg, 5)
+            deadline = time.monotonic() + 5
+            while len(parse_lifecycle(read_log(srv_log))) < 4 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            inspect(env, name)
+        trace_a = parse_client_trace(read_log(log_a))
+        trace_b = parse_client_trace(read_log(log_b))
+        srv_text = read_log(srv_log)
+    events = parse_lifecycle(srv_text)
+    require(not trace_a["errors"], f"client one protocol error: {trace_a['errors']}")
+    require(not trace_b["errors"], f"client two protocol error: {trace_b['errors']}")
+    require(
+        events[:2] == [("map", 1), ("map", 2)]
+        and sorted(events[2:]) == [("remove", 1), ("remove", 2)],
+        f"expected two maps and two removals: {events}",
+    )
+    check_route_frames(parse_frames(srv_text), COLOR_A, COLOR_B)
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    print(
+        f"Headless route passed (bg={bg0:#010x}@{bg_seq}, "
+        f"one={f_one[1]:#010x}@{f_one[0]}, two={f_two[1]:#010x}@{f_two[0]}, "
+        f"columns={f_cols[1]:#010x}/{f_cols[2]:#010x}@{f_cols[0]}, "
+        f"togroup={f_moved[1]:#010x}@{f_moved[0]}, "
+        f"toscreen={f_screen[1]:#010x}@{f_screen[0]}, "
+        f"restart=rc1, restored={restored[1]:#010x}@{restored[0]})"
+    )
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
@@ -1072,12 +1310,15 @@ if __name__ == "__main__":
         ("headless", "map"): map_check,
         ("headless", "pixels"): pixels_check,
         ("headless", "ipc"): ipc_check,
+        ("headless", "route"): route_check,
         ("nested", "resize"): nested_resize,
         ("nested", "qticc"): nested_qticc,
     }
     key = tuple(sys.argv[1:])
     if key not in cases:
-        sys.exit("usage: session headless registry|globals|map|pixels|ipc | nested resize|qticc")
+        sys.exit(
+            "usage: session headless registry|globals|map|pixels|ipc|route | nested resize|qticc"
+        )
     binary = build_cli()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)

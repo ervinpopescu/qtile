@@ -229,10 +229,13 @@ impl XdgShellHandler for State {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
-        // shortcut: update stored title only, forward live title changes to Core in S13/S14.
         let wl = surface.wl_surface();
-        let title = with_role(wl, |r| r.title.clone()).flatten();
-        self.windows.set_title(wl, title.unwrap_or_default());
+        let title = with_role(wl, |r| r.title.clone())
+            .flatten()
+            .unwrap_or_default();
+        if let Some(id) = self.windows.set_title(wl, title.clone()) {
+            self.core.set_title(id, title);
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {

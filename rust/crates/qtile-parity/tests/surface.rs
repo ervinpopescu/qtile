@@ -53,10 +53,45 @@ fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> 
         .get("items")
         .and_then(Value::as_object)
         .ok_or("missing defaults")?;
-    assert_eq!(defaults.len(), 24);
-    for cmd in ["group.toscreen", "window.togroup"] {
-        assert!(defaults.contains_key(&format!("command:{cmd}")));
+    assert_eq!(defaults.len(), 48);
+    for cmd in [
+        "root.status",
+        "root.windows",
+        "root.get_groups",
+        "root.get_screens",
+        "root.next_layout",
+        "root.prev_layout",
+        "root.restart",
+        "root.commands",
+        "root.items",
+        "group.toscreen",
+        "group.info",
+        "group.commands",
+        "group.items",
+        "layout.Max.info",
+        "layout.Max.commands",
+        "layout.Max.items",
+        "layout.Columns.info",
+        "layout.Columns.commands",
+        "layout.Columns.items",
+        "window.togroup",
+        "window.info",
+        "window.commands",
+        "window.items",
+        "screen.info",
+        "screen.commands",
+        "screen.items",
+    ] {
+        assert!(defaults.contains_key(&format!("command:{cmd}")), "{cmd}");
     }
+    assert_eq!(
+        dump.pointer("/items/command:root.items/arguments/0/default"),
+        None
+    );
+    assert_eq!(
+        dump.pointer("/items/command:root.next_layout/arguments/0/default"),
+        Some(&json!({"value": null}))
+    );
     assert!(defaults.contains_key("command:layout.Columns.swap_column_left"));
     assert!(defaults.contains_key("layout:Columns"));
     for cmd in ["up", "down", "previous", "next"] {

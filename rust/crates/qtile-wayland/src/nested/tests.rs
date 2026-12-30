@@ -17,7 +17,10 @@ use calloop::{
     EventLoop, EventSource, LoopHandle, Poll, PostAction, Readiness, Token, TokenFactory, channel,
     ping,
 };
-use qtile_core::{Core, OutputSize, WindowId, layout::Placement};
+use qtile_core::{
+    Core, OutputSize, WindowId,
+    layout::{Layout, Placement},
+};
 use qtile_ipc::{
     Reply, Request, Status, call,
     server::{self, ServerConfig},
@@ -60,10 +63,11 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    backend::WaylandError,
     protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface},
 };
 
@@ -96,17 +100,15 @@ fn bind_ipc_locked<'l>(
     Ok((ipc, path, lock))
 }
 
-fn ipc_call(path: &Path, name: &str) -> (Status, Value) {
+fn ipc_wire(path: &Path, wire: Value) -> (Status, Value) {
     let stream = UnixStream::connect(path).unwrap();
-    let req = Request(
-        Vec::new(),
-        name.into(),
-        Vec::new(),
-        Default::default(),
-        true,
-    );
+    let req: Request = serde_json::from_value(wire).unwrap();
     let Reply(status, value) = call(&stream, &req, Duration::from_secs(2)).unwrap();
     (status, value)
+}
+
+fn ipc_call(path: &Path, name: &str) -> (Status, Value) {
+    ipc_wire(path, json!([[], name, [], {}, true]))
 }
 
 struct TempDir(PathBuf);
@@ -865,6 +867,7 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
             .unwrap()
             .create_pool(shm_file.as_fd(), 4, &qh, ());
         let buf = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, 1);
+        let _kb = probe.seat.as_ref().unwrap().get_keyboard(&qh, ());
         let wl = probe.compositor.as_ref().unwrap().create_surface(&qh, ());
         let xdg = probe
             .wm_base
@@ -959,6 +962,49 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
         assert_eq!(driver_shared.lock().unwrap().redraw_requests, 4);
         queue.roundtrip(&mut probe).unwrap();
         assert_eq!(probe.frames, [1]);
+        // Mutating IPC flushes configure and focus loss immediately and arms a redraw
+        // without waiting for a parent Redraw event or a client sync roundtrip.
+        probe.trace.clear();
+        let redraws_before = driver_shared.lock().unwrap().redraw_requests;
+        assert_eq!(
+            ipc_wire(
+                &driver_ipc,
+                json!([[["window", null]], "togroup", ["b"], {}, true])
+            ),
+            (Status::Success, Value::Null)
+        );
+        let deadline = Instant::now() + timeout;
+        while probe.trace.len() < 3 {
+            assert!(Instant::now() < deadline, "nested IPC did not flush events");
+            if let Some(read_guard) = queue.prepare_read() {
+                match read_guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+            queue.dispatch_pending(&mut probe).unwrap();
+        }
+        assert_eq!(probe.trace, ["top:20x14:false", "cfg", "leave"]);
+        assert_eq!(
+            ipc_call(&driver_ipc, "restart"),
+            (
+                Status::CommandError,
+                json!("Backend does not support restarting: wayland")
+            )
+        );
+        assert_eq!(
+            ipc_call(&driver_ipc, "windows"),
+            (
+                Status::Success,
+                json!([{"id": 1, "name": "one", "group": "b", "x": 0, "y": 0, "width": 20, "height": 14, "visible": false}]),
+            )
+        );
+        redraw_rx.recv_timeout(timeout).unwrap();
+        assert!(driver_shared.lock().unwrap().redraw_requests > redraws_before);
+
         let (ack_tx, ack_rx) = mpsc::channel();
         guard
             .0
@@ -966,15 +1012,20 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
             .unwrap();
         ack_rx.recv_timeout(timeout).unwrap();
         drop(guard);
-        (stalled, conn)
+        Ok((stalled, conn))
     });
 
+    let core = Core::with_groups(
+        size,
+        ["a", "b"].map(|name| (name.into(), vec![Layout::max(true, 0, [0; 4])], 0)),
+    )
+    .unwrap();
     let result = run_loop(
         events,
         Sockets { listener, ipc },
         backend,
         size,
-        Core::new(size),
+        core,
         Some(Box::new(log.clone())),
         ReadyPipe {
             buf: Vec::new(),
@@ -983,7 +1034,7 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
     );
     let joined = driver.join();
     result?;
-    let (mut stalled, _conn) = joined.expect("driver thread panicked");
+    let (mut stalled, _conn) = joined.expect("driver thread panicked")?;
 
     assert_eq!(shared.lock().unwrap().binds, 7);
     assert_eq!(

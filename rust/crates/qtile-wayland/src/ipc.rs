@@ -1,15 +1,20 @@
-//! Non-blocking calloop integration for `qtile_ipc::server` and initial root commands.
-use crate::display::State;
+//! Non-blocking calloop integration for `qtile_ipc::server` and live command routing.
+use crate::{display::State, xdg};
 use calloop::{
     Dispatcher, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
     generic::Generic,
     timer::{TimeoutAction, Timer},
 };
+use qtile_core::{
+    WindowId,
+    command::{CommandError, ErrorKind, LayoutKey, TargetStep},
+};
 use qtile_ipc::{
     Reply, Request, Status,
+    selectors::{LayoutSelector, TargetSelector, parse_selectors},
     server::{self, IpcServer, PeerId, PeerInterest, ServerConfig},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -242,70 +247,51 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
     }
 }
 
-fn cmd_error(message: String) -> Reply {
-    Reply(Status::CommandError, Value::String(message))
-}
-
-fn unknown_command(name: &str) -> Reply {
-    if name.len() > MAX_ECHO_NAME_LEN {
-        cmd_error("unknown command".into())
-    } else {
-        cmd_error(format!("unknown command: {name}"))
+fn to_target_step(selector: TargetSelector) -> TargetStep {
+    match selector {
+        TargetSelector::Group(name) => TargetStep::Group(name),
+        TargetSelector::Layout(key) => TargetStep::Layout(key.map(|k| match k {
+            LayoutSelector::Index(i) => LayoutKey::Index(i),
+            LayoutSelector::Name(name) => LayoutKey::Name(name),
+        })),
+        TargetSelector::Window(id) => TargetStep::Window(id.map(WindowId)),
+        TargetSelector::Screen(idx) => TargetStep::Screen(idx),
     }
 }
 
-fn window_list(state: &State) -> Vec<Value> {
-    let mut owned = BTreeMap::new();
-    for group in state.core.groups() {
-        for &id in &group.members {
-            owned.insert(id, group.name.as_str());
-        }
-    }
-    owned
-        .into_iter()
-        .map(|(id, group)| {
-            let name = state
-                .windows
-                .title(id)
-                .or_else(|| state.core.title(id))
-                .unwrap_or_default();
-            let (x, y, width, height, visible) =
-                state
-                    .core
-                    .placement(id)
-                    .map_or((0, 0, 0, 0, false), |(p, vis)| {
-                        let (w, h) = p.size.dimensions();
-                        (p.x, p.y, w, h, vis)
-                    });
-            json!({
-                "id": id.0,
-                "name": name,
-                "group": group,
-                "x": x,
-                "y": y,
-                "width": width,
-                "height": height,
-                "visible": visible,
-            })
-        })
-        .collect()
+fn error_reply(err: CommandError) -> Reply {
+    let status = match err.kind {
+        ErrorKind::CommandError => Status::CommandError,
+        ErrorKind::Exception => Status::Exception,
+    };
+    // Avoid echoing oversized untrusted names back over IPC.
+    let message = match err.message.split_once(": ") {
+        Some((prefix, detail)) if detail.len() > MAX_ECHO_NAME_LEN => prefix.to_owned(),
+        _ => err.message,
+    };
+    Reply(status, Value::String(message))
 }
 
-/// Dispatch S13's read-only root commands without mutating compositor state.
-// shortcut: serves only root.status and root.windows, replace with Core::dispatch in S14.
-pub(crate) fn dispatch(state: &State, request: Request) -> Reply {
-    let Request(selectors, name, args, kwargs, _lifted) = request;
-    if name == "eval" || !selectors.is_empty() {
-        return unknown_command(&name);
+/// Route one IPC request through `Core::dispatch` and apply its effects outside the reducer.
+pub(crate) fn dispatch(state: &mut State, request: Request) -> Reply {
+    let Request(selectors, name, args, kwargs, lifted) = request;
+    let parsed = match parse_selectors(&selectors) {
+        Ok(parsed) => parsed,
+        Err(message) => return error_reply(CommandError::command(message)),
+    };
+    let steps: Vec<TargetStep> = parsed.into_iter().map(to_target_step).collect();
+    let output = match state
+        .core
+        .resolve_target(&steps)
+        .and_then(|target| state.core.dispatch(&target, &name, &args, &kwargs, lifted))
+    {
+        Ok(output) => output,
+        Err(err) => return error_reply(err),
+    };
+    if !output.effects.is_empty() {
+        xdg::apply(state, &output.effects);
     }
-    match name.as_str() {
-        "status" | "windows" if !args.is_empty() || !kwargs.is_empty() => {
-            cmd_error(format!("unexpected arguments for command: {name}"))
-        }
-        "status" => Reply(Status::Success, Value::String("OK".into())),
-        "windows" => Reply(Status::Success, Value::Array(window_list(state))),
-        _ => unknown_command(&name),
-    }
+    Reply(Status::Success, output.value)
 }
 
 #[cfg(test)]
@@ -313,12 +299,18 @@ pub(crate) fn dispatch(state: &State, request: Request) -> Reply {
 mod tests {
     use super::*;
     use crate::{
-        display::tests::{Harness, setup_with},
+        display::tests::{Harness, Log, setup_with},
+        headless::{
+            Headless,
+            tests::{Buf, solid_buf},
+        },
         nested::tests::UMASK_LOCK,
+        render::{BACKGROUND_ARGB, BORDER_FOCUS_ARGB, BORDER_NORMAL_ARGB},
     };
     use calloop::EventLoop;
-    use qtile_core::{Core, OutputSize, WindowId};
+    use qtile_core::{Core, OutputSize, WindowId, layout::Layout};
     use qtile_ipc::call;
+    use serde_json::json;
     use smithay::reexports::{
         wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel},
         wayland_server::Display,
@@ -327,6 +319,7 @@ mod tests {
         fs::{self, DirBuilder},
         io::{self, Read, Write},
         net::Shutdown,
+        num::NonZeroU32,
         os::unix::{
             fs::{DirBuilderExt, MetadataExt},
             net::UnixStream,
@@ -334,7 +327,7 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
         time::Duration,
     };
-    use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool, wl_surface};
+    use wayland_client::protocol::wl_surface;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     const WAIT: Duration = Duration::from_secs(2);
@@ -361,8 +354,7 @@ mod tests {
         _wl: wl_surface::WlSurface,
         _xdg: xdg_surface::XdgSurface,
         top: xdg_toplevel::XdgToplevel,
-        _pool: wl_shm_pool::WlShmPool,
-        _buf: wl_buffer::WlBuffer,
+        _buf: Buf,
     }
 
     fn map_window(
@@ -370,6 +362,8 @@ mod tests {
         display: &mut Display<State>,
         state: &mut State,
         title: &str,
+        (w, h_px): (i32, i32),
+        argb: u32,
     ) -> Result<Mapped, Box<dyn Error>> {
         let wl = h
             .probe
@@ -385,19 +379,18 @@ mod tests {
             .get_xdg_surface(&wl, &h.qh, ());
         let top = xdg.get_toplevel(&h.qh, ());
         top.set_title(title.into());
-        let pool = h.pool(16);
-        let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &h.qh, 1);
+        let buf = solid_buf(h, w, h_px, argb, 1);
         wl.commit();
         h.sync(display, state)?;
         xdg.ack_configure(*h.probe.serials.last().unwrap());
-        wl.attach(Some(&buf), 0, 0);
+        wl.attach(Some(&buf.wl), 0, 0);
+        wl.damage_buffer(0, 0, i32::MAX, i32::MAX);
         wl.commit();
         h.sync(display, state)?;
         Ok(Mapped {
             _wl: wl,
             _xdg: xdg,
             top,
-            _pool: pool,
             _buf: buf,
         })
     }
@@ -426,10 +419,10 @@ mod tests {
         let (mut display, mut state) =
             setup_with(Core::new(OutputSize::new(800, 600).unwrap()), None);
         let mut a = Harness::connect(&mut display, &mut state)?;
-        let wa = map_window(&mut a, &mut display, &mut state, "initial")?;
+        let wa = map_window(&mut a, &mut display, &mut state, "initial", (2, 2), 0)?;
         let mut b = Harness::connect(&mut display, &mut state)?;
-        let _wb = map_window(&mut b, &mut display, &mut state, "two")?;
-        // Rename after hiding to verify root.windows reads the latest title from Windows.
+        let _wb = map_window(&mut b, &mut display, &mut state, "two", (2, 2), 0)?;
+        // Rename after hiding to verify live title updates reach Core and root.windows.
         wa.top.set_title("one".into());
         a.sync(&mut display, &mut state)?;
 
@@ -459,7 +452,7 @@ mod tests {
         let mut stalled = UnixStream::connect(&path)?;
         stalled.write_all(b"[[], \"stat")?;
         events.dispatch(Some(WAIT), &mut ticks)?;
-        ipc.poll(|req| dispatch(&state, req))?;
+        ipc.poll(|req| dispatch(&mut state, req))?;
         assert_eq!(ipc.peers.len(), 1);
         let stalled_id = *ipc.peers.keys().next().unwrap();
         assert!(ipc.timer.is_some());
@@ -497,15 +490,15 @@ mod tests {
                 );
                 assert_eq!(
                     rpc(&path, root_req("eval", vec![json!("1+1")]))?,
-                    (Status::CommandError, json!("unknown command: eval"))
+                    (Status::CommandError, json!("no such command: eval"))
                 );
                 assert_eq!(
                     rpc(&path, root_req("bogus", vec![]))?,
-                    (Status::CommandError, json!("unknown command: bogus"))
+                    (Status::CommandError, json!("no such command: bogus"))
                 );
                 assert_eq!(
                     rpc(&path, root_req(&"x".repeat(65), vec![]))?,
-                    (Status::CommandError, json!("unknown command"))
+                    (Status::CommandError, json!("no such command"))
                 );
                 let scoped = Request(
                     vec![("group".into(), None)],
@@ -516,11 +509,11 @@ mod tests {
                 );
                 assert_eq!(
                     rpc(&path, scoped)?,
-                    (Status::CommandError, json!("unknown command: status"))
+                    (Status::CommandError, json!("no such command: status"))
                 );
                 assert_eq!(
                     rpc(&path, root_req("status", vec![json!("x")]))?.0,
-                    Status::CommandError
+                    Status::Exception
                 );
                 Ok(())
             });
@@ -528,7 +521,7 @@ mod tests {
             while !(job.is_finished() && ticks >= 2 && ipc.peers.len() == 1) {
                 assert!(Instant::now() < deadline, "calloop IPC test timed out");
                 events.dispatch(Some(Duration::from_millis(50)), &mut ticks)?;
-                ipc.poll(|req| dispatch(&state, req))?;
+                ipc.poll(|req| dispatch(&mut state, req))?;
                 for (&id, watch) in &ipc.peers {
                     let armed = watch.dispatcher.as_source_ref().interest;
                     if watch.interest == PeerInterest::Read && armed.readable && !armed.writable {
@@ -749,6 +742,395 @@ mod tests {
             assert_eq!((status, value), (Status::Success, json!("ok")));
         }
         drop(drip);
+        Ok(())
+    }
+
+    fn pump_rpc(
+        path: &std::path::Path,
+        wire: Value,
+        events: &mut EventLoop<'_, ()>,
+        ipc: &mut IpcRuntime<'_, ()>,
+        display: &mut Display<State>,
+        state: &mut State,
+    ) -> Result<(Status, Value), Box<dyn Error>> {
+        let request: Request = serde_json::from_value(wire)?;
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| rpc(path, request));
+            let deadline = Instant::now() + WAIT;
+            let mut served = false;
+            while !(served && ipc.peers.is_empty()) && !job.is_finished() {
+                assert!(Instant::now() < deadline, "IPC RPC timed out");
+                events.dispatch(Some(Duration::from_millis(5)), &mut ())?;
+                let mut handled = false;
+                ipc.poll(|r| {
+                    handled = true;
+                    dispatch(state, r)
+                })?;
+                if handled {
+                    served = true;
+                    display.flush_clients()?;
+                }
+            }
+            Ok(job.join().map_err(|_| "client thread panicked")??)
+        })
+    }
+
+    fn read_flushed(h: &mut Harness) -> Result<(), Box<dyn Error>> {
+        if let Some(guard) = h.queue.prepare_read() {
+            guard.read()?;
+        }
+        h.queue.dispatch_pending(&mut h.probe)?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_loop_routes_selectors_applies_effects_and_survives_errors() -> Result<(), Box<dyn Error>>
+    {
+        const RED: u32 = 0xffff_0000;
+        const GREEN: u32 = 0xff00_ff00;
+        let size = OutputSize::new(40, 20).unwrap();
+        let cols = NonZeroU32::new(2).unwrap();
+        let core = Core::with_groups(
+            size,
+            ["a", "b", "1"].map(|name| {
+                (
+                    name.into(),
+                    vec![
+                        Layout::max(true, 0, [0; 4]),
+                        Layout::columns(cols, 2, 0, [0; 4], [0; 4]),
+                    ],
+                    0,
+                )
+            }),
+        )
+        .unwrap();
+        let mut display = Display::<State>::new()?;
+        let log = Log::default();
+        let mut state = State::new(
+            &display.handle(),
+            "qtile-1".into(),
+            size,
+            core,
+            Some(Box::new(log.clone())),
+        )?;
+        let mut backend = Headless::new(size)?;
+        assert!(backend.present(&mut state)?);
+
+        let tmp = TempDir::new()?;
+        let path = server::socket_path("qtile-1", Some(tmp.0.as_os_str()), None)?;
+        let mut events = EventLoop::<()>::try_new()?;
+        let mut ipc = bind_locked(path.clone(), ServerConfig::default(), &events.handle())?;
+        use Status::{CommandError, Exception, Success};
+        macro_rules! send {
+            ($sel:tt, $cmd:expr) => {
+                send!($sel, $cmd, [], {}, true)
+            };
+            ($sel:tt, $cmd:expr, $args:tt, $kw:tt, $lift:expr) => {
+                pump_rpc(
+                    &path,
+                    json!([$sel, $cmd, $args, $kw, $lift]),
+                    &mut events,
+                    &mut ipc,
+                    &mut display,
+                    &mut state,
+                )?
+            };
+        }
+        let pixels = |b: &mut Headless| -> Result<(u32, u32), Box<dyn Error>> {
+            Ok((b.pixel(10, 5)?, b.pixel(30, 10)?))
+        };
+
+        // Missing focus fails cleanly before any client maps.
+        assert_eq!(send!([["window", null]], "info").0, CommandError);
+        assert!(!state.dirty);
+
+        let mut a = Harness::connect(&mut display, &mut state)?;
+        let _kb_a = a.probe.seat.as_ref().unwrap().get_keyboard(&a.qh, ());
+        let _dd_a = a.probe.ddm.as_ref().unwrap().get_data_device(
+            a.probe.seat.as_ref().unwrap(),
+            &a.qh,
+            (),
+        );
+        let wa = map_window(&mut a, &mut display, &mut state, "initial", (40, 20), RED)?;
+        let mut b = Harness::connect(&mut display, &mut state)?;
+        let _kb_b = b.probe.seat.as_ref().unwrap().get_keyboard(&b.qh, ());
+        let dd_b = b.probe.ddm.as_ref().unwrap().get_data_device(
+            b.probe.seat.as_ref().unwrap(),
+            &b.qh,
+            (),
+        );
+        let src_b = b.probe.ddm.as_ref().unwrap().create_data_source(&b.qh, ());
+        src_b.offer("text/plain".into());
+        let _wb = map_window(&mut b, &mut display, &mut state, "two", (40, 20), GREEN)?;
+        wa.top.set_title("one".into());
+        a.sync(&mut display, &mut state)?;
+        b.sync(&mut display, &mut state)?;
+        assert!(backend.present(&mut state)?);
+        assert_eq!(pixels(&mut backend)?, (GREEN, GREEN));
+        a.probe.trace.clear();
+        b.probe.trace.clear();
+
+        // Introspection and numeric group names vs window IDs keep state clean and show new title.
+        let (st, cmds) = send!([], "commands");
+        assert_eq!(st, Success);
+        assert!(cmds.as_array().is_some_and(|c| {
+            c.contains(&json!("restart"))
+                && c.contains(&json!("next_layout"))
+                && !c.contains(&json!("eval"))
+        }));
+        assert_eq!(
+            send!([], "items", ["group"], {}, true),
+            (Success, json!([true, ["a", "b", "1"]]))
+        );
+        assert_eq!(
+            send!([], "items", ["window"], {}, true),
+            (Success, json!([true, [1, 2]]))
+        );
+        let (st, groups) = send!([], "get_groups");
+        assert_eq!(st, Success);
+        assert_eq!(groups.pointer("/a/windows"), Some(&json!(["one", "two"])));
+        assert_eq!(groups.pointer("/a/layout"), Some(&json!("max")));
+        assert_eq!(groups.pointer("/1/screen"), Some(&Value::Null));
+        assert_eq!(
+            send!([], "get_screens"),
+            (
+                Success,
+                json!([{"index": 0, "group": "a", "x": 0, "y": 0, "width": 40, "height": 20}])
+            )
+        );
+        for (sel, ptr, want) in [
+            (json!([["screen", 0]]), "/group", json!("a")),
+            (
+                json!([["screen", 0], ["group", "a"]]),
+                "/windows",
+                json!(["one", "two"]),
+            ),
+            (
+                json!([["group", "a"], ["layout", 0]]),
+                "/clients",
+                json!(["one", "two"]),
+            ),
+            (json!([["layout", "columns"]]), "/name", json!("columns")),
+            (json!([["group", "1"]]), "/name", json!("1")),
+        ] {
+            let (st, val) = send!(sel, "info");
+            assert_eq!((st, val.pointer(ptr)), (Success, Some(&want)), "{sel}");
+        }
+        let (st, w1) = send!([["window", 1]], "info");
+        assert_eq!(
+            (st, w1.pointer("/name"), w1.pointer("/visible")),
+            (Success, Some(&json!("one")), Some(&json!(false)))
+        );
+        assert_eq!(send!([["group", 1]], "info").0, CommandError);
+        assert_eq!(send!([["window", "1"]], "info").0, CommandError);
+        assert!(!state.dirty);
+
+        // next_layout flushes configures immediately and renders both columns and borders.
+        assert_eq!(send!([], "next_layout"), (Success, Value::Null));
+        assert!(state.dirty);
+        assert_eq!(state.windows.is_visible(WindowId(1)), Some(true));
+        assert_eq!(state.windows.is_visible(WindowId(2)), Some(true));
+        read_flushed(&mut a)?;
+        read_flushed(&mut b)?;
+        assert_eq!(a.probe.trace, ["top:16x16:false", "cfg"]);
+        assert_eq!(b.probe.trace, ["top:16x16:true", "cfg"]);
+        assert!(backend.present(&mut state)?);
+        assert_eq!(pixels(&mut backend)?, (RED, GREEN));
+        assert_eq!(
+            (backend.pixel(0, 10)?, backend.pixel(20, 10)?),
+            (BORDER_NORMAL_ARGB, BORDER_FOCUS_ARGB)
+        );
+        assert!(
+            log.text().contains("0xffff0000 0xff00ff00\n"),
+            "{}",
+            log.text()
+        );
+
+        // prev_layout and Max up/down cycle visibility and focus, then return to Columns.
+        assert_eq!(send!([], "prev_layout").0, Success);
+        assert_eq!(state.windows.is_visible(WindowId(1)), Some(false));
+        assert_eq!(send!([["layout", null]], "up").0, Success);
+        assert_eq!(state.core.focus(), Some(WindowId(1)));
+        assert_eq!(state.windows.is_visible(WindowId(2)), Some(false));
+        assert_eq!(send!([["layout", null]], "down").0, Success);
+        assert_eq!(state.core.focus(), Some(WindowId(2)));
+        assert_eq!(send!([], "next_layout").0, Success);
+        dd_b.set_selection(Some(&src_b), 1);
+        a.sync(&mut display, &mut state)?;
+        b.sync(&mut display, &mut state)?;
+        let _ = backend.present(&mut state)?;
+        a.probe.trace.clear();
+        b.probe.trace.clear();
+        a.probe.selections.clear();
+
+        // Directional focus moves keyboard, activation, clipboard focus, and border color.
+        assert_eq!(send!([["layout", null]], "left").0, Success);
+        assert!(state.dirty);
+        a.sync(&mut display, &mut state)?;
+        b.sync(&mut display, &mut state)?;
+        assert_eq!(a.probe.trace, ["top:16x16:true", "cfg", "enter"]);
+        assert_eq!(b.probe.trace, ["top:16x16:false", "cfg", "leave"]);
+        assert_eq!(a.probe.selections, [true]);
+        assert!(backend.present(&mut state)?);
+        assert_eq!(
+            (backend.pixel(0, 10)?, backend.pixel(20, 10)?),
+            (BORDER_FOCUS_ARGB, BORDER_NORMAL_ARGB)
+        );
+        assert_eq!(send!([["layout", null]], "right").0, Success);
+        assert_eq!(state.core.focus(), Some(WindowId(2)));
+
+        // Column swaps move rendered positions without changing focus.
+        assert_eq!(send!([["layout", null]], "swap_column_left").0, Success);
+        assert!(state.dirty);
+        assert_eq!(state.core.focus(), Some(WindowId(2)));
+        assert!(backend.present(&mut state)?);
+        assert_eq!(pixels(&mut backend)?, (GREEN, RED));
+        assert_eq!(send!([["layout", null]], "swap_column_right").0, Success);
+        assert!(backend.present(&mut state)?);
+        assert_eq!(pixels(&mut backend)?, (RED, GREEN));
+        a.sync(&mut display, &mut state)?;
+        b.sync(&mut display, &mut state)?;
+        a.probe.trace.clear();
+        b.probe.trace.clear();
+        a.probe.selections.clear();
+
+        // togroup and toscreen honor lifted vs unlifted args and clear clipboard on empty focus.
+        assert_eq!(
+            send!([["window", null]], "togroup", ["b", "True"], {}, false).0,
+            Exception
+        );
+        assert!(!state.dirty);
+        assert_eq!(
+            send!([["window", null]], "togroup", ["b"], {}, true).0,
+            Success
+        );
+        a.sync(&mut display, &mut state)?;
+        b.sync(&mut display, &mut state)?;
+        assert_eq!(a.probe.trace, ["top:40x20:true", "cfg", "enter"]);
+        assert_eq!(b.probe.trace, ["top:16x16:false", "cfg", "leave"]);
+        assert_eq!(a.probe.selections, [true]);
+        assert!(backend.present(&mut state)?);
+        assert_eq!(pixels(&mut backend)?, (RED, RED));
+
+        a.probe.trace.clear();
+        b.probe.trace.clear();
+        a.probe.selections.clear();
+        assert_eq!(
+            send!([["group", "1"]], "toscreen", ["0"], {}, false).0,
+            Exception
+        );
+        assert_eq!(
+            send!([["group", "1"]], "toscreen", ["0", "False"], {}, true).0,
+            Exception
+        );
+        assert!(!state.dirty);
+        assert_eq!(
+            send!([["group", "1"]], "toscreen", [0, false], {}, false).0,
+            Success
+        );
+        assert_eq!(state.windows.is_visible(WindowId(1)), Some(false));
+        assert_eq!(state.windows.is_visible(WindowId(2)), Some(false));
+        let kb = state.seat.seat.get_keyboard().unwrap();
+        assert!(kb.current_focus().is_none());
+        a.sync(&mut display, &mut state)?;
+        assert_eq!(a.probe.trace, ["top:40x20:false", "cfg", "leave"]);
+        src_b.destroy();
+        b.sync(&mut display, &mut state)?;
+        a.sync(&mut display, &mut state)?;
+        assert!(
+            a.probe.selections.is_empty(),
+            "clipboard focus must clear on empty group"
+        );
+        assert!(backend.present(&mut state)?);
+        assert_eq!(pixels(&mut backend)?, (BACKGROUND_ARGB, BACKGROUND_ARGB));
+        assert_eq!(send!([["window", null]], "info").0, CommandError);
+
+        let kw_res = send!([["group", "b"]], "toscreen", [], {"screen": 0, "toggle": false}, false);
+        assert_eq!(kw_res.0, Success);
+        b.sync(&mut display, &mut state)?;
+        assert_eq!(b.probe.trace, ["top:40x20:true", "cfg", "enter"]);
+        assert!(backend.present(&mut state)?);
+        assert_eq!(pixels(&mut backend)?, (GREEN, GREEN));
+
+        // Lifted integer group name moves an off-screen window and switches to group "1".
+        let moved = send!([["window", 1]], "togroup", [1, "True", "False"], {}, true);
+        assert_eq!(moved.0, Success);
+        assert_eq!(
+            state.core.active_group().map(|g| g.name.as_str()),
+            Some("1")
+        );
+        assert_eq!(state.core.focus(), Some(WindowId(1)));
+        assert_eq!(send!([["group", "b"]], "toscreen").0, Success);
+        a.sync(&mut display, &mut state)?;
+        b.sync(&mut display, &mut state)?;
+        let _ = backend.present(&mut state)?;
+        a.probe.trace.clear();
+        b.probe.trace.clear();
+
+        // restart, eval, invalid selectors, and bad args leave Core and both clients untouched.
+        let before = serde_json::to_value(&state.core)?;
+        assert_eq!(
+            send!([], "restart"),
+            (
+                CommandError,
+                json!("Backend does not support restarting: wayland")
+            )
+        );
+        assert_eq!(serde_json::to_value(&state.core)?, before);
+        assert!(!state.dirty);
+        let failures = [
+            (json!([[], "eval", ["1+1"], {}, true]), CommandError),
+            (json!([[], "nope", [], {}, true]), CommandError),
+            (
+                json!([[["group", "missing"]], "info", [], {}, true]),
+                CommandError,
+            ),
+            (json!([[["layout", 9]], "info", [], {}, true]), CommandError),
+            (
+                json!([[["layout", -1]], "info", [], {}, true]),
+                CommandError,
+            ),
+            (json!([[["screen", 2]], "info", [], {}, true]), CommandError),
+            (
+                json!([[["screen", 0], ["group", "a"]], "info", [], {}, true]),
+                CommandError,
+            ),
+            (json!([[["window", 0]], "info", [], {}, true]), CommandError),
+            (
+                json!([[["window", 99]], "info", [], {}, true]),
+                CommandError,
+            ),
+            (
+                json!([[["bar", "top"]], "info", [], {}, true]),
+                CommandError,
+            ),
+            (
+                json!([[["group", "b"]], "toscreen", [], {"bogus": true}, true]),
+                Exception,
+            ),
+            (
+                json!([[["group", "b"]], "toscreen", [0], {"screen": 0}, false]),
+                Exception,
+            ),
+            (json!([[], "items", [], {}, true]), Exception),
+            (
+                json!([[["window", null]], "togroup", ["a", "yes"], {}, true]),
+                Exception,
+            ),
+        ];
+        for (bad, want) in failures {
+            let label = bad.to_string();
+            let (got, msg) = pump_rpc(&path, bad, &mut events, &mut ipc, &mut display, &mut state)?;
+            assert_eq!(got, want, "{label}: {msg}");
+            assert!(msg.is_string(), "{label}: {msg}");
+            assert_eq!(serde_json::to_value(&state.core)?, before, "{label}");
+            assert!(!state.dirty, "{label}");
+        }
+        a.sync(&mut display, &mut state)?;
+        b.sync(&mut display, &mut state)?;
+        assert!(a.probe.trace.is_empty() && b.probe.trace.is_empty());
+        assert_eq!(state.windows.len(), 2);
+        assert_eq!(pixels(&mut backend)?, (GREEN, GREEN));
         Ok(())
     }
 }
