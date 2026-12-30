@@ -92,3 +92,22 @@ def test_mismatched_child_cmdline_is_rejected_without_killing(monkeypatch):
             if leaked is not None and leaked.poll() is None:
                 leaked.terminate()
                 leaked.wait(timeout=4)
+
+
+def test_check_globals_enforces_required_versions_and_keyboard():
+    sample = "\n".join(
+        [
+            f"interface: '{name}',   version:  {ver}, name:  {idx}"
+            for idx, (name, ver) in enumerate(SESSION["REQUIRED_GLOBALS"].items(), 1)
+        ]
+        + ["\tcapabilities: keyboard"]
+    )
+    assert SESSION["check_globals"](sample) == SESSION["REQUIRED_GLOBALS"]
+    with pytest.raises(RuntimeError, match="wl_seat version 4 < 5"):
+        SESSION["check_globals"](sample.replace("version:  5", "version: 4"))
+    with pytest.raises(RuntimeError, match="expected one wl_shm"):
+        SESSION["check_globals"](sample.replace("'wl_shm'", "'wl_other'"))
+    with pytest.raises(RuntimeError, match="expected one wl_shm"):
+        SESSION["check_globals"](sample + "\ninterface: 'wl_shm', version: 2, name: 9")
+    with pytest.raises(RuntimeError):
+        SESSION["check_globals"](sample.replace("keyboard", "pointer"))

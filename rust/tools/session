@@ -15,6 +15,16 @@ from pathlib import Path
 from build_cli import build_cli
 
 ROOT = Path(__file__).resolve().parent.parent
+# Minimum global versions required by foot; xdg_wm_base lands in S10.
+REQUIRED_GLOBALS = {
+    "wl_compositor": 4,
+    "wl_subcompositor": 1,
+    "wl_shm": 1,
+    "wl_seat": 5,
+    "wl_output": 2,
+    "wl_data_device_manager": 3,
+}
+INTERFACE_RE = re.compile(r"^interface: '([^']+)',\s*version:\s*(\d+),", re.MULTILINE)
 
 
 def require(ok, message):
@@ -76,14 +86,34 @@ def inspect(env, name):
     require(f"name: {name}" in {line.strip() for line in text.splitlines()}, text)
     require("flags: current" in text and "scale: 1," in text, text)
     print(f"{name}: wl_output 800x600, current")
+    return text
 
 
-def registry(directory, binary):
+def check_globals(text):
+    seen = {}
+    for iface, version in INTERFACE_RE.findall(text):
+        seen.setdefault(iface, []).append(int(version))
+    versions = {}
+    for iface, minimum in REQUIRED_GLOBALS.items():
+        found = seen.get(iface, [])
+        require(len(found) == 1, f"expected one {iface}, got {found}")
+        require(found[0] >= minimum, f"{iface} version {found[0]} < {minimum}")
+        versions[iface] = found[0]
+    require(re.search(r"^\s*capabilities: keyboard\s*$", text, re.MULTILINE), text)
+    return versions
+
+
+def private_env(directory):
     cache = directory / "c"
     cache.mkdir(mode=0o700)
     env = dict(os.environ, XDG_RUNTIME_DIR=str(directory), XDG_CACHE_HOME=str(cache))
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
         env.pop(key, None)
+    return cache, env
+
+
+def registry(directory, binary):
+    cache, env = private_env(directory)
     with server(env, binary) as (first, path, process):
         with server(env, binary) as (second, _, _):
             require(first != second, "servers shared a display")
@@ -106,6 +136,20 @@ def registry(directory, binary):
     print("Concurrent servers, early disconnect, idle and cleanup passed")
 
 
+def globals_check(directory, binary):
+    cache, env = private_env(directory)
+    with server(env, binary) as (name, path, _):
+        versions = check_globals(inspect(env, name))
+        with socket.socket(socket.AF_UNIX) as early:
+            early.settimeout(2)
+            early.connect(str(path))
+            early.sendall(b"\x01\x00\x00\x00")
+        require(check_globals(inspect(env, name)) == versions, "globals changed across clients")
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    summary = ", ".join(f"{k}={v}" for k, v in versions.items())
+    print(f"Terminal globals passed ({summary})")
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
@@ -113,12 +157,13 @@ def selectors_readable(stream, timeout):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["headless", "registry"]:
-        sys.exit("usage: session headless registry")
+    cases = {"registry": registry, "globals": globals_check}
+    if len(sys.argv) != 3 or sys.argv[1] != "headless" or sys.argv[2] not in cases:
+        sys.exit("usage: session headless registry|globals")
     binary = build_cli()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)
     signal.alarm(60)
     # Keep the runtime directory short so Unix sockets fit sun_path.
     with tempfile.TemporaryDirectory(prefix="qrs-") as work:
-        registry(Path(work), binary)
+        cases[sys.argv[2]](Path(work), binary)
