@@ -244,6 +244,49 @@ fn private_binding_occupied_rejection_and_drop() -> io::Result<()> {
 }
 
 #[test]
+fn ipc_dir_permission_error_messages() -> io::Result<()> {
+    let tmp = TempDir::new()?;
+    let denied_msg = |dir: &Path| -> io::Result<String> {
+        match IpcServer::bind(dir.join("s"), ServerConfig::default()) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(e.to_string()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::other(format!("accepted {}", dir.display()))),
+        }
+    };
+
+    let open = tmp.0.join("open-755");
+    DirBuilder::new().mode(0o755).create(&open)?;
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755))?;
+    let msg = denied_msg(&open)?;
+    let open_str = open.display().to_string();
+    assert!(msg.contains(&open_str) && msg.contains("0755"), "{msg}");
+    assert!(msg.contains(&format!("chmod 700 {open_str}")), "{msg}");
+
+    let spaced = tmp.0.join("with space");
+    DirBuilder::new().mode(0o755).create(&spaced)?;
+    fs::set_permissions(&spaced, fs::Permissions::from_mode(0o755))?;
+    let msg = denied_msg(&spaced)?;
+    assert!(msg.contains("0755"), "{msg}");
+    assert!(
+        msg.contains(&format!("chmod 700 '{}'", spaced.display())),
+        "{msg}"
+    );
+
+    let target = tmp.qtile_dir();
+    DirBuilder::new().mode(0o700).create(&target)?;
+    let link = tmp.0.join("link-dir");
+    symlink(&target, &link)?;
+    let file = tmp.0.join("reg-file");
+    fs::write(&file, b"")?;
+    for bad in [&link, &file] {
+        let msg = denied_msg(bad)?;
+        assert!(msg.contains(&bad.display().to_string()), "{msg}");
+        assert!(!msg.contains("chmod 700"), "{msg}");
+    }
+    Ok(())
+}
+
+#[test]
 fn stalled_writer_does_not_block_round_trip() -> io::Result<()> {
     let tmp = TempDir::new()?;
     let path = tmp.qtile_dir().join("qtilesocket.test");
