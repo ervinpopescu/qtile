@@ -43,6 +43,7 @@ pub enum Effect {
     Place(WindowId, Placement),
     Raise(WindowId),
     Focus(Option<WindowId>),
+    ReloadConfig,
 }
 
 #[derive(Serialize)]
@@ -837,6 +838,9 @@ mod tests {
                             prop_assert_eq!(core.layout_index(), 2);
                         }
                         Effect::Focus(id) => focused = id,
+                        Effect::ReloadConfig => {
+                            return Err(TestCaseError::fail("unexpected reload effect"));
+                        }
                     }
                 }
                 let mut members = BTreeSet::new();

@@ -177,6 +177,11 @@ impl<A> KeyMatcher<A> {
         self.bindings = next;
     }
 
+    /// Swap in prebuilt bindings while keeping consumed release tracking for held keys.
+    pub fn replace_from(&mut self, next: Self) {
+        self.bindings = next.bindings;
+    }
+
     /// Decide whether to forward or consume a key press or repeat event.
     pub fn on_press(
         &mut self,
@@ -321,6 +326,10 @@ mod tests {
         assert!(m.on_release(36));
         assert_eq!(m.on_press(36, s, "Return", false), Forward);
         assert_eq!(m.on_press(65, s, "space", false), Consume(vec![&"a", &"b"]));
+        m.replace_from(matcher([(s, "n", vec!["next"])]));
+        assert!(m.on_release(65));
+        assert_eq!(m.on_press(65, s, "space", false), Forward);
+        assert_eq!(m.on_press(57, s, "n", false), Consume(vec![&"next"]));
     }
 
     #[test]

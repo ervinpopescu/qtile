@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 use qtile_core::command::{self, ObjectKind, Target, Value as JsonValue};
 pub use qtile_core::keys::Modifier;
@@ -34,15 +38,41 @@ pub enum KeyAction {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceLocation {
+    pub(crate) file: Option<Arc<str>>,
+    pub(crate) line: usize,
+}
+
+impl SourceLocation {
+    pub(crate) fn format(&self, message: &str, fallback: Option<&Path>) -> String {
+        match (self.file.as_deref(), fallback) {
+            (Some(file), _) => format!("{file}: line {}: {message}", self.line),
+            (None, Some(path)) => format!("{}: line {}: {message}", path.display(), self.line),
+            (None, None) => format!("line {}: {message}", self.line),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyBinding {
     pub modifiers: Vec<Modifier>,
     pub key: String,
     pub desc: Option<String>,
     pub actions: Vec<KeyAction>,
+    pub(crate) source: Option<SourceLocation>,
 }
 
 impl KeyBinding {
+    /// Prefix `message` with this binding's recorded file and line, or `fallback_path`.
+    pub fn format_error(&self, message: &str, fallback_path: Option<&Path>) -> String {
+        match (&self.source, fallback_path) {
+            (Some(loc), fallback) => loc.format(message, fallback),
+            (None, Some(path)) => format!("{}: {message}", path.display()),
+            (None, None) => message.to_owned(),
+        }
+    }
+
     /// Convert a validated binding into the portable runtime representation.
     pub fn build(&self) -> Result<(KeyCombo, Vec<RuntimeAction>), String> {
         let combo = KeyCombo::new(
@@ -482,10 +512,6 @@ fn validate_command(
         Target::Screen(_) => ObjectKind::Screen,
     };
     let json_args = to_json_args(args)?;
-    // shortcut: allow zero-arg root.reload_config until S17 adds it to qtile_core::command
-    if kind == ObjectKind::Root && name == "reload_config" && json_args.is_empty() {
-        return Ok((target.to_owned(), name.to_owned()));
-    }
     if kind == ObjectKind::Layout {
         if when_layouts.is_empty() {
             command::validate_command_call(kind, name, &json_args, Some(configured_layouts))?;
@@ -525,8 +551,9 @@ pub(crate) fn build_key(
     groups: &BTreeSet<String>,
     seen_binds: &mut BTreeSet<(Vec<Modifier>, String)>,
     budget: &mut usize,
-    at: impl Fn(usize, &str) -> String,
+    loc: impl Fn(usize) -> SourceLocation,
 ) -> Result<KeyBinding, String> {
+    let at = |offset, msg: &str| loc(offset).format(msg, None);
     let bind_offset = input.bind.span().start;
     let bind_str =
         expand_vars(vars, input.bind.get_ref(), budget).map_err(|e| at(bind_offset, &e))?;
@@ -641,5 +668,6 @@ pub(crate) fn build_key(
         key,
         desc,
         actions,
+        source: Some(loc(bind_offset)),
     })
 }

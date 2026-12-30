@@ -2734,8 +2734,8 @@
     },
     "command:root.reload_config": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/core/manager.py:329"
     },
     "command:root.remove_rule": {

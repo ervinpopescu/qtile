@@ -368,6 +368,7 @@ impl Windows {
                             .then(|| entry.toplevel.wl_surface().clone())
                     }));
                 }
+                Effect::ReloadConfig => {}
             }
         }
         // Coalesce Show/Place and Focus into one configure per changed toplevel.

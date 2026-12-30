@@ -69,7 +69,7 @@ impl SeatGlobals {
     ) -> Result<Self, Box<dyn Error>> {
         let mut state = SeatState::new();
         let mut seat = state.new_wl_seat(display, SEAT_NAME);
-        // shortcut: default XKB keymap and repeat only, wire keymap config in S17.
+        // shortcut: default XKB keymap and repeat only (no keymap field in qtile-config yet), wire wl_input_rules in phase 2 input parity.
         seat.add_keyboard(xkb, REPEAT_DELAY_MS, REPEAT_RATE_HZ)
             .map_err(|err| format!("failed to load XKB keymap: {err}"))?;
         display.create_global::<State, WlDataDeviceManager, _>(3, ());
@@ -343,11 +343,14 @@ fn run_actions(state: &mut State, actions: Vec<KeyAction>) {
         match action {
             KeyAction::Command {
                 target, name, args, ..
-            } => {
-                if let Err(err) = state.dispatch_command(&target, &name, &args, &kwargs, false) {
-                    eprintln!("qtile: key command {name}: {err}");
+            } => match state.dispatch_command(&target, &name, &args, &kwargs, false) {
+                Ok((_, reload)) => {
+                    if reload && let Err(err) = state.request_reload() {
+                        state.log_reload_error(&err);
+                    }
                 }
-            }
+                Err(err) => eprintln!("qtile: key command {name}: {err}"),
+            },
             KeyAction::Spawn { argv, .. } => {
                 display::reap_children(state);
                 if let Err(err) = state.spawner.spawn(&argv) {

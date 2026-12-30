@@ -3,7 +3,7 @@
 mod keys;
 pub use keys::{KeyAction, KeyBinding, Modifier};
 
-use keys::KeyInput;
+use keys::{KeyInput, SourceLocation};
 use qtile_core::OutputSize;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,6 +13,7 @@ use std::{
     io::Read,
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use toml::{
     Spanned,
@@ -22,6 +23,8 @@ use toml::{
 const MAX_BYTES: usize = 1 << 20;
 const MAX_INCLUDE_DEPTH: usize = 8;
 const MAX_INCLUDE_FILES: usize = 64;
+/// Upper bound on `groups.len() * layouts.len()` to prevent quadratic allocation.
+pub const MAX_LAYOUT_INSTANCES: usize = 65_536;
 const FUTURE_FIELDS: [&str; 6] = ["chord", "rule", "idle_timer", "on", "widget", "general"];
 
 #[derive(Debug)]
@@ -46,12 +49,58 @@ impl Config {
             Layout::Max(Max::default()),
             Layout::Columns(Columns::default()),
         ];
+        // shortcut: minimal fallback with only Ctrl+Alt+r reload, align with default_config.py in phase 2.
+        let keys = vec![KeyBinding {
+            modifiers: vec![Modifier::Control, Modifier::Mod1],
+            key: "r".into(),
+            desc: Some("Reload config".into()),
+            actions: vec![KeyAction::Command {
+                target: "root".into(),
+                name: "reload_config".into(),
+                args: Vec::new(),
+                when_layouts: Vec::new(),
+            }],
+            source: None,
+        }];
         Self {
             groups,
             layouts,
             screens: vec![fallback_screen],
-            keys: Vec::new(),
+            keys,
         }
+    }
+
+    /// Validate portable session rules shared by `check`, `start`, and `reload`.
+    ///
+    /// [`parse`] and [`parse_file`] already check the portable keysym subset and
+    /// normalize its aliases without Smithay or `libxkbcommon`. Linux Wayland
+    /// builds also verify keysyms against `libxkbcommon` in `qtile-wayland`.
+    pub fn validate_session(&self) -> Result<OutputSize, String> {
+        let [screen] = self.screens.as_slice() else {
+            return Err("expected one configured screen".into());
+        };
+        if self.layouts.is_empty() {
+            return Err("missing or empty layout".into());
+        }
+        if self.groups.is_empty() {
+            return Err("missing or empty group".into());
+        }
+        if self.groups.len().saturating_mul(self.layouts.len()) > MAX_LAYOUT_INSTANCES {
+            return Err(format!(
+                "total group layout instances exceed {MAX_LAYOUT_INSTANCES}"
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for g in &self.groups {
+            let trimmed = g.name.trim();
+            if trimmed.is_empty() || !names.insert(trimmed) {
+                return Err("empty or duplicate group.name".into());
+            }
+            if self.layouts.get(g.layout_index).is_none() {
+                return Err(format!("group `{}` layout_index out of range", g.name));
+            }
+        }
+        Ok(*screen)
     }
 }
 
@@ -175,8 +224,31 @@ struct Screen {
 }
 
 struct Source {
-    label: Option<String>,
+    label: Option<Arc<str>>,
     text: String,
+    newlines: Vec<usize>,
+}
+
+impl Source {
+    fn new(label: Option<Arc<str>>, text: String) -> Self {
+        let newlines = text
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, b)| (b == b'\n').then_some(i))
+            .collect();
+        Self {
+            label,
+            text,
+            newlines,
+        }
+    }
+
+    fn location(&self, offset: usize) -> SourceLocation {
+        SourceLocation {
+            file: self.label.clone(),
+            line: 1 + self.newlines.partition_point(|&i| i < offset),
+        }
+    }
 }
 
 fn format_at(label: Option<&str>, text: &str, offset: usize, message: &str) -> String {
@@ -356,10 +428,7 @@ fn load_files(
         })?;
     }
     stack.pop();
-    out.push(Source {
-        label: Some(label),
-        text,
-    });
+    out.push(Source::new(Some(Arc::from(label)), text));
     Ok(())
 }
 
@@ -389,10 +458,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "line 1: total config size exceeds {MAX_BYTES} bytes"
         ));
     }
-    let sources = [Source {
-        label: None,
-        text: text.to_owned(),
-    }];
+    let sources = [Source::new(None, text.to_owned())];
     parse_sources(&sources, false)
 }
 
@@ -530,6 +596,11 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
     if raw_groups.is_empty() {
         return Err(root_err("missing or empty group"));
     }
+    if raw_groups.len().saturating_mul(raw_layouts.len()) > MAX_LAYOUT_INSTANCES {
+        return Err(root_err(&format!(
+            "total group layout instances exceed {MAX_LAYOUT_INSTANCES}"
+        )));
+    }
     let mut expand_budget = MAX_BYTES;
     let mut layouts = Vec::with_capacity(raw_layouts.len());
     for (src, span, kind_offset, kind_raw, lfields) in raw_layouts {
@@ -549,8 +620,10 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
     for (src, group) in raw_groups {
         let at = |offset, msg: &str| format_at(src.label.as_deref(), &src.text, offset, msg);
         let name = keys::expand_vars(&vars, group.name.get_ref(), &mut expand_budget)
-            .map_err(|e| at(group.name.span().start, &e))?;
-        if name.trim().is_empty() || !names.insert(name.clone()) {
+            .map_err(|e| at(group.name.span().start, &e))?
+            .trim()
+            .to_owned();
+        if name.is_empty() || !names.insert(name.clone()) {
             return Err(at(group.name.span().start, "empty or duplicate group.name"));
         }
         if let Some(i) = &group.layout_index
@@ -573,7 +646,6 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
     let mut seen_binds = BTreeSet::new();
     let mut keys = Vec::with_capacity(raw_keys.len());
     for (src, input) in raw_keys {
-        let at = |offset, msg: &str| format_at(src.label.as_deref(), &src.text, offset, msg);
         keys.push(keys::build_key(
             input,
             &vars,
@@ -581,7 +653,7 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
             &names,
             &mut seen_binds,
             &mut expand_budget,
-            at,
+            |offset| src.location(offset),
         )?);
     }
     Ok(Config {
@@ -1135,8 +1207,32 @@ mod tests {
             [Layout::Max(_), Layout::Columns(_)]
         ));
         assert_eq!(cfg.screens, [screen]);
-        assert!(cfg.keys.is_empty());
+        assert_eq!(cfg.keys.len(), 1);
+        assert_eq!(cfg.keys[0].modifiers, [Modifier::Control, Modifier::Mod1]);
+        assert_eq!(cfg.keys[0].key, "r");
+        assert!(cfg.keys[0].build().is_ok());
         let msg = err.unwrap();
         assert!(msg.contains("bad.toml") && msg.contains("line 2"), "{msg}");
+
+        // Group names trim to match Core::with_groups and Core::reload_groups.
+        assert!(
+            parse("group=[{name='a'},{name=' a '}]\nlayout=[{type='max'}]\n")
+                .unwrap_err()
+                .contains("duplicate group.name")
+        );
+        assert!(
+            parse(
+                "group=[{name=' a '}]\nlayout=[{type='max'}]\n\
+                [[key]]\nbind='mod4+1'\nrun=[{cmd='group[ a ].toscreen'}]\n"
+            )
+            .unwrap_err()
+            .contains("unknown group")
+        );
+        let trimmed = parse(
+            "group=[{name=' a '}]\nlayout=[{type='max'}]\n\
+            [[key]]\nbind='mod4+1'\nrun=[{cmd='group[a].toscreen'}]\n",
+        )
+        .unwrap();
+        assert_eq!(trimmed.groups[0].name, "a");
     }
 }

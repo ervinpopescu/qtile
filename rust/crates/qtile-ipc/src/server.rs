@@ -197,6 +197,7 @@ pub struct PeerId(pub u64);
 pub enum PeerInterest {
     Read,
     Write,
+    Wait,
     Closed,
 }
 
@@ -204,6 +205,7 @@ pub enum PeerInterest {
 pub enum RequestAction {
     Reply(Reply),
     Subscribe(SubscribeRequest),
+    Defer,
 }
 
 /// Result of servicing one peer when `subscribe` handoff is enabled.
@@ -216,6 +218,7 @@ pub enum PeerOutcome {
 enum PeerState {
     Reading(Vec<u8>),
     PendingDecode(Vec<u8>),
+    Waiting,
     Writing { buf: Vec<u8>, pos: usize },
 }
 
@@ -373,6 +376,7 @@ impl IpcServer {
     pub fn peer_interest(&self, id: PeerId) -> PeerInterest {
         match self.peers.get(&id).map(|p| &p.state) {
             Some(PeerState::Reading(_) | PeerState::PendingDecode(_)) => PeerInterest::Read,
+            Some(PeerState::Waiting) => PeerInterest::Wait,
             Some(PeerState::Writing { .. }) => PeerInterest::Write,
             None => PeerInterest::Closed,
         }
@@ -479,7 +483,8 @@ impl IpcServer {
         }
     }
 
-    /// Perform bounded non-blocking I/O for one peer, allowing `subscribe` stream handoff on EOF.
+    /// Perform bounded non-blocking I/O for one peer, allowing deferred replies
+    /// and `subscribe` stream handoff on EOF.
     pub fn service_peer_with(
         &mut self,
         id: PeerId,
@@ -490,7 +495,8 @@ impl IpcServer {
         self.service_peer_budgeted_with(id, now, &mut budget, handle)
     }
 
-    /// Like [`Self::service_peer_budgeted`], allowing `subscribe` stream handoff on EOF.
+    /// Like [`Self::service_peer_budgeted`], allowing deferred replies and
+    /// `subscribe` stream handoff on EOF.
     pub fn service_peer_budgeted_with(
         &mut self,
         id: PeerId,
@@ -572,9 +578,46 @@ impl IpcServer {
                         None => PeerOutcome::Interest(PeerInterest::Closed),
                     };
                 }
+                RequestAction::Defer => {
+                    peer.state = PeerState::Waiting;
+                    return PeerOutcome::Interest(PeerInterest::Wait);
+                }
             }
         }
 
+        if matches!(peer.state, PeerState::Waiting) {
+            return PeerOutcome::Interest(PeerInterest::Wait);
+        }
+        PeerOutcome::Interest(self.flush_peer(id, now, budget))
+    }
+
+    /// Supply the reply for a deferred peer and flush up to one tick of output.
+    pub fn complete_peer(&mut self, id: PeerId, reply: &Reply, now: Instant) -> PeerInterest {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return PeerInterest::Closed;
+        };
+        if !matches!(peer.state, PeerState::Waiting) {
+            return self.peer_interest(id);
+        }
+        peer.state = PeerState::Writing {
+            buf: encode_reply(reply),
+            pos: 0,
+        };
+        peer.last_activity = now;
+        let mut budget = self.config.max_io_bytes_per_tick;
+        self.flush_peer(id, now, &mut budget)
+    }
+
+    /// Drop a tracked peer immediately, returning whether it was present.
+    pub fn close_peer(&mut self, id: PeerId) -> bool {
+        self.peers.remove(&id).is_some()
+    }
+
+    fn flush_peer(&mut self, id: PeerId, now: Instant, budget: &mut usize) -> PeerInterest {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return PeerInterest::Closed;
+        };
+        let mut close_peer = false;
         if let PeerState::Writing { buf, pos } = &mut peer.state {
             let flags = SendFlags::DONTWAIT;
             #[cfg(target_os = "linux")]
@@ -611,9 +654,9 @@ impl IpcServer {
 
         if close_peer {
             self.peers.remove(&id);
-            PeerOutcome::Interest(PeerInterest::Closed)
+            PeerInterest::Closed
         } else {
-            PeerOutcome::Interest(PeerInterest::Write)
+            PeerInterest::Write
         }
     }
 

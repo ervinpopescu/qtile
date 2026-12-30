@@ -778,3 +778,54 @@ def test_build_cli_passes_optional_features(monkeypatch):
     monkeypatch.setattr(subprocess, "check_output", fake_output)
     build_cli.build_cli(features=("test-input",))
     assert seen[0][-2:] == ["--features", "test-input"]
+
+
+def test_check_reload_error_and_write_atomic(monkeypatch, tmp_path):
+    import subprocess
+
+    target = tmp_path / "keys.toml"
+    detail = f"{target}: line 6: unknown variable `$missing`"
+    srv = (
+        "qtile: invalid config, using safe defaults: cfg.toml: TOML parse error at line 6\n"
+        f"qtile: reload error: {detail}\n"
+    )
+    cmd = ["qtile-rs", "cmd-obj", "-o", "root", "-f", "reload_config"]
+    check = SESSION["check_reload_error"]
+    ok = subprocess.CompletedProcess(cmd, 1, "", f"{detail}\n")
+    assert check(ok, target, srv) == detail
+    for res, log, pattern in [
+        (subprocess.CompletedProcess(cmd, 0, "", f"{detail}\n"), srv, "exit 1"),
+        (subprocess.CompletedProcess(cmd, 1, "null\n", f"{detail}\n"), srv, "unexpected.*stdout"),
+        (
+            subprocess.CompletedProcess(cmd, 1, "", f"{target}: line 2: bad\n"),
+            srv,
+            "broken reload diagnostic",
+        ),
+        (ok, "qtile: reload error: other\n", "server log missing reload error"),
+    ]:
+        with pytest.raises(RuntimeError, match=pattern):
+            check(res, target, log)
+
+    SESSION["write_atomic"](target, "first\n")
+    SESSION["write_atomic"](target, "second\n")
+    assert target.read_text() == "second\n"
+    assert list(tmp_path.iterdir()) == [target]
+
+    assert SESSION["server_tail"](None) == ""
+    log_path = tmp_path / "srv.log"
+    with log_path.open("a+b") as handle:
+        assert SESSION["server_tail"](handle) == ""
+        handle.write(b"qtile: boom\n")
+        handle.flush()
+        assert SESSION["server_tail"](handle) == "\nserver stderr:\nqtile: boom"
+        wrap = SESSION["run_reload_with_tail"]
+
+        def fail(msg):
+            raise RuntimeError(msg)
+
+        monkeypatch.setitem(wrap.__globals__, "run_reload_flow", fail)
+        with pytest.raises(RuntimeError, match=r"oops\nserver stderr:\nqtile: boom$"):
+            wrap(handle, "oops")
+        with pytest.raises(RuntimeError) as dup:
+            wrap(handle, "already\nqtile: boom")
+        assert str(dup.value) == "already\nqtile: boom"

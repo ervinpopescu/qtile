@@ -242,3 +242,158 @@ fn bad_keymap_exits_cleanly_without_readiness_or_leaked_socket() -> io::Result<(
     );
     Ok(())
 }
+
+#[test]
+fn invalid_config_starts_with_safe_defaults_and_logs_diagnostic() -> io::Result<()> {
+    let runtime = private_tempdir()?;
+    let cache = private_tempdir()?;
+    let cfg_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let missing = cfg_dir.path().join("missing.toml");
+    let syntax = cfg_dir.path().join("syntax.toml");
+    fs::write(&syntax, "group=[{name='a'}]\nlayout=[\n")?;
+    let inc_keys = cfg_dir.path().join("broken_keys.toml");
+    fs::write(
+        &inc_keys,
+        "[[key]]\nbind = '$missing+h'\nrun = [{ cmd = 'root.next_layout' }]\n",
+    )?;
+    let broken_inc = cfg_dir.path().join("broken_inc.toml");
+    fs::write(
+        &broken_inc,
+        "include=['broken_keys.toml']\nscreen=[{width=800,height=600}]\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n",
+    )?;
+    let bad_mod = cfg_dir.path().join("bad_mod.toml");
+    fs::write(
+        &bad_mod,
+        "screen=[{width=800,height=600}]\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n[[key]]\nbind='bogus+h'\nrun=[{cmd='root.next_layout'}]\n",
+    )?;
+    let bad_sym = cfg_dir.path().join("bad_sym.toml");
+    fs::write(
+        &bad_sym,
+        "screen=[{width=800,height=600}]\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n[[key]]\nbind='mod4+NotARealKey'\nrun=[{cmd='root.next_layout'}]\n",
+    )?;
+    let no_screen = cfg_dir.path().join("no_screen.toml");
+    fs::write(&no_screen, "group=[{name='a'}]\nlayout=[{type='max'}]\n")?;
+    let huge_sym = cfg_dir.path().join("huge_sym.toml");
+    fs::write(
+        &huge_sym,
+        format!(
+            "screen=[{{width=800,height=600}}]\ngroup=[{{name='a'}}]\nlayout=[{{type='max'}}]\n[[key]]\nbind='mod4+{}'\nrun=[{{cmd='root.next_layout'}}]\n",
+            "x".repeat(200_000)
+        ),
+    )?;
+
+    let cases: [(&std::path::Path, &[&str]); 7] = [
+        (&missing, &["missing.toml"]),
+        (&syntax, &["syntax.toml", "line 2"]),
+        (&broken_inc, &["broken_keys.toml", "line 2", "$missing"]),
+        (&bad_mod, &["bad_mod.toml", "line 5", "bogus"]),
+        (
+            &bad_sym,
+            &["bad_sym.toml", "line 5", "unknown key name", "NotARealKey"],
+        ),
+        (
+            &no_screen,
+            &["no_screen.toml", "expected one configured screen"],
+        ),
+        (
+            &huge_sym,
+            &["huge_sym.toml", "line 5", "unknown key name", "...\n"],
+        ),
+    ];
+    let deadline = Duration::from_secs(5);
+    for (path, needles) in cases {
+        let check = Command::new(env!("CARGO_BIN_EXE_qtile-rs"))
+            .args(["check", "--config"])
+            .arg(path)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()?;
+        assert_eq!(check.status.code(), Some(2), "{}", path.display());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_qtile-rs"))
+            .args(["start", "--backend", "headless", "--config"])
+            .arg(path)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_CACHE_HOME", cache.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("WAYLAND_DEBUG")
+            .env_remove("QTILE_TEST_INPUT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("missing child stdout"));
+        };
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = tx.send(BufReader::new(stdout).read_line(&mut line).map(|_| line));
+        });
+        let ready = match rx.recv_timeout(deadline) {
+            Ok(Ok(line)) => line,
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(match other {
+                    Ok(Err(err)) => err,
+                    _ => io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out starting {}", path.display()),
+                    ),
+                });
+            }
+        };
+        let _ = reader.join();
+        let pid = child.id().to_string();
+        if ready.trim() == "qtile-1" {
+            let _ = Command::new("kill").args(["-TERM", &pid]).status();
+        } else {
+            let _ = child.kill();
+        }
+        let stop = Instant::now();
+        while child.try_wait()?.is_none() && stop.elapsed() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if child.try_wait()?.is_none() {
+            let _ = child.kill();
+        }
+        let out = child.wait_with_output()?;
+        assert!(
+            out.stderr.len() <= 4096,
+            "{}: stderr {} bytes exceeds 4 KiB",
+            path.display(),
+            out.stderr.len()
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(ready.trim(), "qtile-1", "{}: {stderr}", path.display());
+        assert!(out.status.success(), "{}: {stderr}", path.display());
+        assert!(
+            stderr.contains("qtile: invalid config, using safe defaults:"),
+            "{}: {stderr}",
+            path.display()
+        );
+        for needle in needles {
+            assert!(
+                stderr.contains(needle),
+                "{} missing {needle:?}: {stderr}",
+                path.display()
+            );
+        }
+        assert!(
+            fs::read_dir(runtime.path())?.next().is_none(),
+            "leaked socket or lock file for {}",
+            path.display()
+        );
+        let ipc_leftover = dir_entries(&cache.path().join("qtile"))?;
+        assert!(
+            ipc_leftover.is_empty(),
+            "leaked IPC socket or lock file for {}: {ipc_leftover:?}",
+            path.display()
+        );
+    }
+    Ok(())
+}

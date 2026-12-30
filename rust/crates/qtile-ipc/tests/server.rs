@@ -636,3 +636,90 @@ fn hands_off_subscribe_peer_only_after_half_close() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn defers_and_completes_peer_and_handles_disconnect_and_close() -> io::Result<()> {
+    // Keep the socket path short for macOS's 103-byte sun_path under long TMPDIRs.
+    let tmp = TempDir::new()?;
+    let path = tmp.qtile_dir().join("s");
+    let config = ServerConfig {
+        max_io_bytes_per_tick: 8,
+        ..ServerConfig::default()
+    };
+    let mut server = IpcServer::bind(path.clone(), config)?;
+    let now = Instant::now();
+    let send_req = || -> io::Result<UnixStream> {
+        let mut s = connect(&path)?;
+        s.write_all(REQ.as_bytes())?;
+        s.shutdown(Shutdown::Write)?;
+        Ok(s)
+    };
+    let drain_to_wait = |srv: &mut IpcServer, id| {
+        let deadline = Instant::now() + WAIT;
+        let mut interest = PeerInterest::Read;
+        while interest == PeerInterest::Read {
+            assert!(Instant::now() < deadline, "peer did not reach Wait");
+            interest = match srv.service_peer_with(id, now, &mut |_| RequestAction::Defer) {
+                PeerOutcome::Interest(next) => next,
+                PeerOutcome::Subscribe(_, _) => PeerInterest::Closed,
+            };
+        }
+        interest
+    };
+
+    let slow = send_req()?;
+    let fast = send_req()?;
+    let accepted = server.accept_pending(now)?;
+    let (Some(&p_slow), Some(&p_fast)) = (accepted.first(), accepted.get(1)) else {
+        return Err(io::Error::other("expected two peers"));
+    };
+    // Completing a peer that is still reading is a no-op.
+    let ok = Reply(Status::Success, json!(null));
+    assert_eq!(server.complete_peer(p_slow, &ok, now), PeerInterest::Read);
+    assert_eq!(drain_to_wait(&mut server, p_slow), PeerInterest::Wait);
+    assert_eq!(server.peer_interest(p_slow), PeerInterest::Wait);
+    assert_eq!(
+        server.service_peer(p_slow, now, &mut echo),
+        PeerInterest::Wait
+    );
+
+    // Another peer finishes normally while the deferred peer waits.
+    drain_peer(&mut server, p_fast, now, &mut echo);
+    let Reply(st, val) = read_reply(fast)?;
+    assert_eq!((st, val), (Status::Success, json!({"cmd": "status"})));
+
+    // Multi-tick deferred reply transitions Wait -> Write -> Closed.
+    let err = Reply(Status::CommandError, json!("keys.toml: line 2: bad key"));
+    assert_eq!(server.complete_peer(p_slow, &err, now), PeerInterest::Write);
+    assert_eq!(server.complete_peer(p_slow, &ok, now), PeerInterest::Write);
+    drain_peer(&mut server, p_slow, now, &mut echo);
+    let Reply(st, val) = read_reply(slow)?;
+    assert_eq!(
+        (st, val),
+        (Status::CommandError, json!("keys.toml: line 2: bad key"))
+    );
+
+    // Disconnected and explicitly closed deferred peers clean up without SIGPIPE.
+    let gone = send_req()?;
+    let closed = send_req()?;
+    let accepted = server.accept_pending(now)?;
+    let (Some(&p_gone), Some(&p_closed)) = (accepted.first(), accepted.get(1)) else {
+        return Err(io::Error::other("expected two peers"));
+    };
+    assert_eq!(drain_to_wait(&mut server, p_gone), PeerInterest::Wait);
+    assert_eq!(drain_to_wait(&mut server, p_closed), PeerInterest::Wait);
+    drop(gone);
+    assert_eq!(
+        server.complete_peer(p_gone, &err, now),
+        PeerInterest::Closed
+    );
+    assert!(server.close_peer(p_closed));
+    assert!(!server.close_peer(p_closed));
+    assert_eq!(
+        server.complete_peer(p_closed, &ok, now),
+        PeerInterest::Closed
+    );
+    assert_eq!(server.peer_count(), 0);
+    drop(closed);
+    Ok(())
+}

@@ -47,6 +47,7 @@ KEY_CTRL = 29
 KEY_H = 35
 KEY_SHIFT = 42
 KEY_B = 48
+KEY_N = 49
 KEY_ALT = 56
 KEY_SPACE = 57
 KEY_KPENTER = 96
@@ -68,6 +69,29 @@ TEXT_KEYS = {
     " ": KEY_SPACE,
 }
 TYPED_CMD = r"printf 'ready\n'"
+RELOAD_BAD_CONFIG = '[[group]]\nname = "a"\n\n[[layout]]\ntype = "columns"\nnum_colums = 3\n'
+RELOAD_MAIN_CONFIG = (
+    'include = ["keys.toml"]\n'
+    "[[screen]]\nwidth = 800\nheight = 600\n"
+    '[[group]]\nname = "a"\nlayout_index = 0\n'
+    '[[group]]\nname = "b"\n'
+    '[[layout]]\ntype = "max"\n'
+    '[[layout]]\ntype = "columns"\n'
+)
+RELOAD_KEYS_V1 = (
+    '[[key]]\nbind = "control+mod1+r"\nrun = [{ cmd = "root.reload_config" }]\n'
+    '[[key]]\nbind = "control+mod1+space"\nrun = [{ cmd = "root.next_layout" }]\n'
+    '[[key]]\nbind = "control+mod1+h"\n'
+    'run = [{ cmd = "layout.left", when.layout = ["columns"] }]\n'
+)
+RELOAD_KEYS_BROKEN = (
+    '[[key]]\nbind = "control+mod1+n"\nrun = [{ cmd = "root.next_layout" }]\n\n'
+    '[[key]]\nbind = "$missing+x"\nrun = [{ cmd = "root.prev_layout" }]\n'
+)
+RELOAD_KEYS_V2 = (
+    '[[key]]\nbind = "control+mod1+r"\nrun = [{ cmd = "root.reload_config" }]\n'
+    '[[key]]\nbind = "control+mod1+n"\nrun = [{ cmd = "root.next_layout" }]\n'
+)
 UNBLOCKED_SIG_MASK = sum(
     1 << (sig - 1) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)
 )
@@ -109,12 +133,14 @@ def stop_child(process, expected):
 
 
 @contextmanager
-def server(env, binary, stderr=None, backend="headless", stdin=None):
+def server(
+    env, binary, stderr=None, backend="headless", stdin=None, config="fixtures/slice.toml"
+):
     def check(ok, message):
         if not ok:
             raise RuntimeError(f"{message}{server_tail(stderr)}")
 
-    start = [binary, "start", "--backend", backend, "--config", "fixtures/slice.toml"]
+    start = [binary, "start", "--backend", backend, "--config", str(config)]
     expected = [os.fsencode(arg) for arg in start]
     timeout = 10 if backend == "nested" else 5
     process = subprocess.Popen(
@@ -1844,12 +1870,13 @@ def make_foot_wrapper(ctrl, real_foot, binary):
 def keys_env(base_env, bin_dir, cache):
     env = dict(
         base_env,
-        PATH=f"{bin_dir}:{base_env.get('PATH', '')}",
         XDG_CACHE_HOME=str(cache),
         XKB_DEFAULT_RULES="evdev",
         XKB_DEFAULT_MODEL="pc105",
         XKB_DEFAULT_LAYOUT="us",
     )
+    if bin_dir is not None:
+        env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
     for key in (
         "XKB_DEFAULT_VARIANT",
         "XKB_DEFAULT_OPTIONS",
@@ -2295,6 +2322,75 @@ def headless_keys(directory, binary):
     )
 
 
+def focus_nested_window(proc, srv_log, swaysock, parent_env):
+    def parent_focused():
+        tree = swaymsg(swaysock, parent_env, "-t", "get_tree")
+        if proc.pid not in tree_pids(tree):
+            return None
+        cid = tree_focused_node(tree, proc.pid)
+        if cid is None:
+            sway_cmd(swaysock, parent_env, f"[pid={proc.pid}] focus")
+            return None
+        seats = swaymsg(swaysock, parent_env, "-t", "get_seats")
+        if any(s.get("focus") == cid and (s.get("capabilities", 0) & 2) for s in seats):
+            return cid
+        return None
+
+    wait_until(proc, srv_log, 10, "nested window keyboard focus", parent_focused)
+    # Let winit finish its wl_seat.get_keyboard -> wl_keyboard.enter roundtrip.
+    time.sleep(0.2)
+
+
+@contextmanager
+def nested_keyboard_server(
+    parent_env,
+    parent_display,
+    swaysock,
+    isolated,
+    srv_env,
+    binary,
+    srv_log,
+    *,
+    config="fixtures/slice.toml",
+):
+    parent_sock = Path(parent_env["XDG_RUNTIME_DIR"]) / parent_display
+    # Create the virtual keyboard before starting qtile-rs so winit sees keyboard capability.
+    vk = VirtualKeyboard(parent_sock) if isolated else None
+    try:
+        with server(srv_env, binary, stderr=srv_log, backend="nested", config=config) as (
+            name,
+            path,
+            proc,
+        ):
+            require(
+                name != parent_display and path != parent_sock,
+                f"child display {name} matched parent {parent_display}",
+            )
+            send_key = None
+            if vk is not None:
+                focus_nested_window(proc, srv_log, swaysock, parent_env)
+                send_key = vk.key
+            yield name, proc, send_key
+            try:
+                if swaysock:
+                    sway_cmd(swaysock, parent_env, f"[pid={proc.pid}] kill")
+                    proc.wait(timeout=5)
+                else:
+                    proc.wait(timeout=25)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"nested display did not exit on close{server_tail(srv_log)}"
+                ) from exc
+            require(
+                proc.returncode == 0,
+                f"nested display exited {proc.returncode} on close{server_tail(srv_log)}",
+            )
+    finally:
+        if vk is not None:
+            vk.close()
+    check_parent_alive(parent_sock, parent_env, swaysock)
+
+
 def nested_keys(directory, binary):
     real_foot = shutil.which("foot")
     require(real_foot is not None, "missing foot executable")
@@ -2313,77 +2409,38 @@ def nested_keys(directory, binary):
     ):
         ctrl = Path(ctrl_dir)
         bin_dir = make_foot_wrapper(ctrl, real_foot, binary)
-        parent_sock = Path(parent_env["XDG_RUNTIME_DIR"]) / parent_display
-        # Create the virtual keyboard before starting qtile-rs so winit sees keyboard capability.
-        vk = VirtualKeyboard(parent_sock) if isolated else None
-        try:
-            srv_env = dict(keys_env(parent_env, bin_dir, cache), LISTEN_FDS="1")
-            with server(srv_env, binary, stderr=srv_log, backend="nested") as (name, path, proc):
-                require(
-                    name != parent_display and path != parent_sock,
-                    f"child display {name} matched parent {parent_display}",
+        srv_env = dict(keys_env(parent_env, bin_dir, cache), LISTEN_FDS="1")
+        with nested_keyboard_server(
+            parent_env, parent_display, swaysock, isolated, srv_env, binary, srv_log
+        ) as (name, proc, send_key):
+            ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+            ipc_env = nested_child_env(parent_env, cache, name)
+            if send_key is not None:
+                mode_note = (
+                    "SIMULATED: zwp_virtual_keyboard_v1 on isolated headless Sway, "
+                    "does not replace a physical keyboard check"
                 )
-                ipc_sock, ipc_lock = check_ipc_socket(cache, name)
-                ipc_env = nested_child_env(parent_env, cache, name)
-                if vk is not None:
-
-                    def parent_focused():
-                        tree = swaymsg(swaysock, parent_env, "-t", "get_tree")
-                        if proc.pid not in tree_pids(tree):
-                            return None
-                        cid = tree_focused_node(tree, proc.pid)
-                        if cid is None:
-                            sway_cmd(swaysock, parent_env, f"[pid={proc.pid}] focus")
-                            return None
-                        seats = swaymsg(swaysock, parent_env, "-t", "get_seats")
-                        if any(
-                            s.get("focus") == cid and (s.get("capabilities", 0) & 2)
-                            for s in seats
-                        ):
-                            return cid
-                        return None
-
-                    wait_until(proc, srv_log, 10, "nested window keyboard focus", parent_focused)
-                    # Let winit finish its wl_seat.get_keyboard -> wl_keyboard.enter roundtrip.
-                    time.sleep(0.2)
-                    send_key = vk.key
-                    mode_note = (
-                        "SIMULATED: zwp_virtual_keyboard_v1 on isolated headless Sway, "
-                        "does not replace a physical keyboard check"
-                    )
-                else:
-                    print(
-                        f"Focus 'Qtile ({name})' on {parent_display}: press Ctrl+Alt+Return twice, "
-                        f"type {TYPED_CMD} and Enter, then Ctrl+Alt+Space, Ctrl+Alt+h, "
-                        "Ctrl+Alt+Shift+b, Ctrl+Alt+b, and close the window.",
-                        flush=True,
-                    )
-                    send_key = None
-                    mode_note = "input=physical (live parent)"
-
-                ipc_ids, pids = run_keys_flow(
-                    binary,
-                    ipc_env,
-                    ctrl,
-                    real_foot,
-                    name,
-                    cache,
-                    proc,
-                    srv_log,
-                    send_key,
-                    swaysock=swaysock,
-                    parent_env=parent_env,
+            else:
+                print(
+                    f"Focus 'Qtile ({name})' on {parent_display}: press Ctrl+Alt+Return twice, "
+                    f"type {TYPED_CMD} and Enter, then Ctrl+Alt+Space, Ctrl+Alt+h, "
+                    "Ctrl+Alt+Shift+b, Ctrl+Alt+b, and close the window.",
+                    flush=True,
                 )
-                if swaysock:
-                    sway_cmd(swaysock, parent_env, f"[pid={proc.pid}] kill")
-                    proc.wait(timeout=5)
-                else:
-                    proc.wait(timeout=25)
-                require(proc.returncode == 0, f"nested display exited {proc.returncode} on close")
-        finally:
-            if vk is not None:
-                vk.close()
-        check_parent_alive(parent_sock, parent_env, swaysock)
+                mode_note = "input=physical (live parent)"
+            ipc_ids, pids = run_keys_flow(
+                binary,
+                ipc_env,
+                ctrl,
+                real_foot,
+                name,
+                cache,
+                proc,
+                srv_log,
+                send_key,
+                swaysock=swaysock,
+                parent_env=parent_env,
+            )
     require(not os.path.lexists(ipc_sock), "IPC socket leaked")
     require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
     print(
@@ -2391,6 +2448,484 @@ def nested_keys(directory, binary):
         f"child={name}, socket={ipc_sock.name} 0600, ipc_ids={ipc_ids}, child_ipc=OK, "
         f"pids={pids}, typed=ready, final=b/max/focus=1/a:2;b:1, reaped=2, "
         f"exit=0, parent_ok=true; {mode_note})"
+    )
+
+
+def write_atomic(path, text):
+    tmp = path.with_suffix(f"{path.suffix}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def non_mod_keys(handle):
+    return [k for k in parse_key_events(read_log(handle)) if k[0] not in MOD_KEYS]
+
+
+def check_reload_error(result, keys_path, srv_text):
+    require(
+        result.returncode == 1,
+        f"expected reload_config exit 1, got {result.returncode}: {result.stderr!r}",
+    )
+    require(result.stdout == "", f"unexpected reload_config stdout: {result.stdout!r}")
+    detail = result.stderr.strip()
+    require(
+        str(keys_path) in detail and "line 6" in detail and "$missing" in detail,
+        f"unexpected broken reload diagnostic: {detail!r}",
+    )
+    require(
+        f"qtile: reload error: {detail}" in srv_text,
+        f"server log missing reload error {detail!r}:\n{srv_text}",
+    )
+    return detail
+
+
+def run_reload_flow(
+    binary,
+    ipc_env,
+    cfg_path,
+    keys_path,
+    name,
+    proc,
+    srv_log,
+    send_key,
+    *,
+    swaysock=None,
+    parent_env=None,
+):
+    timeout = 15 if send_key is not None else 45
+    startup = read_log(srv_log)
+    require(
+        "qtile: invalid config, using safe defaults:" in startup
+        and str(cfg_path) in startup
+        and "line 6" in startup,
+        f"missing startup fallback diagnostic:\n{startup}",
+    )
+
+    def press(key, prompt):
+        if send_key is not None:
+            send_combo(send_key, (KEY_CTRL, KEY_ALT), key)
+        else:
+            print(f"In 'Qtile ({name})': {prompt}", flush=True)
+
+    def check_empty_state(label):
+        groups = parse_json(
+            cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "get_groups"), "groups"
+        )
+        windows = parse_json(
+            cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows"), "windows"
+        )
+        require(
+            isinstance(groups, dict) and set(groups) == {"a", "b"},
+            f"{label}: unexpected groups: {groups!r}",
+        )
+        for gname, want_screen in (("a", 0), ("b", None)):
+            grp = groups[gname]
+            require(
+                isinstance(grp, dict)
+                and grp.get("layout") == "max"
+                and grp.get("windows") == []
+                and type(grp.get("screen")) is type(want_screen)
+                and grp.get("screen") == want_screen,
+                f"{label}: unexpected group {gname}: {grp!r}",
+            )
+        require(windows == [], f"{label}: expected no windows, got {windows!r}")
+
+    def check_state(**expected):
+        return check_keys_state(
+            cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "get_groups"),
+            cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows"),
+            cmd_obj(binary, ipc_env, name, "-o", "window", "-f", "info"),
+            **expected,
+        )
+
+    def wait_state(label, *, extra=None, **expected):
+        return wait_ipc_state(
+            binary, ipc_env, name, proc, srv_log, timeout, label, extra=extra, **expected
+        )
+
+    def reload_ok(label):
+        reply = cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "reload_config")
+        require(
+            parse_json(reply, "reload_config") is None,
+            f"{label}: unexpected reload_config reply: {reply!r}",
+        )
+
+    def wait_forwarded(handle, key, label):
+        before = len(parse_key_events(read_log(handle)))
+        send_combo(send_key, (KEY_CTRL, KEY_ALT), key)
+
+        def done():
+            after = parse_key_events(read_log(handle))[before:]
+            got = [k for k in after if k[0] not in MOD_KEYS]
+            if got == [(key, 1), (key, 0)] and after[-1] == (KEY_CTRL, 0):
+                return before + len(after)
+            return None
+
+        return wait_until(proc, srv_log, 5, label, done)
+
+    check_empty_state("safe default")
+    write_atomic(keys_path, RELOAD_KEYS_V1)
+    write_atomic(cfg_path, RELOAD_MAIN_CONFIG)
+    reload_ok("initial reload")
+    check_empty_state("initial reload")
+
+    child_env = dict(ipc_env, WAYLAND_DISPLAY=name, WAYLAND_DEBUG="client")
+    for key in ("SWAYSOCK", "I3SOCK", "QTILE_TEST_INPUT"):
+        child_env.pop(key, None)
+    foot_bin = find_foot(child_env)
+    # Stop via a marker so foot exits 0; foot exits 230 on SIGTERM (same as internal failure).
+    stop_file = cfg_path.parent / "stop-foot"
+    wait_script = (
+        'i=0; while [ ! -e "$1" ] && [ "$i" -lt 1200 ]; do '
+        'sleep 0.05; i=$((i + 1)); done; [ -e "$1" ]'
+    )
+
+    max_two = [(1, "one", "a", False), (2, "two", "a", True)]
+    cols = [(1, "one", "a", True), (2, "two", "a", True)]
+    max_one = [(1, "one", "a", True), (2, "two", "a", False)]
+
+    clients = []
+    with tempfile.TemporaryFile("a+b") as cli1, tempfile.TemporaryFile("a+b") as cli2:
+        try:
+            for idx, (title, log) in enumerate((("one", cli1), ("two", cli2)), 1):
+                cmd = [
+                    foot_bin,
+                    "--config=/dev/null",
+                    "--font=monospace:size=10",
+                    f"--title={title}",
+                    "sh",
+                    "-c",
+                    wait_script,
+                    "sh",
+                    str(stop_file),
+                ]
+                foot = subprocess.Popen(
+                    cmd,
+                    cwd=ROOT,
+                    env=child_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log,
+                )
+                clients.append((foot, [os.fsencode(arg) for arg in cmd], log))
+
+                def mapped(i=idx, t=title, f=foot, h=log):
+                    if f.poll() is not None:
+                        raise RuntimeError(
+                            f"foot {i} exited {f.returncode} before map\n"
+                            f"{log_tail(read_log(h))}{server_tail(srv_log)}"
+                        )
+                    trace = parse_client_trace(read_log(h))
+                    if not (trace["committed"] and trace["enters"] >= 1):
+                        return False
+                    windows = parse_json(
+                        cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows"), "windows"
+                    )
+                    return isinstance(windows, list) and any(
+                        isinstance(w, dict) and w.get("name") == t for w in windows
+                    )
+
+                wait_until(proc, srv_log, 15, f"foot {title} map", mapped)
+
+            ipc_ids = wait_state(
+                "initial mapped windows",
+                active="a",
+                layout_a="max",
+                expected=max_two,
+                focus_id=2,
+            )
+            if swaysock:
+                parent_pids = tree_pids(swaymsg(swaysock, parent_env, "-t", "get_tree"))
+                require(proc.pid in parent_pids, "nested window missing from parent")
+                for foot, _, _ in clients:
+                    require(foot.pid not in parent_pids, f"foot {foot.pid} joined parent display")
+
+            press(KEY_SPACE, "press Ctrl+Alt+Space to switch to Columns.")
+            wait_state(
+                "initial next_layout",
+                active="a",
+                layout_a="columns",
+                expected=cols,
+                focus_id=2,
+                split=True,
+            )
+            press(KEY_H, "press Ctrl+Alt+h to focus window 1.")
+            wait_state(
+                "focus left to window 1",
+                extra=lambda: parse_client_trace(read_log(cli1))["enters"] >= 2,
+                active="a",
+                layout_a="columns",
+                expected=cols,
+                focus_id=1,
+                split=True,
+            )
+
+            write_atomic(keys_path, RELOAD_KEYS_BROKEN)
+            failed = run_cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "reload_config")
+            check_reload_error(failed, keys_path, read_log(srv_log))
+            for idx, (foot, _, log) in enumerate(clients, 1):
+                require(
+                    foot.poll() is None,
+                    f"foot {idx} died ({foot.returncode}) on failed reload\n"
+                    f"{log_tail(read_log(log))}{server_tail(srv_log)}",
+                )
+            require(
+                check_state(active="a", layout_a="columns", expected=cols, focus_id=1, split=True)
+                == ipc_ids,
+                "window IDs changed on failed reload",
+            )
+            if send_key is not None:
+                wait_forwarded(cli1, KEY_N, "rejected Ctrl+Alt+n forwarded to term-1")
+                require(
+                    check_state(
+                        active="a", layout_a="columns", expected=cols, focus_id=1, split=True
+                    )
+                    == ipc_ids,
+                    "rejected binding changed state",
+                )
+
+            press(KEY_SPACE, "press Ctrl+Alt+Space to verify the old binding still works.")
+            require(
+                wait_state(
+                    "old binding after failed reload",
+                    active="a",
+                    layout_a="max",
+                    expected=max_one,
+                    focus_id=1,
+                )
+                == ipc_ids,
+                "window IDs changed after old binding",
+            )
+
+            write_atomic(keys_path, RELOAD_KEYS_V2)
+            reload_ok("fixed reload")
+            require(
+                check_state(active="a", layout_a="max", expected=max_one, focus_id=1) == ipc_ids,
+                "window IDs changed on valid reload",
+            )
+            t1_before_new = 0
+            if send_key is not None:
+                t1_before_new = wait_forwarded(
+                    cli1, KEY_SPACE, "removed Ctrl+Alt+Space forwarded to term-1"
+                )
+                require(
+                    check_state(active="a", layout_a="max", expected=max_one, focus_id=1)
+                    == ipc_ids,
+                    "removed old binding changed state",
+                )
+
+            press(KEY_N, "press Ctrl+Alt+n to verify the new binding works.")
+            require(
+                wait_state(
+                    "new binding after valid reload",
+                    active="a",
+                    layout_a="columns",
+                    expected=cols,
+                    focus_id=1,
+                    split=True,
+                )
+                == ipc_ids,
+                "window IDs changed after new binding",
+            )
+            if send_key is not None:
+                wait_until(
+                    proc,
+                    srv_log,
+                    5,
+                    "final Ctrl release on term-1",
+                    lambda: (KEY_CTRL, 0) in parse_key_events(read_log(cli1))[t1_before_new:],
+                )
+                require(
+                    non_mod_keys(cli1)
+                    == [(KEY_N, 1), (KEY_N, 0), (KEY_SPACE, 1), (KEY_SPACE, 0)],
+                    f"unexpected non-modifier keys on term-1: {non_mod_keys(cli1)}",
+                )
+                require(
+                    non_mod_keys(cli2) == [],
+                    f"unexpected non-modifier keys on term-2: {non_mod_keys(cli2)}",
+                )
+
+            srv_text = read_log(srv_log)
+            require(
+                srv_text.count("qtile: reload error:") == 1,
+                f"expected one reload error in server log:\n{srv_text}",
+            )
+            for idx, (foot, _, log) in enumerate(clients, 1):
+                require(
+                    foot.poll() is None,
+                    f"foot {idx} died ({foot.returncode}) after valid reload\n"
+                    f"{log_tail(read_log(log))}{server_tail(srv_log)}",
+                )
+            require(
+                not selectors_readable(proc.stdout, 0.05),
+                f"unexpected readiness pipe output{server_tail(srv_log)}",
+            )
+
+            stop_file.touch()
+            for idx, (foot, expected, log) in enumerate(clients, 1):
+                try:
+                    foot.wait(timeout=4)
+                except subprocess.TimeoutExpired as exc:
+                    stop_child(foot, expected)
+                    raise RuntimeError(
+                        f"foot {idx} did not exit cleanly\n"
+                        f"{log_tail(read_log(log))}{server_tail(srv_log)}"
+                    ) from exc
+                require(
+                    foot.returncode == 0,
+                    f"foot {idx} exited with unexpected status {foot.returncode}\n"
+                    f"{log_tail(read_log(log))}{server_tail(srv_log)}",
+                )
+            wait_until(
+                proc,
+                srv_log,
+                5,
+                "both terminal removals",
+                lambda: (
+                    parse_json(
+                        cmd_obj(binary, ipc_env, name, "-o", "root", "-f", "windows"), "windows"
+                    )
+                    == []
+                ),
+            )
+            for idx, (_, _, log) in enumerate(clients, 1):
+                trace = parse_client_trace(read_log(log))
+                require(
+                    not trace["errors"],
+                    f"foot {idx} protocol error: {trace['errors']}{server_tail(srv_log)}",
+                )
+        finally:
+            first_err = None
+            for foot, expected, _ in clients:
+                try:
+                    stop_child(foot, expected)
+                except (RuntimeError, subprocess.TimeoutExpired, OSError) as err:
+                    if first_err is None:
+                        first_err = err
+            if first_err is not None and sys.exc_info()[0] is None:
+                raise first_err
+    return ipc_ids
+
+
+def run_reload_with_tail(srv_log, *args, **kwargs):
+    try:
+        return run_reload_flow(*args, **kwargs)
+    except (RuntimeError, subprocess.TimeoutExpired, BrokenPipeError) as exc:
+        tail = "" if srv_log is None else log_tail(read_log(srv_log))
+        if tail and tail not in str(exc):
+            raise RuntimeError(f"{exc}{server_tail(srv_log)}") from exc
+        raise
+
+
+def prepare_bad_config(ctrl, binary):
+    cfg_path = ctrl / "config.toml"
+    keys_path = ctrl / "keys.toml"
+    cfg_path.write_text(RELOAD_BAD_CONFIG)
+    check = subprocess.run(
+        [binary, "check", "--config", str(cfg_path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    require(check.returncode == 2, f"expected check exit 2, got {check.returncode}")
+    return cfg_path, keys_path
+
+
+def headless_reload(directory, binary):
+    cache, env = private_env(directory)
+    with (
+        tempfile.TemporaryDirectory(prefix="qrl-") as ctrl_dir,
+        tempfile.TemporaryFile("a+b") as srv_log,
+    ):
+        cfg_path, keys_path = prepare_bad_config(Path(ctrl_dir), binary)
+        srv_env = dict(keys_env(env, None, cache), QTILE_TEST_INPUT="stdin")
+        with server(srv_env, binary, stderr=srv_log, stdin=subprocess.PIPE, config=cfg_path) as (
+            name,
+            _,
+            proc,
+        ):
+            ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+
+            def send_key(code, pressed):
+                op = "press" if pressed else "release"
+                proc.stdin.write(f"{op} {code}\n".encode())
+                proc.stdin.flush()
+
+            ipc_ids = run_reload_with_tail(
+                srv_log, binary, env, cfg_path, keys_path, name, proc, srv_log, send_key
+            )
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    print(
+        f"Headless reload passed (child={name}, socket={ipc_sock.name} 0600, "
+        f"ipc_ids={ipc_ids}, check_exit=2, fallback=line 6, cmd_obj_reload=0/1/0, "
+        "final=a/columns/focus=1/a:1,2;b:; "
+        "SIMULATED: test-only seat event source via feature test-input, "
+        "does not replace a physical keyboard check)"
+    )
+
+
+def nested_reload(directory, binary):
+    cache = directory / "c"
+    cache.mkdir(mode=0o700)
+    with (
+        parent_session(directory) as (
+            parent_kind,
+            parent_env,
+            parent_display,
+            swaysock,
+            isolated,
+        ),
+        tempfile.TemporaryDirectory(prefix="qrl-") as ctrl_dir,
+        tempfile.TemporaryFile("a+b") as srv_log,
+    ):
+        cfg_path, keys_path = prepare_bad_config(Path(ctrl_dir), binary)
+        srv_env = keys_env(parent_env, None, cache)
+        with nested_keyboard_server(
+            parent_env,
+            parent_display,
+            swaysock,
+            isolated,
+            srv_env,
+            binary,
+            srv_log,
+            config=cfg_path,
+        ) as (name, proc, send_key):
+            ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+            ipc_env = nested_child_env(parent_env, cache, name)
+            if send_key is not None:
+                mode_note = (
+                    "SIMULATED: zwp_virtual_keyboard_v1 on isolated headless Sway, "
+                    "does not replace a physical keyboard check; "
+                    "GAP: physical keyboard not checked"
+                )
+            else:
+                mode_note = "input=physical (live parent)"
+            ipc_ids = run_reload_with_tail(
+                srv_log,
+                binary,
+                ipc_env,
+                cfg_path,
+                keys_path,
+                name,
+                proc,
+                srv_log,
+                send_key,
+                swaysock=swaysock,
+                parent_env=parent_env,
+            )
+            if not swaysock:
+                print(f"Close window 'Qtile ({name})' on {parent_display}.", flush=True)
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    print(
+        f"Nested reload passed (parent={parent_kind}, parent_display={parent_display}, "
+        f"child={name}, socket={ipc_sock.name} 0600, ipc_ids={ipc_ids}, check_exit=2, "
+        "fallback=line 6, cmd_obj_reload=0/1/0, "
+        f"final=a/columns/focus=1/a:1,2;b:, exit=0, parent_ok=true; {mode_note})"
     )
 
 
@@ -2410,17 +2945,19 @@ if __name__ == "__main__":
         ("headless", "route"): route_check,
         ("headless", "keys"): headless_keys,
         ("headless", "events"): events_check,
+        ("headless", "reload"): headless_reload,
         ("nested", "resize"): nested_resize,
         ("nested", "qticc"): nested_qticc,
         ("nested", "keys"): nested_keys,
+        ("nested", "reload"): nested_reload,
     }
     key = tuple(sys.argv[1:])
     if key not in cases:
         sys.exit(
-            "usage: session headless registry|globals|map|pixels|ipc|route|keys|events"
-            " | nested resize|qticc|keys"
+            "usage: session headless registry|globals|map|pixels|ipc|route|keys|events|reload"
+            " | nested resize|qticc|keys|reload"
         )
-    features = ("test-input",) if key == ("headless", "keys") else ()
+    features = ("test-input",) if key in {("headless", "keys"), ("headless", "reload")} else ()
     binary = build_cli(features=features)
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)

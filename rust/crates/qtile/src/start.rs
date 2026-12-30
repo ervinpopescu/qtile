@@ -1,28 +1,47 @@
-use qtile_config::{KeyBinding, Layout};
-use qtile_core::{Core, keys::KeyMatcher};
+use qtile_config::Config;
+use qtile_core::{
+    Core, OutputSize,
+    keys::{KeyAction, KeyMatcher},
+};
 use std::{error::Error, io, path::Path};
 
+const FALLBACK_WIDTH: i32 = 800;
+const FALLBACK_HEIGHT: i32 = 600;
+
+fn build_session(
+    config: Config,
+    root: Option<&Path>,
+) -> Result<(OutputSize, Core, KeyMatcher<KeyAction>), String> {
+    let prepared = qtile_wayland::reload::prepare(config, root)?;
+    let core = Core::with_groups(prepared.screen, prepared.groups).ok_or_else(|| match root {
+        Some(path) => format!("{}: invalid groups", path.display()),
+        None => "invalid groups".to_owned(),
+    })?;
+    Ok((prepared.screen, core, prepared.keys))
+}
+
 pub fn run(nested: bool, path: &Path) -> Result<(), Box<dyn Error>> {
-    let config = super::config(path)?;
-    let [size] = config.screens.as_slice() else {
-        let mode = if nested { "nested" } else { "headless" };
-        return Err(format!("{mode} mode requires one configured screen").into());
+    let fallback =
+        OutputSize::new(FALLBACK_WIDTH, FALLBACK_HEIGHT).ok_or("invalid fallback screen")?;
+    let (config, load_err) = qtile_config::load_or_default(path, fallback);
+    let (size, core, keys) = match load_err {
+        Some(err) => {
+            qtile_wayland::reload::log_startup_error(&err);
+            build_session(config, None)?
+        }
+        None => match build_session(config, Some(path)) {
+            Ok(built) => built,
+            Err(err) => {
+                qtile_wayland::reload::log_startup_error(&err);
+                build_session(Config::safe_default(fallback), None)?
+            }
+        },
     };
-    let groups = config.groups.iter().map(|g| {
-        let layouts = config.layouts.iter().map(Layout::build).collect();
-        (g.name.clone(), layouts, g.layout_index)
-    });
-    let core = Core::with_groups(*size, groups).ok_or("invalid groups")?;
-    let bindings = config
-        .keys
-        .iter()
-        .map(KeyBinding::build)
-        .collect::<Result<Vec<_>, _>>()?;
-    let keys = KeyMatcher::new(bindings);
+    let config_path = path.to_path_buf();
     let ready = io::stdout().lock();
     if nested {
-        qtile_wayland::nested::run(*size, core, keys, ready)
+        qtile_wayland::nested::run(size, core, keys, config_path, ready)
     } else {
-        qtile_wayland::display::run(*size, core, keys, ready)
+        qtile_wayland::display::run(size, core, keys, config_path, ready)
     }
 }

@@ -193,6 +193,7 @@ struct Pending {
     stop: bool,
     redraw: bool,
     resize: Option<(i32, i32)>,
+    reload: bool,
     input: Vec<SeatEvent>,
 }
 
@@ -339,6 +340,7 @@ struct Session {
     core: Core,
     keys: KeyMatcher<KeyAction>,
     child_env: ChildEnv,
+    config_path: Option<PathBuf>,
     log: Option<Box<dyn Write>>,
 }
 
@@ -369,6 +371,9 @@ fn run_loop<'l, B: Backend>(
         session.log,
     )?;
     state.configure_input(session.keys, session.child_env);
+    if let Some(path) = session.config_path {
+        state.attach_reload(&handle, path, |pending| pending.reload = true)?;
+    }
     display::attach_display(&handle, listener, &display, &state)?;
 
     let mut presenter = Presenter::new(session.size, B::TRANSFORM);
@@ -395,6 +400,13 @@ fn run_loop<'l, B: Backend>(
             resized = true;
         }
         display::step(&mut display, &mut state)?;
+        if mem::take(&mut pending.reload)
+            && let Some(outcome) = state.poll_reload()
+        {
+            // Flush Wayland configures and focus before replying to a waiting IPC caller.
+            display.flush_clients()?;
+            ipc.finish_reload(outcome)?;
+        }
         if !pending.input.is_empty() {
             for event in mem::take(&mut pending.input) {
                 seat::handle_event(&mut state, event);
@@ -426,6 +438,7 @@ pub fn run(
     size: OutputSize,
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    config_path: PathBuf,
     ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let runtime = display::runtime_dir()?;
@@ -472,6 +485,7 @@ pub fn run(
             core,
             keys,
             child_env,
+            config_path: Some(config_path),
             log: display::debug_log(),
         },
         ready,

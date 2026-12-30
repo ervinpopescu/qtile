@@ -1,7 +1,9 @@
 //! Shared Wayland display, core terminal globals and headless event loop.
 use crate::{
     headless::Headless,
-    ipc, seat, shm,
+    ipc,
+    reload::{self, DiagLogger, ReloadResult, ReloadWorker},
+    seat, shm,
     spawn::{ChildEnv, Spawner},
     windows::Windows,
     xdg,
@@ -12,7 +14,7 @@ use calloop::{
     signals::{Signal, Signals},
 };
 use qtile_core::{
-    Core, Event, GroupId, OutputSize,
+    Core, Effect, Event, GroupId, OutputSize,
     command::{CommandError, Target},
     keys::{KeyAction, KeyMatcher},
     layout::Layout,
@@ -47,6 +49,7 @@ use smithay::{
     },
 };
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
     fs::{self, File, OpenOptions},
@@ -66,6 +69,18 @@ use std::{
 
 type DeadClients = Arc<Mutex<Vec<ClientId>>>;
 
+fn layout_name(layout: &Layout) -> &'static str {
+    match layout {
+        Layout::Max(_) => "max",
+        Layout::Columns(_) => "columns",
+    }
+}
+
+struct ReloadState {
+    path: PathBuf,
+    worker: ReloadWorker,
+}
+
 pub(crate) struct State {
     pub(crate) display: DisplayHandle,
     compositor: CompositorState,
@@ -76,6 +91,8 @@ pub(crate) struct State {
     pub(crate) windows: Windows,
     pub(crate) events: Vec<ipc::LiveEvent>,
     pub(crate) spawner: Spawner,
+    reload: Option<ReloadState>,
+    diag_log: Arc<DiagLogger>,
     output_size: OutputSize,
     outputs: Vec<Weak<WlOutput>>,
     pub(crate) dirty: bool,
@@ -139,6 +156,8 @@ impl State {
                 xdg_cache_home: None,
                 xdg_runtime_dir: None,
             }),
+            reload: None,
+            diag_log: Arc::default(),
             output_size: size,
             outputs: Vec::new(),
             dirty: true,
@@ -163,6 +182,8 @@ impl State {
     }
 
     /// Run one command on `Core`, apply its effects, and emit resulting layout changes.
+    ///
+    /// Returns the command value and whether it requested an off-loop config reload.
     pub(crate) fn dispatch_command(
         &mut self,
         target: &Target,
@@ -170,7 +191,7 @@ impl State {
         args: &[Value],
         kwargs: &Map<String, Value>,
         lifted: bool,
-    ) -> Result<Value, CommandError> {
+    ) -> Result<(Value, bool), CommandError> {
         let read_only = matches!(
             name,
             "status" | "windows" | "get_groups" | "get_screens" | "info" | "commands" | "items"
@@ -184,6 +205,7 @@ impl State {
             (self.core.active_group_id(), layouts)
         });
         let output = self.core.dispatch(target, name, args, kwargs, lifted)?;
+        let reload = output.effects.contains(&Effect::ReloadConfig);
         if !output.effects.is_empty() {
             xdg::apply(self, &output.effects);
         }
@@ -203,11 +225,7 @@ impl State {
                     continue;
                 }
                 if let Some(layout) = g.layouts.get(g.layout_index) {
-                    let layout_name = match layout {
-                        Layout::Max(_) => "max",
-                        Layout::Columns(_) => "columns",
-                    };
-                    changed.push((g.name.clone(), layout_name));
+                    changed.push((g.name.clone(), layout_name(layout)));
                 }
             }
             for (group, layout) in changed {
@@ -219,12 +237,115 @@ impl State {
                 );
             }
         }
-        Ok(output.value)
+        Ok((output.value, reload))
     }
 
     pub(crate) fn configure_input(&mut self, keys: KeyMatcher<KeyAction>, child_env: ChildEnv) {
         self.seat.keys = keys;
         self.spawner = Spawner::new(child_env);
+    }
+
+    pub(crate) fn attach_reload<D: 'static>(
+        &mut self,
+        handle: &LoopHandle<'_, D>,
+        path: PathBuf,
+        mut on_ready: impl FnMut(&mut D) + 'static,
+    ) -> Result<(), Box<dyn Error>> {
+        let (worker, source) = ReloadWorker::new(Arc::clone(&self.diag_log))?;
+        handle
+            .insert_source(source, move |(), &mut (), data| on_ready(data))
+            .map_err(|err| err.error)?;
+        self.reload = Some(ReloadState { path, worker });
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_reload(&mut self) -> Option<std::sync::mpsc::Sender<()>> {
+        self.reload.as_mut().map(|r| r.worker.hold_next())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reload_log_sink(&self, fd: std::os::fd::OwnedFd) {
+        self.diag_log.set_sink(fd);
+    }
+
+    /// Queue a bounded reload diagnostic off the event loop without blocking.
+    pub(crate) fn log_reload_error(&self, err: &str) {
+        self.diag_log.log_reload_error(err, false);
+    }
+
+    /// Start an off-loop reload of the configured file, rejecting concurrent requests.
+    pub(crate) fn request_reload(&mut self) -> Result<(), String> {
+        let Some(reload) = self.reload.as_mut() else {
+            return Err("reload unavailable: no config path".into());
+        };
+        reload
+            .worker
+            .start_reload(reload.path.clone())
+            .map_err(str::to_owned)
+    }
+
+    /// Apply a finished background reload if one is ready.
+    pub(crate) fn poll_reload(&mut self) -> Option<Result<(), String>> {
+        let result = self.reload.as_mut()?.worker.poll()?;
+        Some(self.apply_reload(result))
+    }
+
+    /// Atomically swap a prepared config into Core and the seat, or keep all state unchanged.
+    pub(crate) fn apply_reload(&mut self, result: ReloadResult) -> Result<(), String> {
+        // Worker errors are already truncated and logged off-loop by ReloadWorker.
+        let prepared = result?;
+        // shortcut: keep live output size on reload, apply screen size changes in phase 2.
+        let _ = prepared.screen;
+        let prev_active = self.core.active_group().map(|g| g.name.clone());
+        let prev_layouts: BTreeMap<String, (usize, Option<&'static str>)> = self
+            .core
+            .group_entries()
+            .map(|(_, g)| {
+                let name = g.layouts.get(g.layout_index).map(layout_name);
+                (g.name.clone(), (g.layout_index, name))
+            })
+            .collect();
+        match self.core.reload_groups(prepared.groups) {
+            Ok(effects) => {
+                self.seat.keys.replace_from(prepared.keys);
+                xdg::apply(self, &effects);
+                let active = self.core.active_group().map(|g| g.name.as_str());
+                let switched = active != prev_active.as_deref();
+                let mut changed = Vec::new();
+                for (_, g) in self.core.group_entries() {
+                    let Some(name) = g.layouts.get(g.layout_index).map(layout_name) else {
+                        continue;
+                    };
+                    // Match by name because reload_groups reassigns GroupIds, and include
+                    // layout name so replacing the layout at the same index still emits.
+                    let layout_changed = prev_layouts
+                        .get(g.name.as_str())
+                        .is_some_and(|&prev| prev != (g.layout_index, Some(name)));
+                    if layout_changed || (switched && active == Some(g.name.as_str())) {
+                        changed.push((g.name.clone(), name));
+                    }
+                }
+                for (group, layout) in changed {
+                    self.emit(
+                        EventKind::LayoutChange,
+                        None,
+                        Some(group),
+                        Some(layout.into()),
+                    );
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let msg = match self.reload.as_ref() {
+                    Some(reload) => format!("{}: {err}", reload.path.display()),
+                    None => err.to_owned(),
+                };
+                let bounded = reload::truncate_diagnostic(&msg);
+                self.log_reload_error(&bounded);
+                Err(bounded)
+            }
+        }
     }
 
     /// Feed a new output size through Core, reconfigure windows, and notify bound outputs.
@@ -893,6 +1014,7 @@ pub(crate) fn attach_display<D: 'static>(
 struct LoopFlags {
     stop: bool,
     tick: bool,
+    reload: bool,
     #[cfg(feature = "test-input")]
     input: Vec<seat::SeatEvent>,
     #[cfg(feature = "test-input")]
@@ -968,6 +1090,7 @@ pub fn run(
     size: OutputSize,
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    config_path: PathBuf,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
     let mut events = EventLoop::<LoopFlags>::try_new()?;
@@ -980,6 +1103,7 @@ pub fn run(
     let mut ipc = ipc::IpcRuntime::bind_env(&name, &handle)?;
     let mut state = State::new(&display.handle(), name.clone(), size, core, debug_log())?;
     state.configure_input(keys, child_env(&name, &runtime));
+    state.attach_reload(&handle, config_path, |flags| flags.reload = true)?;
     let mut backend = Headless::new(size)?;
     attach_display(&handle, listener, &display, &state)?;
     #[cfg(feature = "test-input")]
@@ -993,6 +1117,14 @@ pub fn run(
         backend.schedule(&handle, state.dirty, |flags| flags.tick = true)?;
         events.dispatch(None, &mut flags)?;
         step(&mut display, &mut state)?;
+        if !flags.stop
+            && mem::take(&mut flags.reload)
+            && let Some(outcome) = state.poll_reload()
+        {
+            // Flush Wayland configures and focus before replying to a waiting IPC caller.
+            display.flush_clients()?;
+            ipc.finish_reload(outcome)?;
+        }
         #[cfg(feature = "test-input")]
         if !flags.stop && !flags.input.is_empty() {
             for event in mem::take(&mut flags.input) {
