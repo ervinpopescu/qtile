@@ -431,26 +431,45 @@ def wait_frame(srv_log, after_seq, target, timeout, child=None, cli_log=None):
         time.sleep(0.02)
 
 
+PAINT_SCRIPT = (
+    "paint() { printf '\\033[?25l\\033[%sm\\033[2J\\033[H' \"$c\"; }; "
+    "trap paint WINCH; "
+    "c='48;2;255;0;0'; paint; "
+    'i=0; while [ ! -e "$1" ] && [ ! -e "$2" ] && [ "$i" -lt 1500 ]; do '
+    "i=$((i + 1)); sleep 0.02; done; "
+    '[ -e "$2" ] && exit 0; '
+    '[ -e "$1" ] || exit 1; '
+    "c='48;2;0;255;0'; paint; "
+    'i=0; while [ ! -e "$2" ] && [ "$i" -lt 600 ]; do i=$((i + 1)); sleep 0.05; done'
+)
+
+
+def color_foot(env, name, title, gate, cli_log, srv_log=None, foot_bin=None):
+    stop = Path(f"{gate}.stop")
+    cmd = [
+        foot_bin or find_foot(env),
+        "--config=/dev/null",
+        "--font=monospace:size=10",
+        f"--title={title}",
+        "sh",
+        "-c",
+        PAINT_SCRIPT,
+        "sh",
+        str(gate),
+        str(stop),
+    ]
+    return launch_foot(cmd, env, name, cli_log, srv_log, stop)
+
+
 def pixels_check(directory, binary):
     cache, env = private_env(directory)
     foot_bin = find_foot(env)
-    script = (
-        "paint() { printf '\\033[?25l\\033[%sm\\033[2J\\033[H' \"$c\"; }; "
-        "trap paint WINCH; "
-        "c='48;2;255;0;0'; paint; "
-        'i=0; while [ ! -e "$1" ] && [ "$i" -lt 1500 ]; do i=$((i + 1)); sleep 0.02; done; '
-        '[ -e "$1" ] || exit 1; '
-        "c='48;2;0;255;0'; paint; "
-        'i=0; while [ ! -e "$2" ] && [ "$i" -lt 600 ]; do i=$((i + 1)); sleep 0.05; done'
-    )
     with (
         tempfile.TemporaryDirectory(prefix="qpx-") as ctrl,
         tempfile.TemporaryFile("a+b") as srv_log,
         tempfile.TemporaryFile("a+b") as cli_log,
     ):
-        gate, stop = Path(ctrl) / "go", Path(ctrl) / "stop"
-        cmd = [foot_bin, "--config=/dev/null", "--font=monospace:size=10", "--title=pixels"]
-        cmd += ["sh", "-c", script, "sh", str(gate), str(stop)]
+        gate = Path(ctrl) / "go"
         with server(dict(env, WAYLAND_DEBUG="server"), binary, stderr=srv_log) as (name, _, _):
             initial = parse_frames(read_log(srv_log))
             require(
@@ -458,7 +477,7 @@ def pixels_check(directory, binary):
             )
             bg_seq, bg0, bg1 = initial[0]
             bg = (bg0, bg1)
-            with launch_foot(cmd, env, name, cli_log, srv_log, stop) as foot:
+            with color_foot(env, name, "pixels", gate, cli_log, srv_log, foot_bin) as foot:
                 first = wait_frame(srv_log, bg_seq, (COLOR_A, COLOR_A), 15, foot, cli_log)
                 gate.touch()
                 second = wait_frame(srv_log, first[0], (COLOR_B, COLOR_B), 15, foot, cli_log)
@@ -633,6 +652,48 @@ def wait_nested(srv_log, cli_log, foot, proc, timeout, label, predicate):
         time.sleep(0.02)
 
 
+def nested_child_env(parent_env, cache, name):
+    env = dict(
+        os.environ,
+        XDG_RUNTIME_DIR=parent_env["XDG_RUNTIME_DIR"],
+        XDG_CACHE_HOME=str(cache),
+        WAYLAND_DISPLAY=name,
+    )
+    for key in ("DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK", "WAYLAND_DEBUG"):
+        env.pop(key, None)
+    return env
+
+
+def wait_nested_map(srv_log, cli_log, foot, proc, init_seq):
+    def mapped(trace, presents, events):
+        if ("map", 1) not in events or not trace["framed_sizes"]:
+            return None
+        if not presents or presents[-1][0] <= init_seq:
+            return None
+        return next(
+            (sz for sz in reversed(trace["committed_sizes"]) if sz[0] > 0 and sz[1] > 0),
+            None,
+        )
+
+    return wait_nested(srv_log, cli_log, foot, proc, 15, "initial foot map", mapped)
+
+
+def check_parent_alive(parent_sock, parent_env, swaysock):
+    require(parent_sock.is_socket(), "parent Wayland socket disappeared")
+    if swaysock:
+        outputs = swaymsg(swaysock, parent_env, "-t", "get_outputs")
+        require(isinstance(outputs, list) and bool(outputs), "parent sway returned no outputs")
+    else:
+        subprocess.run(
+            ["wayland-info"],
+            env=parent_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+
+
 def nested_resize(directory, binary):
     cache = directory / "c"
     cache.mkdir(mode=0o700)
@@ -654,7 +715,7 @@ def nested_resize(directory, binary):
         tempfile.TemporaryFile("a+b") as cli_log,
     ):
         parent_sock = Path(parent_env["XDG_RUNTIME_DIR"]) / parent_display
-        srv_env = dict(parent_env, WAYLAND_DEBUG="server")
+        srv_env = dict(parent_env, XDG_CACHE_HOME=str(cache), WAYLAND_DEBUG="server")
         with server(srv_env, binary, stderr=srv_log, backend="nested") as (name, path, proc):
             require(
                 name != parent_display and path != parent_sock,
@@ -666,32 +727,9 @@ def nested_resize(directory, binary):
                 f"no initial nested frame presented before readiness{server_tail(srv_log)}",
             )
             init_seq = initial_presents[-1][0]
-            child_env = dict(
-                os.environ,
-                XDG_RUNTIME_DIR=parent_env["XDG_RUNTIME_DIR"],
-                XDG_CACHE_HOME=str(cache),
-            )
-            for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK"):
-                child_env.pop(key, None)
+            child_env = nested_child_env(parent_env, cache, name)
             with launch_foot(cmd, child_env, name, cli_log, srv_log, stop=None) as foot:
-
-                def mapped(trace, presents, events):
-                    if ("map", 1) not in events or not trace["framed_sizes"]:
-                        return None
-                    if not presents or presents[-1][0] <= init_seq:
-                        return None
-                    return next(
-                        (
-                            sz
-                            for sz in reversed(trace["committed_sizes"])
-                            if sz[0] > 0 and sz[1] > 0
-                        ),
-                        None,
-                    )
-
-                initial_size = wait_nested(
-                    srv_log, cli_log, foot, proc, 15, "initial foot map", mapped
-                )
+                initial_size = wait_nested_map(srv_log, cli_log, foot, proc, init_seq)
                 if swaysock:
                     pids = tree_pids(swaymsg(swaysock, parent_env, "-t", "get_tree"))
                     require(proc.pid in pids, f"nested window pid {proc.pid} missing from parent")
@@ -772,21 +810,7 @@ def nested_resize(directory, binary):
                     f"nested display exited {proc.returncode} on close{server_tail(srv_log)}",
                 )
 
-        require(parent_sock.is_socket(), "parent Wayland socket disappeared")
-        if swaysock:
-            outputs = swaymsg(swaysock, parent_env, "-t", "get_outputs")
-            require(
-                isinstance(outputs, list) and bool(outputs), "parent sway returned no outputs"
-            )
-        else:
-            subprocess.run(
-                ["wayland-info"],
-                env=parent_env,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=True,
-            )
+        check_parent_alive(parent_sock, parent_env, swaysock)
         trace = parse_client_trace(read_log(cli_log))
         srv_text = read_log(srv_log)
         srv_tail = server_tail(srv_log)
@@ -809,6 +833,232 @@ def nested_resize(directory, binary):
     )
 
 
+def cmd_obj(binary, env, name, *args, timeout=5):
+    result = subprocess.run(
+        [binary, "cmd-obj", *args],
+        cwd=ROOT,
+        env=dict(env, WAYLAND_DISPLAY=name),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    require(
+        result.returncode == 0,
+        f"{Path(binary).name} cmd-obj {args} failed ({result.returncode}): {result.stderr.strip()}",
+    )
+    return result.stdout
+
+
+def qticc_supports_json(help_text):
+    # shortcut: omit --json on pre-flag qtile-cmd-client 0.1.1 builds, require --json once qticc bumps version.
+    return re.search(r"(?:^|\s)--json(?:\s|,|$)", help_text) is not None
+
+
+def check_json_status(text):
+    try:
+        status = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid status JSON: {text!r}") from exc
+    require(status == "OK", f"unexpected status JSON: {status!r}")
+    return status
+
+
+def check_ipc_socket(cache, name):
+    ipc_dir = cache / "qtile"
+    ipc_sock = ipc_dir / f"qtilesocket.{name}"
+    ipc_lock = ipc_dir / f"qtilesocket.{name}.lock"
+    require(
+        ipc_dir.is_dir()
+        and not ipc_dir.is_symlink()
+        and ipc_dir.lstat().st_mode & 0o777 == 0o700,
+        "IPC directory is not private",
+    )
+    require(ipc_sock.is_socket() and not ipc_sock.is_symlink(), "IPC socket not bound")
+    require(ipc_sock.lstat().st_mode & 0o777 == 0o600, "IPC socket is not private")
+    return ipc_sock, ipc_lock
+
+
+def check_ipc_windows(text, expected_name):
+    try:
+        windows = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid windows JSON: {text!r}") from exc
+    require(isinstance(windows, list) and len(windows) == 1, f"expected one window: {windows!r}")
+    win = windows[0]
+    require(isinstance(win, dict), f"expected window object: {win!r}")
+    require(win.get("name") == expected_name, f"unexpected window name: {win!r}")
+    for key in ("id", "x", "y", "width", "height"):
+        val = win.get(key)
+        require(isinstance(val, int) and not isinstance(val, bool), f"bad {key} in {win!r}")
+    require(
+        win["id"] > 0 and win["width"] > 0 and win["height"] > 0,
+        f"non-positive window: {win!r}",
+    )
+    require(isinstance(win.get("group"), str) and bool(win["group"]), f"bad group in {win!r}")
+    require(win.get("visible") is True, f"expected visible window: {win!r}")
+    return win
+
+
+def ipc_check(directory, binary):
+    cache, env = private_env(directory)
+    foot_bin = find_foot(env)
+    with (
+        tempfile.TemporaryDirectory(prefix="qipc-") as ctrl,
+        tempfile.TemporaryFile("a+b") as srv_log,
+        tempfile.TemporaryFile("a+b") as cli_log,
+    ):
+        gate = Path(ctrl) / "go"
+        with server(dict(env, WAYLAND_DEBUG="server"), binary, stderr=srv_log) as (name, _, _):
+            ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+            initial = parse_frames(read_log(srv_log))
+            require(len(initial) == 1, f"expected one initial frame sample, got {initial}")
+            bg_seq, bg0, bg1 = initial[0]
+            bg = (bg0, bg1)
+            with color_foot(env, name, "one", gate, cli_log, srv_log, foot_bin) as foot:
+                first = wait_frame(srv_log, bg_seq, (COLOR_A, COLOR_A), 15, foot, cli_log)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stalled:
+                    stalled.settimeout(2)
+                    stalled.connect(str(ipc_sock))
+                    stalled.sendall(b'[[], "stat')
+                    # Share one budget under the 10 s IPC idle timeout so the stalled peer stays open.
+                    deadline = time.monotonic() + 8
+
+                    def remaining():
+                        left = deadline - time.monotonic()
+                        require(left > 0, "IPC check exceeded 8 s stalled-peer budget")
+                        return left
+
+                    status = cmd_obj(
+                        binary, env, name, "-o", "root", "-f", "status", timeout=remaining()
+                    ).strip()
+                    require(status == "OK", f"unexpected status: {status!r}")
+                    win = check_ipc_windows(
+                        cmd_obj(
+                            binary, env, name, "-o", "root", "-f", "windows", timeout=remaining()
+                        ),
+                        "one",
+                    )
+                    gate.touch()
+                    second = wait_frame(
+                        srv_log, first[0], (COLOR_B, COLOR_B), remaining(), foot, cli_log
+                    )
+                    require(
+                        not selectors_readable(stalled, 0),
+                        "stalled IPC peer closed or replied early",
+                    )
+            restored = wait_frame(srv_log, second[0], bg, 5)
+        trace = parse_client_trace(read_log(cli_log))
+        srv_text = read_log(srv_log)
+    events = parse_lifecycle(srv_text)
+    require(not trace["errors"], f"client protocol error: {trace['errors']}")
+    require(events == [("map", 1), ("remove", 1)], f"expected one map and one removal: {events}")
+    check_pixel_frames(parse_frames(srv_text), COLOR_A, COLOR_B)
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    print(
+        f"Headless IPC passed (socket={ipc_sock.name} 0600, status={status}, "
+        f"window={win['name']}#{win['id']} {win['width']}x{win['height']} group={win['group']}, "
+        f"a={first[1]:#010x}@{first[0]}, b={second[1]:#010x}@{second[0]}, "
+        f"restored={restored[1]:#010x}@{restored[0]})"
+    )
+
+
+def nested_qticc(directory, binary):
+    version = subprocess.run(
+        ["qticc", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    ).stdout.strip()
+    help_text = subprocess.run(
+        ["qticc", "cmd-obj", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    ).stdout
+    use_json_flag = qticc_supports_json(help_text)
+    json_args = ("--json",) if use_json_flag else ()
+    foot_bin = find_foot(os.environ)
+    cache = directory / "c"
+    cache.mkdir(mode=0o700)
+    with (
+        parent_session(directory) as (
+            parent_kind,
+            parent_env,
+            parent_display,
+            swaysock,
+            _isolated,
+        ),
+        tempfile.TemporaryDirectory(prefix="qqtc-") as ctrl,
+        tempfile.TemporaryFile("a+b") as srv_log,
+        tempfile.TemporaryFile("a+b") as cli_log,
+    ):
+        gate = Path(ctrl) / "go"
+        parent_sock = Path(parent_env["XDG_RUNTIME_DIR"]) / parent_display
+        srv_env = dict(parent_env, XDG_CACHE_HOME=str(cache), WAYLAND_DEBUG="server")
+        with server(srv_env, binary, stderr=srv_log, backend="nested") as (name, path, proc):
+            require(
+                name != parent_display and path != parent_sock,
+                f"child display {name} matched parent {parent_display}",
+            )
+            ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+            initial_presents = parse_presents(read_log(srv_log))
+            require(bool(initial_presents), "no initial nested frame presented before readiness")
+            init_seq = initial_presents[-1][0]
+            child_env = nested_child_env(parent_env, cache, name)
+            with color_foot(child_env, name, "one", gate, cli_log, srv_log, foot_bin) as foot:
+                wait_nested_map(srv_log, cli_log, foot, proc, init_seq)
+                if swaysock:
+                    pids = tree_pids(swaymsg(swaysock, parent_env, "-t", "get_tree"))
+                    require(proc.pid in pids, f"nested window pid {proc.pid} missing from parent")
+                    require(foot.pid not in pids, "foot connected to parent display")
+                status = check_json_status(
+                    cmd_obj("qticc", child_env, name, "-f", "status", *json_args)
+                )
+                win = check_ipc_windows(
+                    cmd_obj("qticc", child_env, name, "-f", "windows", *json_args),
+                    "one",
+                )
+            if swaysock:
+                sway_cmd(swaysock, parent_env, f"[pid={proc.pid}] kill")
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(
+                        f"nested display did not exit on close{server_tail(srv_log)}"
+                    ) from exc
+                require(
+                    proc.returncode == 0,
+                    f"nested display exited {proc.returncode} on close{server_tail(srv_log)}",
+                )
+        check_parent_alive(parent_sock, parent_env, swaysock)
+        trace = parse_client_trace(read_log(cli_log))
+        srv_text = read_log(srv_log)
+    presents = parse_presents(srv_text)
+    events = parse_lifecycle(srv_text)
+    require(not trace["errors"], f"client protocol error: {trace['errors']}")
+    require(
+        trace["toplevels"] == 1 and trace["title"] == "one",
+        f"unexpected client toplevel: {trace}",
+    )
+    require(
+        events in ([("map", 1)], [("map", 1), ("remove", 1)]),
+        f"unexpected lifecycle events: {events}",
+    )
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    print(
+        f"Nested qticc passed (parent={parent_kind}, child={name}, "
+        f"socket={ipc_sock.name} 0600, qticc={version}, "
+        f"json_flag={str(use_json_flag).lower()}, status={json.dumps(status)}, "
+        f"window={win['name']}#{win['id']} {win['width']}x{win['height']} group={win['group']}, "
+        f"presents={len(presents)}, exit=0, parent_ok=true)"
+    )
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
@@ -821,11 +1071,13 @@ if __name__ == "__main__":
         ("headless", "globals"): globals_check,
         ("headless", "map"): map_check,
         ("headless", "pixels"): pixels_check,
+        ("headless", "ipc"): ipc_check,
         ("nested", "resize"): nested_resize,
+        ("nested", "qticc"): nested_qticc,
     }
     key = tuple(sys.argv[1:])
     if key not in cases:
-        sys.exit("usage: session headless registry|globals|map|pixels | nested resize")
+        sys.exit("usage: session headless registry|globals|map|pixels|ipc | nested resize|qticc")
     binary = build_cli()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)

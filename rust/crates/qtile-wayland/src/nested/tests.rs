@@ -1,20 +1,29 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::{Backend, Pending, Presenter, WinitPump, WinitSource, resolve_parent, run_loop};
+use super::{
+    Backend, Pending, Presenter, Sockets, WinitPump, WinitSource, resolve_parent, run_loop,
+};
 use crate::{
     display::{
         self, State, step,
         tests::{Harness, Probe},
     },
+    ipc::IpcRuntime,
     render::Scene,
     shm,
     windows::Windows,
 };
 use calloop::{
-    EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory, channel, ping,
+    EventLoop, EventSource, LoopHandle, Poll, PostAction, Readiness, Token, TokenFactory, channel,
+    ping,
 };
 use qtile_core::{Core, OutputSize, WindowId, layout::Placement};
+use qtile_ipc::{
+    Reply, Request, Status, call,
+    server::{self, ServerConfig},
+};
 use rustix::fs::{MemfdFlags, memfd_create};
+use serde_json::{Value, json};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -36,7 +45,7 @@ use std::{
     env,
     error::Error,
     fs::{self, DirBuilder, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd},
         unix::{
@@ -63,7 +72,7 @@ const RED: u32 = 0xffff_0000;
 const GREEN: u32 = 0xff00_ff00;
 
 // Serialize process-global umask swaps in display::listen_in across parallel test threads.
-static UMASK_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 fn listen_locked(
     runtime: &Path,
@@ -71,6 +80,33 @@ fn listen_locked(
 ) -> Result<display::BoundSocket, Box<dyn Error>> {
     let _guard = UMASK_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     display::listen_in(runtime, skip)
+}
+
+fn bind_ipc_locked<'l>(
+    display: &str,
+    cache: &Path,
+    handle: &LoopHandle<'l, Pending>,
+) -> Result<(IpcRuntime<'l, Pending>, PathBuf, PathBuf), Box<dyn Error>> {
+    let path = server::socket_path(display, Some(cache.as_os_str()), None)?;
+    let lock = cache
+        .join("qtile")
+        .join(format!("qtilesocket.{display}.lock"));
+    let _guard = UMASK_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let ipc = IpcRuntime::bind(path.clone(), ServerConfig::default(), handle)?;
+    Ok((ipc, path, lock))
+}
+
+fn ipc_call(path: &Path, name: &str) -> (Status, Value) {
+    let stream = UnixStream::connect(path).unwrap();
+    let req = Request(
+        Vec::new(),
+        name.into(),
+        Vec::new(),
+        Default::default(),
+        true,
+    );
+    let Reply(status, value) = call(&stream, &req, Duration::from_secs(2)).unwrap();
+    (status, value)
 }
 
 struct TempDir(PathBuf);
@@ -662,6 +698,7 @@ fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(),
 
     // Bind failure or invalid initial size drops the owned child socket and lock without readiness.
     let size = OutputSize::new(12, 10).unwrap();
+    let cache = TempDir::new()?;
     for (fail_bind, init_size, needle) in [
         (true, (12, 10), "simulated bind failure"),
         (false, (32768, 32768), "initial nested window size"),
@@ -672,10 +709,12 @@ fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(),
         backend.fail_bind = fail_bind;
         shared.lock().unwrap().size = init_size;
         let events = EventLoop::<Pending>::try_new()?;
+        let (ipc, ipc_sock, ipc_lock) =
+            bind_ipc_locked(listener.name(), cache.path(), &events.handle())?;
         let mut ready = Vec::new();
         let err = run_loop(
             events,
-            listener,
+            Sockets { listener, ipc },
             backend,
             size,
             Core::new(size),
@@ -686,6 +725,9 @@ fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(),
         assert!(err.to_string().contains(needle), "{err}");
         assert!(ready.is_empty());
         assert!(!rt.join("qtile-1").exists() && !rt.join("qtile-1.lock").exists());
+        assert!(
+            fs::symlink_metadata(&ipc_sock).is_err() && fs::symlink_metadata(&ipc_lock).is_err()
+        );
         UnixStream::connect(&parent_path)?;
     }
 
@@ -750,6 +792,9 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
     }
 
     let events = EventLoop::<Pending>::try_new()?;
+    let cache = TempDir::new()?;
+    let (ipc, ipc_sock, ipc_lock) =
+        bind_ipc_locked(listener.name(), cache.path(), &events.handle())?;
     let (ev_tx, ev_rx) = channel::channel::<(WinitEvent, Option<mpsc::Sender<()>>)>();
     events
         .handle()
@@ -776,6 +821,8 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
     let log = Log::default();
     let driver_shared = Arc::clone(&shared);
     let driver_rt = rt.clone();
+    let driver_ipc = ipc_sock.clone();
+    let driver_ipc_lock = ipc_lock.clone();
     let driver = thread::spawn(move || {
         let guard = CloseGuard(ev_tx);
         let timeout = Duration::from_secs(2);
@@ -796,42 +843,13 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
         let sock = driver_rt.join("qtile-1");
         assert_eq!(fs::metadata(&sock).unwrap().mode() & 0o777, 0o600);
         assert!(driver_rt.join("qtile-1.lock").exists());
+        assert_eq!(
+            fs::symlink_metadata(&driver_ipc).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(fs::symlink_metadata(&driver_ipc_lock).is_ok());
 
-        // Resized waits for Redraw and arms request_redraw only once across dirty ticks.
-        driver_shared.lock().unwrap().size = (18, 12);
-        send_step(resized(18, 12, 1.0));
-        redraw_rx.recv_timeout(timeout).unwrap();
-        driver_shared.lock().unwrap().size = (20, 14);
-        send_step(resized(20, 14, 2.0));
-        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 1);
-        assert_eq!(driver_shared.lock().unwrap().binds, 1);
-        assert!(submit_rx.try_recv().is_err());
-        guard.0.send((WinitEvent::Redraw, None)).unwrap();
-        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
-
-        // Parent-initiated redraw commits even when no child surface is dirty.
-        guard.0.send((WinitEvent::Redraw, None)).unwrap();
-        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
-        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 1);
-
-        // Minimize pauses binds across separate dispatches; restore re-arms and waits for Redraw.
-        let binds = driver_shared.lock().unwrap().binds;
-        driver_shared.lock().unwrap().size = (0, 0);
-        send_step(resized(0, 0, 1.0));
-        send_step(WinitEvent::Redraw);
-        send_step(WinitEvent::Focus(false));
-        assert_eq!(driver_shared.lock().unwrap().binds, binds);
-        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 1);
-        assert!(submit_rx.try_recv().is_err());
-
-        driver_shared.lock().unwrap().size = (20, 14);
-        send_step(resized(20, 14, 1.0));
-        redraw_rx.recv_timeout(timeout).unwrap();
-        assert!(submit_rx.try_recv().is_err());
-        guard.0.send((WinitEvent::Redraw, None)).unwrap();
-        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
-
-        // A damage-less dirty commit still forces a commit on Redraw for coalesced configures.
+        // Map one real toplevel over the nested child socket and flush its initial redraw.
         let conn = Connection::from_socket(UnixStream::connect(&sock).unwrap()).unwrap();
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -853,7 +871,8 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
             .as_ref()
             .unwrap()
             .get_xdg_surface(&wl, &qh, ());
-        let _top = xdg.get_toplevel(&qh, ());
+        let top = xdg.get_toplevel(&qh, ());
+        top.set_title("one".into());
         wl.commit();
         queue.roundtrip(&mut probe).unwrap();
         xdg.ack_configure(*probe.serials.last().unwrap());
@@ -863,8 +882,71 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
         queue.roundtrip(&mut probe).unwrap();
         redraw_rx.recv_timeout(timeout).unwrap();
         guard.0.send((WinitEvent::Redraw, None)).unwrap();
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (12, 10));
+
+        // Hold a partial IPC request open across queries, resize, redraw, minimize, and restore.
+        let mut stalled = UnixStream::connect(&driver_ipc).unwrap();
+        stalled.set_read_timeout(Some(timeout)).unwrap();
+        stalled.write_all(b"[[], \"stat").unwrap();
+        assert_eq!(
+            ipc_call(&driver_ipc, "status"),
+            (Status::Success, json!("OK"))
+        );
+        assert_eq!(
+            ipc_call(&driver_ipc, "windows"),
+            (
+                Status::Success,
+                json!([{"id": 1, "name": "one", "group": "a", "x": 0, "y": 0, "width": 12, "height": 10, "visible": true}]),
+            )
+        );
+        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 1);
+
+        // Resized waits for Redraw and arms request_redraw only once across dirty ticks.
+        driver_shared.lock().unwrap().size = (18, 12);
+        send_step(resized(18, 12, 1.0));
+        redraw_rx.recv_timeout(timeout).unwrap();
+        driver_shared.lock().unwrap().size = (20, 14);
+        send_step(resized(20, 14, 2.0));
+        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 2);
+        assert_eq!(driver_shared.lock().unwrap().binds, 2);
+        assert!(submit_rx.try_recv().is_err());
+        guard.0.send((WinitEvent::Redraw, None)).unwrap();
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
+        assert_eq!(
+            ipc_call(&driver_ipc, "windows"),
+            (
+                Status::Success,
+                json!([{"id": 1, "name": "one", "group": "a", "x": 0, "y": 0, "width": 20, "height": 14, "visible": true}]),
+            )
+        );
+
+        // Parent-initiated redraw commits even when no child surface is dirty.
+        guard.0.send((WinitEvent::Redraw, None)).unwrap();
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
+        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 2);
+
+        // Minimize pauses binds across separate dispatches; restore re-arms and waits for Redraw.
+        let binds = driver_shared.lock().unwrap().binds;
+        driver_shared.lock().unwrap().size = (0, 0);
+        send_step(resized(0, 0, 1.0));
+        send_step(WinitEvent::Redraw);
+        send_step(WinitEvent::Focus(false));
+        assert_eq!(
+            ipc_call(&driver_ipc, "status"),
+            (Status::Success, json!("OK"))
+        );
+        assert_eq!(driver_shared.lock().unwrap().binds, binds);
+        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 2);
+        assert!(submit_rx.try_recv().is_err());
+
+        driver_shared.lock().unwrap().size = (20, 14);
+        send_step(resized(20, 14, 1.0));
+        redraw_rx.recv_timeout(timeout).unwrap();
+        assert!(submit_rx.try_recv().is_err());
+        guard.0.send((WinitEvent::Redraw, None)).unwrap();
         assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
 
+        // A damage-less dirty commit still forces a commit on Redraw for coalesced configures.
         let binds_before = driver_shared.lock().unwrap().binds;
         let _ = wl.frame(&qh, 1);
         wl.commit();
@@ -884,11 +966,12 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
             .unwrap();
         ack_rx.recv_timeout(timeout).unwrap();
         drop(guard);
+        (stalled, conn)
     });
 
     let result = run_loop(
         events,
-        listener,
+        Sockets { listener, ipc },
         backend,
         size,
         Core::new(size),
@@ -900,20 +983,22 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
     );
     let joined = driver.join();
     result?;
-    joined.expect("driver thread panicked");
+    let (mut stalled, _conn) = joined.expect("driver thread panicked");
 
     assert_eq!(shared.lock().unwrap().binds, 7);
     assert_eq!(
         log.text(),
         "qtile: present 1 12x10\n\
-         qtile: present 2 20x14\n\
+         qtile: map 1\n\
+         qtile: present 2 12x10\n\
          qtile: present 3 20x14\n\
          qtile: present 4 20x14\n\
-         qtile: map 1\n\
          qtile: present 5 20x14\n\
          qtile: present 6 20x14\n"
     );
     assert!(!rt.join("qtile-1").exists() && !rt.join("qtile-1.lock").exists());
+    assert!(fs::symlink_metadata(&ipc_sock).is_err() && fs::symlink_metadata(&ipc_lock).is_err());
+    assert_eq!(stalled.read(&mut [0u8; 1])?, 0);
     UnixStream::connect(&parent_path)?;
     Ok(())
 }

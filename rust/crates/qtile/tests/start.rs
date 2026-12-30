@@ -27,13 +27,26 @@ fn run_with_deadline(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
     child.wait_with_output()
 }
 
-#[test]
-fn bind_failure_does_not_claim_readiness_or_replace_occupied_paths() -> io::Result<()> {
+fn private_tempdir() -> io::Result<tempfile::TempDir> {
     // Socket paths must fit sun_path even under a long Cargo target directory.
-    let runtime = tempfile::Builder::new()
+    tempfile::Builder::new()
         .prefix("")
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+        .tempdir()
+}
+
+fn dir_entries(path: &std::path::Path) -> io::Result<Vec<fs::DirEntry>> {
+    match fs::read_dir(path) {
+        Ok(entries) => entries.collect(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+#[test]
+fn bind_failure_does_not_claim_readiness_or_replace_occupied_paths() -> io::Result<()> {
+    let runtime = private_tempdir()?;
+    let cache = private_tempdir()?;
     let live = runtime.path().join("qtile-1");
     let _owner = UnixListener::bind(&live)?;
     for i in 2..=32 {
@@ -49,6 +62,7 @@ fn bind_failure_does_not_claim_readiness_or_replace_occupied_paths() -> io::Resu
             "../../fixtures/slice.toml",
         ])
         .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_CACHE_HOME", cache.path())
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET");
@@ -80,10 +94,9 @@ fn bind_failure_does_not_claim_readiness_or_replace_occupied_paths() -> io::Resu
 
 #[test]
 fn fd_exhaustion_cleans_up_lock_and_allows_restart() -> io::Result<()> {
-    let runtime = tempfile::Builder::new()
-        .prefix("")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let runtime = private_tempdir()?;
+    let cache = private_tempdir()?;
+    let ipc_dir = cache.path().join("qtile");
     let mut saw_emfile = false;
     let mut started = false;
     let deadline = Duration::from_secs(5);
@@ -102,6 +115,7 @@ fn fd_exhaustion_cleans_up_lock_and_allows_restart() -> io::Result<()> {
             "../../fixtures/slice.toml",
         ])
         .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_CACHE_HOME", cache.path())
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
@@ -149,6 +163,11 @@ fn fd_exhaustion_cleans_up_lock_and_allows_restart() -> io::Result<()> {
                 leftover.is_empty(),
                 "fd_limit={fd_limit} left runtime files behind ({err}): {leftover:?}"
             );
+            let ipc_leftover = dir_entries(&ipc_dir)?;
+            assert!(
+                ipc_leftover.is_empty(),
+                "fd_limit={fd_limit} left IPC files behind ({err}): {ipc_leftover:?}"
+            );
             continue;
         }
         assert_eq!(ready.trim(), "qtile-1");
@@ -169,6 +188,11 @@ fn fd_exhaustion_cleans_up_lock_and_allows_restart() -> io::Result<()> {
         );
         let leftover: Vec<_> = fs::read_dir(runtime.path())?.collect::<Result<_, _>>()?;
         assert!(leftover.is_empty(), "socket leaked on stop: {leftover:?}");
+        let ipc_leftover = dir_entries(&ipc_dir)?;
+        assert!(
+            ipc_leftover.is_empty(),
+            "IPC socket leaked on stop: {ipc_leftover:?}"
+        );
         started = true;
         break;
     }

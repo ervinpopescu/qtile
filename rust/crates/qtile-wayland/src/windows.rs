@@ -134,6 +134,10 @@ impl Windows {
         self.by_id.contains_key(&id)
     }
 
+    pub(crate) fn title(&self, id: WindowId) -> Option<&str> {
+        Some(self.entries.get(self.by_id.get(&id)?)?.title.as_str())
+    }
+
     /// Yield visible, live mapped windows in front-to-back stacking order.
     pub(crate) fn visible_top_down(&self) -> impl Iterator<Item = SceneWindow<'_>> {
         self.order.iter().rev().filter_map(|&id| {
@@ -403,10 +407,6 @@ impl Windows {
 
 #[cfg(test)]
 impl Windows {
-    pub(crate) fn title(&self, id: WindowId) -> Option<&str> {
-        Some(self.entries.get(self.by_id.get(&id)?)?.title.as_str())
-    }
-
     pub(crate) fn is_visible(&self, id: WindowId) -> Option<bool> {
         Some(self.entries.get(self.by_id.get(&id)?)?.placement.is_some())
     }

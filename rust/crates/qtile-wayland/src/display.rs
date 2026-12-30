@@ -1,5 +1,5 @@
 //! Shared Wayland display, core terminal globals and headless event loop.
-use crate::{headless::Headless, seat, shm, windows::Windows, xdg};
+use crate::{headless::Headless, ipc, seat, shm, windows::Windows, xdg};
 use calloop::{
     EventLoop, Interest, LoopHandle, Mode, PostAction,
     generic::Generic,
@@ -770,6 +770,7 @@ pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Bo
     let mut display = Display::<State>::new()?;
     let listener = listen_in(&runtime_dir()?, None)?;
     let name = listener.name().to_owned();
+    let mut ipc = ipc::IpcRuntime::bind_env(&name, &handle)?;
     let mut state = State::new(&display.handle(), name.clone(), size, core, debug_log())?;
     let mut backend = Headless::new(size)?;
     attach_display(&handle, listener, &display, &state)?;
@@ -782,6 +783,9 @@ pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Bo
         backend.schedule(&handle, state.dirty, |flags| flags.tick = true)?;
         events.dispatch(None, &mut flags)?;
         step(&mut display, &mut state)?;
+        if !flags.stop {
+            ipc.poll(|req| ipc::dispatch(&state, req))?;
+        }
         if !flags.stop && mem::take(&mut flags.tick) {
             backend.on_tick(&mut state)?;
             // Flush frame callbacks and reap any client killed by a bad SHM map during render.
