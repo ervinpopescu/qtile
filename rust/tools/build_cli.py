@@ -34,3 +34,7 @@ def build_cli(*, portable=False, features=()):
         ):
             return Path(event["executable"])
     raise ValueError("Cargo did not report a qtile-rs executable")
+
+
+if __name__ == "__main__":
+    print(build_cli())
