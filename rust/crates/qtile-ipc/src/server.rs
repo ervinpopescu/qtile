@@ -2,6 +2,7 @@
 
 use crate::{
     Reply, Request, Status,
+    events::SubscribeRequest,
     wire::{LIMIT, TOO_LARGE},
 };
 use rustix::{
@@ -199,6 +200,19 @@ pub enum PeerInterest {
     Closed,
 }
 
+/// Disposition returned by a request handler for [`IpcServer::service_peer_with`].
+pub enum RequestAction {
+    Reply(Reply),
+    Subscribe(SubscribeRequest),
+}
+
+/// Result of servicing one peer when `subscribe` handoff is enabled.
+#[derive(Debug)]
+pub enum PeerOutcome {
+    Interest(PeerInterest),
+    Subscribe(UnixStream, SubscribeRequest),
+}
+
 enum PeerState {
     Reading(Vec<u8>),
     PendingDecode(Vec<u8>),
@@ -245,15 +259,17 @@ fn encode_reply(reply: &Reply) -> Vec<u8> {
     }
 }
 
-fn decode_and_handle(bytes: &[u8], handle: &mut impl FnMut(Request) -> Reply) -> Vec<u8> {
-    let reply = match std::str::from_utf8(bytes) {
-        Err(_) => error_reply("invalid UTF-8 IPC request"),
+fn decode_and_handle(
+    bytes: &[u8],
+    handle: &mut impl FnMut(Request) -> RequestAction,
+) -> RequestAction {
+    match std::str::from_utf8(bytes) {
+        Err(_) => RequestAction::Reply(error_reply("invalid UTF-8 IPC request")),
         Ok(text) => match serde_json::from_str::<Request>(text) {
-            Err(_) => error_reply("invalid JSON IPC request"),
+            Err(_) => RequestAction::Reply(error_reply("invalid JSON IPC request")),
             Ok(request) => handle(request),
         },
-    };
-    encode_reply(&reply)
+    }
 }
 
 impl IpcServer {
@@ -455,8 +471,35 @@ impl IpcServer {
         budget: &mut usize,
         handle: &mut impl FnMut(Request) -> Reply,
     ) -> PeerInterest {
+        match self.service_peer_budgeted_with(id, now, budget, &mut |req| {
+            RequestAction::Reply(handle(req))
+        }) {
+            PeerOutcome::Interest(interest) => interest,
+            PeerOutcome::Subscribe(_, _) => PeerInterest::Closed,
+        }
+    }
+
+    /// Perform bounded non-blocking I/O for one peer, allowing `subscribe` stream handoff on EOF.
+    pub fn service_peer_with(
+        &mut self,
+        id: PeerId,
+        now: Instant,
+        handle: &mut impl FnMut(Request) -> RequestAction,
+    ) -> PeerOutcome {
+        let mut budget = self.config.max_io_bytes_per_tick;
+        self.service_peer_budgeted_with(id, now, &mut budget, handle)
+    }
+
+    /// Like [`Self::service_peer_budgeted`], allowing `subscribe` stream handoff on EOF.
+    pub fn service_peer_budgeted_with(
+        &mut self,
+        id: PeerId,
+        now: Instant,
+        budget: &mut usize,
+        handle: &mut impl FnMut(Request) -> RequestAction,
+    ) -> PeerOutcome {
         let Some(peer) = self.peers.get_mut(&id) else {
-            return PeerInterest::Closed;
+            return PeerOutcome::Interest(PeerInterest::Closed);
         };
         let mut close_peer = false;
 
@@ -491,7 +534,7 @@ impl IpcServer {
                         }
                     }
                     Err(Errno::INTR) => continue,
-                    Err(Errno::AGAIN) => return PeerInterest::Read,
+                    Err(Errno::AGAIN) => return PeerOutcome::Interest(PeerInterest::Read),
                     Err(_) => {
                         close_peer = true;
                         break;
@@ -500,10 +543,10 @@ impl IpcServer {
             }
             if close_peer {
                 self.peers.remove(&id);
-                return PeerInterest::Closed;
+                return PeerOutcome::Interest(PeerInterest::Closed);
             }
             let Some(next) = transition else {
-                return PeerInterest::Read;
+                return PeerOutcome::Interest(PeerInterest::Read);
             };
             peer.state = next;
         }
@@ -512,15 +555,24 @@ impl IpcServer {
             let cost = buf.len().max(1);
             // Defer until budget covers the frame, or is a full tick so frames > budget progress.
             if *budget < cost.min(self.config.max_io_bytes_per_tick) {
-                return PeerInterest::Read;
+                return PeerOutcome::Interest(PeerInterest::Read);
             }
             *budget = budget.saturating_sub(cost);
             peer.last_activity = now;
-            let reply_bytes = decode_and_handle(buf, handle);
-            peer.state = PeerState::Writing {
-                buf: reply_bytes,
-                pos: 0,
-            };
+            match decode_and_handle(buf, handle) {
+                RequestAction::Reply(reply) => {
+                    peer.state = PeerState::Writing {
+                        buf: encode_reply(&reply),
+                        pos: 0,
+                    };
+                }
+                RequestAction::Subscribe(sub) => {
+                    return match self.peers.remove(&id) {
+                        Some(peer) => PeerOutcome::Subscribe(peer.stream, sub),
+                        None => PeerOutcome::Interest(PeerInterest::Closed),
+                    };
+                }
+            }
         }
 
         if let PeerState::Writing { buf, pos } = &mut peer.state {
@@ -559,9 +611,9 @@ impl IpcServer {
 
         if close_peer {
             self.peers.remove(&id);
-            PeerInterest::Closed
+            PeerOutcome::Interest(PeerInterest::Closed)
         } else {
-            PeerInterest::Write
+            PeerOutcome::Interest(PeerInterest::Write)
         }
     }
 

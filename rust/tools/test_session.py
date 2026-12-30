@@ -560,3 +560,56 @@ def test_cmd_obj_forwards_timeout(monkeypatch):
         (["qtile", "cmd-obj", "-f", "status"], "qtile-1", 1.5),
         (["qtile", "cmd-obj", "-f", "restart"], "qtile-1", 2.25),
     ]
+
+
+def test_parse_ndjson_and_check_events():
+    parse = SESSION["parse_ndjson"]
+    assert parse("") == []
+    assert parse('{"seq":1') == []
+    assert parse('{"seq":1}\n{"seq":2}\n{"seq":3') == [{"seq": 1}, {"seq": 2}]
+    with pytest.raises(RuntimeError, match="invalid event JSON"):
+        parse("{bad\n")
+
+    check_ack = SESSION["check_subscribe_ack"]
+    want_events = ["client_managed", "client_focus"]
+    assert check_ack('{"ok":true,"events":["client_managed","client_focus"]}', want_events) == {
+        "ok": True,
+        "events": want_events,
+    }
+    for bad in [
+        "{",
+        '{"ok":1,"events":["client_managed","client_focus"]}',
+        '{"ok":false,"events":["client_managed","client_focus"]}',
+        '{"ok":true,"events":["client_focus"]}',
+        '{"ok":true,"events":["client_managed","client_focus"],"extra":1}',
+    ]:
+        with pytest.raises(RuntimeError):
+            check_ack(bad, want_events)
+
+    check_stream = SESSION["check_event_stream"]
+    expected = [
+        {"event": "client_managed", "window_id": 1, "group": "a"},
+        {"event": "client_focus", "window_id": 1},
+        {"event": "client_killed", "window_id": 1},
+        {"event": "client_focus"},
+    ]
+    good = [
+        {"seq": 1, **expected[0]},
+        {"seq": 2, **expected[1]},
+        {"seq": 10, **expected[2]},
+        {"seq": 11, **expected[3]},
+    ]
+    check_stream(good, expected)
+    for bad, pattern in [
+        (["x"], "expected event object"),
+        ([{**good[0], "seq": True}, *good[1:]], "bad event seq"),
+        ([{**good[0], "seq": 0}, *good[1:]], "bad event seq"),
+        ([good[0], {**good[1], "seq": 1}, *good[2:]], "non-increasing event seq"),
+        (good[:-1], "event count mismatch"),
+        ([good[0], {**good[2], "seq": 2}, {**good[1], "seq": 3}, good[3]], "event mismatch"),
+        ([good[0], {**good[1], "window_id": 2}, *good[2:]], "event mismatch"),
+        ([good[0], {**good[1], "window_id": True}, *good[2:]], "event mismatch"),
+        ([*good[:-1], {**good[3], "window_id": None}], "event mismatch"),
+    ]:
+        with pytest.raises(RuntimeError, match=pattern):
+            check_stream(bad, expected)

@@ -5,8 +5,14 @@ use calloop::{
     generic::Generic,
     signals::{Signal, Signals},
 };
-use qtile_core::{Core, Event, OutputSize};
+use qtile_core::{
+    Core, Event, GroupId, OutputSize,
+    command::{CommandError, Target},
+    layout::Layout,
+};
+use qtile_ipc::events::EventKind;
 use rustix::fs::{FlockOperation, flock};
+use serde_json::{Map, Value};
 use smithay::{
     backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
     reexports::wayland_server::{
@@ -61,6 +67,7 @@ pub(crate) struct State {
     pub(crate) xdg: XdgShellState,
     pub(crate) core: Core,
     pub(crate) windows: Windows,
+    pub(crate) events: Vec<ipc::LiveEvent>,
     output_size: OutputSize,
     outputs: Vec<Weak<WlOutput>>,
     pub(crate) dirty: bool,
@@ -117,12 +124,88 @@ impl State {
             xdg: XdgShellState::new_with_capabilities::<Self>(display, []),
             core,
             windows: Windows::default(),
+            events: Vec::new(),
             output_size: size,
             outputs: Vec::new(),
             dirty: true,
             dead_clients: Arc::default(),
             log,
         })
+    }
+
+    pub(crate) fn emit(
+        &mut self,
+        kind: EventKind,
+        window_id: Option<u64>,
+        group: Option<String>,
+        layout: Option<String>,
+    ) {
+        self.events.push(ipc::LiveEvent {
+            kind,
+            window_id,
+            group,
+            layout,
+        });
+    }
+
+    /// Run one command on `Core`, apply its effects, and emit resulting layout changes.
+    pub(crate) fn dispatch_command(
+        &mut self,
+        target: &Target,
+        name: &str,
+        args: &[Value],
+        kwargs: &Map<String, Value>,
+        lifted: bool,
+    ) -> Result<Value, CommandError> {
+        let read_only = matches!(
+            name,
+            "status" | "windows" | "get_groups" | "get_screens" | "info" | "commands" | "items"
+        );
+        let before = (!read_only).then(|| {
+            let layouts: Vec<(GroupId, usize)> = self
+                .core
+                .group_entries()
+                .map(|(id, g)| (id, g.layout_index))
+                .collect();
+            (self.core.active_group_id(), layouts)
+        });
+        let output = self.core.dispatch(target, name, args, kwargs, lifted)?;
+        if !output.effects.is_empty() {
+            xdg::apply(self, &output.effects);
+        }
+        if let Some((prev_active, prev_layouts)) = before {
+            let active = self.core.active_group_id();
+            let switched = active != prev_active;
+            // Both group_entries passes are sorted by GroupId, so diff in lockstep in O(N).
+            let mut prev = prev_layouts.into_iter().peekable();
+            let mut changed = Vec::new();
+            for (id, g) in self.core.group_entries() {
+                while prev.next_if(|&(pid, _)| pid < id).is_some() {}
+                // Skip no-op 0 -> 0 cycles on single-layout groups (unlike baseline use_layout).
+                let idx_changed = prev
+                    .next_if(|&(pid, _)| pid == id)
+                    .is_some_and(|(_, idx)| idx != g.layout_index);
+                if !(idx_changed || (switched && active == Some(id))) {
+                    continue;
+                }
+                if let Some(layout) = g.layouts.get(g.layout_index) {
+                    let layout_name = match layout {
+                        Layout::Max(_) => "max",
+                        Layout::Columns(_) => "columns",
+                    };
+                    changed.push((g.name.clone(), layout_name));
+                }
+            }
+            for (group, layout) in changed {
+                self.emit(
+                    EventKind::LayoutChange,
+                    None,
+                    Some(group),
+                    Some(layout.into()),
+                );
+            }
+        }
+        Ok(output.value)
     }
 
     /// Feed a new output size through Core, reconfigure windows, and notify bound outputs.
@@ -703,7 +786,7 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
 }
 
 pub(crate) fn debug_log() -> Option<Box<dyn Write>> {
-    // shortcut: emit map/remove IDs and frame/present traces on stderr under WAYLAND_DEBUG=server|1, replace with IPC in S13/S18.
+    // shortcut: emit map/remove IDs and frame/present traces on stderr under WAYLAND_DEBUG=server|1, replace with IPC in S19/phase 2.
     matches!(env::var_os("WAYLAND_DEBUG"), Some(v) if v == "1" || v == "server")
         .then(|| Box::new(io::stderr()) as Box<dyn Write>)
 }
@@ -783,17 +866,16 @@ pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Bo
         backend.schedule(&handle, state.dirty, |flags| flags.tick = true)?;
         events.dispatch(None, &mut flags)?;
         step(&mut display, &mut state)?;
-        let mut ipc_handled = false;
-        if !flags.stop {
-            ipc.poll(|req| {
-                ipc_handled = true;
-                ipc::dispatch(&mut state, req)
-            })?;
-        }
+        let ipc_handled = if !flags.stop {
+            ipc.service(&mut state)?
+        } else {
+            false
+        };
         if !flags.stop && mem::take(&mut flags.tick) {
             backend.on_tick(&mut state)?;
             // Flush frame callbacks and reap any client killed by a bad SHM map during render.
             step(&mut display, &mut state)?;
+            ipc.publish(state.events.drain(..))?;
         } else if ipc_handled {
             // Flush configures and focus events without waiting for the next frame tick.
             display.flush_clients()?;

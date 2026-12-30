@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod events;
 pub mod selectors;
 pub mod server;
 mod wire;

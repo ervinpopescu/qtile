@@ -1,8 +1,9 @@
 use qtile_ipc::{
     Reply, Request, Status, call,
+    events::{EventKind, SubscribeRequest, SubscriberHub, SubscriberState},
     server::{
-        IpcServer, PeerId, PeerInterest, ServerConfig, cache_dir, discover_socket, socket_path,
-        validate_display,
+        IpcServer, PeerId, PeerInterest, PeerOutcome, RequestAction, ServerConfig, cache_dir,
+        discover_socket, socket_path, validate_display,
     },
 };
 use rustix::net::sockopt;
@@ -574,5 +575,64 @@ fn large_frames_defer_decode_until_budget_allows() -> io::Result<()> {
         let Reply(status, value) = read_reply(stream)?;
         assert_eq!((status, value), (Status::Success, json!({"cmd": name})));
     }
+    Ok(())
+}
+
+#[test]
+fn hands_off_subscribe_peer_only_after_half_close() -> io::Result<()> {
+    let tmp = TempDir::new()?;
+    let path = tmp.qtile_dir().join("qtilesocket.test");
+    let mut server = IpcServer::bind(path.clone(), ServerConfig::default())?;
+    let mut hub = SubscriberHub::with_limits(1, 4096, 8);
+    let now = Instant::now();
+    let mut route = |req: Request| match SubscribeRequest::from_request(&req) {
+        Ok(Some(sub)) => RequestAction::Subscribe(sub),
+        Err(msg) => RequestAction::Reply(Reply(Status::CommandError, json!(msg))),
+        Ok(None) => RequestAction::Reply(echo(req)),
+    };
+
+    let mut client = connect(&path)?;
+    client.write_all(br#"[[],"subscribe",["client_focus"],{},true]"#)?;
+    let id = *server
+        .accept_pending(now)?
+        .first()
+        .ok_or_else(|| io::Error::other("missing peer"))?;
+    assert!(matches!(
+        server.service_peer_with(id, now, &mut route),
+        PeerOutcome::Interest(PeerInterest::Read)
+    ));
+
+    client.shutdown(Shutdown::Write)?;
+    let PeerOutcome::Subscribe(stream, sub) = server.service_peer_with(id, now, &mut route) else {
+        return Err(io::Error::other("expected subscribe handoff"));
+    };
+    assert_eq!(server.peer_count(), 0);
+    assert!(server.peer_fd(id).is_none() && server.next_deadline().is_none());
+    assert!(sub.events.contains(&EventKind::ClientFocus));
+    assert!(hub.has_capacity());
+    let sub_id = hub.add_subscriber(stream, sub.events)?;
+    assert!(!hub.has_capacity());
+    assert_eq!(hub.flush_subscriber(sub_id, 4096).0, SubscriberState::Idle);
+    drop(hub);
+    let mut ack = String::new();
+    client.read_to_string(&mut ack)?;
+    assert_eq!(ack, "{\"ok\":true,\"events\":[\"client_focus\"]}\n");
+
+    let mut bad = connect(&path)?;
+    bad.write_all(br#"[[],"subscribe",["nope"],{},true]"#)?;
+    bad.shutdown(Shutdown::Write)?;
+    let bad_id = *server
+        .accept_pending(now)?
+        .first()
+        .ok_or_else(|| io::Error::other("missing bad peer"))?;
+    assert!(matches!(
+        server.service_peer_with(bad_id, now, &mut route),
+        PeerOutcome::Interest(PeerInterest::Closed)
+    ));
+    let Reply(status, value) = read_reply(bad)?;
+    assert_eq!(
+        (status, value),
+        (Status::CommandError, json!("unknown event: nope"))
+    );
     Ok(())
 }

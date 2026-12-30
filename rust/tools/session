@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -1297,6 +1298,298 @@ def route_check(directory, binary):
     )
 
 
+def parse_ndjson(text):
+    end = text.rfind("\n")
+    if end == -1:
+        return []
+    return [parse_json(line, "event") for line in text[:end].split("\n")]
+
+
+def check_subscribe_ack(line, expected_events):
+    ack = parse_json(line, "subscribe ack")
+    require(
+        exact_dict(ack, {"ok": True, "events": expected_events}),
+        f"unexpected subscribe ack: {ack!r}",
+    )
+    return ack
+
+
+def check_event_stream(events, expected):
+    prev_seq = 0
+    for ev in events:
+        require(isinstance(ev, dict), f"expected event object: {ev!r}")
+        seq = ev.get("seq")
+        require(
+            isinstance(seq, int) and not isinstance(seq, bool) and seq > 0,
+            f"bad event seq: {ev!r}",
+        )
+        require(seq > prev_seq, f"non-increasing event seq: {prev_seq} -> {seq}")
+        prev_seq = seq
+    require(len(events) == len(expected), f"event count mismatch: {events!r} vs {expected!r}")
+    for ev, want in zip(events, expected):
+        body = {k: v for k, v in ev.items() if k != "seq"}
+        require(exact_dict(body, want), f"event mismatch: got {ev!r}, want {want!r}")
+
+
+def wait_subscriber_ready(proc, err_log, timeout):
+    # qtile-rs subscribe consumes the ack silently; wait for a connected socket, then sleep in
+    # poll/read (after send + SHUT_WR), before issuing a barrier RPC on the server loop.
+    deadline = time.monotonic() + timeout
+    while True:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"subscriber exited {proc.returncode} before ready: {read_log(err_log).strip()}"
+            )
+        try:
+            inodes = set()
+            for entry in Path(f"/proc/{proc.pid}/fd").iterdir():
+                target = os.readlink(entry)
+                if target.startswith("socket:[") and target.endswith("]"):
+                    inodes.add(target[8:-1])
+            connected = False
+            if inodes:
+                for line in Path("/proc/net/unix").read_text().splitlines()[1:]:
+                    fields = line.split()
+                    if len(fields) >= 7 and fields[5] == "03" and fields[6] in inodes:
+                        connected = True
+                        break
+            if connected:
+                state = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+                if state == "S":
+                    return
+        except FileNotFoundError:
+            pass
+        require(
+            time.monotonic() < deadline,
+            f"timed out waiting for subscriber: {read_log(err_log).strip()}",
+        )
+        time.sleep(0.01)
+
+
+def wait_events(proc, out_log, err_log, count, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        events = parse_ndjson(read_log(out_log))
+        if len(events) >= count:
+            return events
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"subscriber exited {proc.returncode} with {events!r}: "
+                f"{read_log(err_log).strip()}"
+            )
+        require(
+            time.monotonic() < deadline,
+            f"timed out waiting for {count} events, got {events!r}: {read_log(err_log).strip()}",
+        )
+        time.sleep(0.02)
+
+
+def read_socket_line(sock):
+    buf = bytearray()
+    while len(buf) < 4096:
+        byte = sock.recv(1)
+        require(bool(byte), "subscriber closed before acknowledgment")
+        if byte == b"\n":
+            return buf.decode()
+        buf.extend(byte)
+    raise RuntimeError("subscriber acknowledgment line too long")
+
+
+def raw_ipc_call(sock_path, payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        conn.connect(str(sock_path))
+        conn.sendall(payload)
+        conn.shutdown(socket.SHUT_WR)
+        chunks = []
+        while chunk := conn.recv(4096):
+            chunks.append(chunk)
+    return parse_json(b"".join(chunks).decode(), "IPC reply")
+
+
+def events_check(directory, binary):
+    cache, env = private_env(directory)
+    sub_events = ["client_managed", "client_focus", "client_killed"]
+    all_events = [*sub_events, "layout_change"]
+    sub_cmd = [binary, "subscribe", *sub_events]
+    sub_expected = [os.fsencode(arg) for arg in sub_cmd]
+    with (
+        tempfile.TemporaryDirectory(prefix="qev-") as ctrl,
+        tempfile.TemporaryFile("a+b") as srv_log,
+        tempfile.TemporaryFile("a+b") as cli_log,
+        tempfile.TemporaryFile("a+b") as sub_out,
+        tempfile.TemporaryFile("a+b") as sub_err,
+    ):
+        gate = Path(ctrl) / "go"
+        sub = None
+        try:
+            with server(dict(env, WAYLAND_DEBUG="server"), binary, stderr=srv_log) as (
+                name,
+                _,
+                _,
+            ):
+                ipc_sock, ipc_lock = check_ipc_socket(cache, name)
+                initial = parse_frames(read_log(srv_log))
+                require(len(initial) == 1, f"expected one initial frame sample, got {initial}")
+                bg_seq, bg0, bg1 = initial[0]
+                bg = (bg0, bg1)
+
+                sub = subprocess.Popen(
+                    sub_cmd,
+                    cwd=ROOT,
+                    env=dict(env, WAYLAND_DISPLAY=name),
+                    stdin=subprocess.DEVNULL,
+                    stdout=sub_out,
+                    stderr=sub_err,
+                )
+                wait_subscriber_ready(sub, sub_err, 5)
+                before = parse_json(
+                    cmd_obj(binary, env, name, "-o", "root", "-f", "windows"), "windows"
+                )
+                require(before == [], f"expected empty initial windows: {before!r}")
+
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stalled:
+                    stalled.settimeout(2)
+                    stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256)
+                    stalled.connect(str(ipc_sock))
+                    req = json.dumps([[], "subscribe", all_events, {}, True]).encode()
+                    stalled.sendall(req)
+                    stalled.shutdown(socket.SHUT_WR)
+                    check_subscribe_ack(read_socket_line(stalled), all_events)
+
+                    poller = select.poll()
+                    poller.register(stalled, 0)
+                    next_b = b'[[],"next_layout",["b"],{},true]'
+                    sent = 0
+
+                    def stalled_dropped(timeout_ms=0):
+                        return any(mask & select.POLLHUP for _, mask in poller.poll(timeout_ms))
+
+                    def push_until(limit):
+                        nonlocal sent
+                        while sent < limit and not stalled_dropped():
+                            reply = raw_ipc_call(ipc_sock, next_b)
+                            require(
+                                reply == [0, None], f"unexpected next_layout reply: {reply!r}"
+                            )
+                            sent += 1
+
+                    with color_foot(env, name, "one", gate, cli_log) as foot:
+                        first = wait_frame(
+                            srv_log, bg_seq, (COLOR_A, COLOR_A), 15, ((foot, cli_log),)
+                        )
+                        win = check_ipc_windows(
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "windows"), "one"
+                        )
+                        focus = parse_json(
+                            cmd_obj(binary, env, name, "-o", "window", "-f", "info"), "focus"
+                        )
+                        require(exact_dict(focus, win), f"focus mismatch: {focus!r} vs {win!r}")
+                        managed = {
+                            "event": "client_managed",
+                            "window_id": win["id"],
+                            "group": win["group"],
+                        }
+                        focused = {"event": "client_focus", "window_id": win["id"]}
+                        check_event_stream(
+                            wait_events(sub, sub_out, sub_err, 2, 5), [managed, focused]
+                        )
+
+                        # Stall the second reader with unread events, then verify status and
+                        # frame progress before driving its bounded queue past overflow.
+                        push_until(300)
+                        status = cmd_obj(binary, env, name, "-o", "root", "-f", "status").strip()
+                        require(status == "OK", f"unexpected status while stalled: {status!r}")
+                        gate.touch()
+                        second = wait_frame(
+                            srv_log, first[0], (COLOR_B, COLOR_B), 8, ((foot, cli_log),)
+                        )
+                        # shortcut: caps overflow burst at 4000 events (~3 MiB skb budget), scale from wmem_default on tuned hosts.
+                        push_until(4000)
+                        require(
+                            stalled_dropped(200),
+                            f"stalled subscriber not dropped after {sent} events",
+                        )
+                        status_after = cmd_obj(
+                            binary, env, name, "-o", "root", "-f", "status"
+                        ).strip()
+                        require(status_after == "OK", f"unexpected status: {status_after!r}")
+                        groups = parse_json(
+                            cmd_obj(binary, env, name, "-o", "root", "-f", "get_groups"),
+                            "groups",
+                        )
+                        want_b = "columns" if sent % 2 else "max"
+                        require(
+                            groups["b"]["layout"] == want_b,
+                            f"group b layout mismatch: {groups!r}, want {want_b}",
+                        )
+                        chunks = []
+                        while chunk := stalled.recv(65536):
+                            chunks.append(chunk)
+                        stalled_events = parse_ndjson(b"".join(chunks).decode(errors="replace"))
+                        require(
+                            3 <= len(stalled_events) < 2 + sent,
+                            f"expected truncated stalled stream: {len(stalled_events)} vs {2 + sent}",
+                        )
+                        expected_stalled = [managed, focused] + [
+                            {
+                                "event": "layout_change",
+                                "group": "b",
+                                "layout": "columns" if i % 2 == 0 else "max",
+                            }
+                            for i in range(len(stalled_events) - 2)
+                        ]
+                        check_event_stream(stalled_events, expected_stalled)
+
+                restored = wait_frame(srv_log, second[0], bg, 5)
+                after = parse_json(
+                    cmd_obj(binary, env, name, "-o", "root", "-f", "windows"), "windows"
+                )
+                require(after == [], f"expected empty windows after close: {after!r}")
+                unfocused = run_cmd_obj(binary, env, name, "-o", "window", "-f", "info")
+                require(unfocused.returncode == 1, f"expected no focus: {unfocused.stdout!r}")
+                expected_final = [
+                    managed,
+                    focused,
+                    {"event": "client_killed", "window_id": win["id"]},
+                    {"event": "client_focus"},
+                ]
+                final_events = wait_events(sub, sub_out, sub_err, 4, 5)
+                check_event_stream(final_events, expected_final)
+                require(
+                    final_events[2]["seq"] == final_events[1]["seq"] + sent + 1,
+                    f"unexpected seq gap across {sent} layout events: {final_events!r}",
+                )
+            sub.wait(timeout=4)
+        finally:
+            if sub is not None:
+                stop_child(sub, sub_expected)
+        sub_text = read_log(sub_out)
+        sub_stderr = read_log(sub_err)
+        trace = parse_client_trace(read_log(cli_log))
+        srv_text = read_log(srv_log)
+    require(
+        sub.returncode == 0 and not sub_stderr,
+        f"subscriber failed: {sub.returncode} {sub_stderr!r}",
+    )
+    require(sub_text.endswith("\n"), f"truncated subscriber output: {sub_text!r}")
+    check_event_stream(parse_ndjson(sub_text), expected_final)
+    require(not trace["errors"], f"client protocol error: {trace['errors']}")
+    lifecycle = parse_lifecycle(srv_text)
+    require(lifecycle == [("map", 1), ("remove", 1)], f"unexpected lifecycle: {lifecycle}")
+    check_pixel_frames(parse_frames(srv_text), COLOR_A, COLOR_B)
+    require(not os.path.lexists(ipc_sock), "IPC socket leaked")
+    require(not os.path.lexists(ipc_lock), "IPC lockfile leaked")
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    seqs = ",".join(str(ev["seq"]) for ev in final_events)
+    print(
+        f"Headless events passed (window={win['name']}#{win['id']}, seqs={seqs}, "
+        f"stalled_dropped={len(stalled_events)}/{2 + sent}, status={status}, "
+        f"a={first[1]:#010x}@{first[0]}, b={second[1]:#010x}@{second[0]}, "
+        f"restored={restored[1]:#010x}@{restored[0]})"
+    )
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
@@ -1311,13 +1604,15 @@ if __name__ == "__main__":
         ("headless", "pixels"): pixels_check,
         ("headless", "ipc"): ipc_check,
         ("headless", "route"): route_check,
+        ("headless", "events"): events_check,
         ("nested", "resize"): nested_resize,
         ("nested", "qticc"): nested_qticc,
     }
     key = tuple(sys.argv[1:])
     if key not in cases:
         sys.exit(
-            "usage: session headless registry|globals|map|pixels|ipc|route | nested resize|qticc"
+            "usage: session headless registry|globals|map|pixels|ipc|route|events"
+            " | nested resize|qticc"
         )
     binary = build_cli()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):

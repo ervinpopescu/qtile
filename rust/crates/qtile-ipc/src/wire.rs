@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub(crate) const LIMIT: usize = 1 << 20;
 pub(crate) const TOO_LARGE: &str = "IPC frame exceeds 1 MiB";
 
-fn deadline(timeout: Duration) -> io::Result<Instant> {
+pub(crate) fn deadline(timeout: Duration) -> io::Result<Instant> {
     Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
@@ -21,7 +21,7 @@ fn deadline(timeout: Duration) -> io::Result<Instant> {
 
 // Darwin rejects setsockopt after both writers close, even with unread data.
 // Retry spurious readiness and signals without changing options or extending the call.
-fn transfer(
+pub(crate) fn transfer(
     peer: &UnixStream,
     event: PollFlags,
     end: Instant,
@@ -91,7 +91,7 @@ impl Drop for Nonblock<'_> {
     }
 }
 
-fn send(peer: &UnixStream, value: &impl Serialize, end: Instant) -> io::Result<()> {
+pub(crate) fn send(peer: &UnixStream, value: &impl Serialize, end: Instant) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > LIMIT {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, TOO_LARGE));

@@ -108,6 +108,9 @@ fn parse_args(argv: &[OsString]) -> io::Result<(Option<&Path>, Selectors, &str, 
         .to_str()
         .filter(|s| !s.is_empty() && *s != "eval")
         .ok_or_else(|| invalid(msg))?;
+    if selectors.is_empty() && name == "subscribe" {
+        return Err(invalid("use 'qtile-rs subscribe' to stream events"));
+    }
     Ok((socket, selectors, name, args))
 }
 

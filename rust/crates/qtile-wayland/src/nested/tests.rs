@@ -23,6 +23,7 @@ use qtile_core::{
 };
 use qtile_ipc::{
     Reply, Request, Status, call,
+    events::{EventKind, EventMessage, SubscriberHub, subscribe_stream},
     server::{self, ServerConfig},
 };
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -96,7 +97,12 @@ fn bind_ipc_locked<'l>(
         .join("qtile")
         .join(format!("qtilesocket.{display}.lock"));
     let _guard = UMASK_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    let ipc = IpcRuntime::bind(path.clone(), ServerConfig::default(), handle)?;
+    let ipc = IpcRuntime::bind(
+        path.clone(),
+        ServerConfig::default(),
+        SubscriberHub::new(),
+        handle,
+    )?;
     Ok((ipc, path, lock))
 }
 
@@ -851,6 +857,20 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
         );
         assert!(fs::symlink_metadata(&driver_ipc_lock).is_ok());
 
+        let sub_stream = UnixStream::connect(&driver_ipc).unwrap();
+        sub_stream.set_read_timeout(Some(timeout)).unwrap();
+        let mut sub = subscribe_stream(
+            sub_stream,
+            &[
+                EventKind::ClientManaged,
+                EventKind::ClientFocus,
+                EventKind::ClientKilled,
+                EventKind::LayoutChange,
+            ],
+            timeout,
+        )
+        .unwrap();
+
         // Map one real toplevel over the nested child socket and flush its initial redraw.
         let conn = Connection::from_socket(UnixStream::connect(&sock).unwrap()).unwrap();
         let mut queue = conn.new_event_queue();
@@ -1004,6 +1024,35 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
         );
         redraw_rx.recv_timeout(timeout).unwrap();
         assert!(driver_shared.lock().unwrap().redraw_requests > redraws_before);
+        assert_eq!(
+            ipc_wire(
+                &driver_ipc,
+                json!([[["group", "b"]], "toscreen", [], {}, true])
+            ),
+            (Status::Success, Value::Null)
+        );
+        top.destroy();
+        queue.roundtrip(&mut probe).unwrap();
+        let got: Vec<EventMessage> = (0..7).map(|_| sub.next_event().unwrap().unwrap()).collect();
+        let ev = |seq, event, window_id, group: Option<&str>, layout: Option<&str>| EventMessage {
+            seq,
+            event,
+            window_id,
+            group: group.map(Into::into),
+            layout: layout.map(Into::into),
+        };
+        assert_eq!(
+            got,
+            vec![
+                ev(1, EventKind::ClientManaged, Some(1), Some("a"), None),
+                ev(2, EventKind::ClientFocus, Some(1), None, None),
+                ev(3, EventKind::ClientFocus, None, None, None),
+                ev(4, EventKind::ClientFocus, Some(1), None, None),
+                ev(5, EventKind::LayoutChange, None, Some("b"), Some("max")),
+                ev(6, EventKind::ClientKilled, Some(1), None, None),
+                ev(7, EventKind::ClientFocus, None, None, None),
+            ]
+        );
 
         let (ack_tx, ack_rx) = mpsc::channel();
         guard
@@ -1012,7 +1061,7 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
             .unwrap();
         ack_rx.recv_timeout(timeout).unwrap();
         drop(guard);
-        Ok((stalled, conn))
+        Ok((stalled, sub, conn))
     });
 
     let core = Core::with_groups(
@@ -1034,7 +1083,7 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
     );
     let joined = driver.join();
     result?;
-    let (mut stalled, _conn) = joined.expect("driver thread panicked")?;
+    let (mut stalled, mut sub, _conn) = joined.expect("driver thread panicked")?;
 
     assert_eq!(shared.lock().unwrap().binds, 7);
     assert_eq!(
@@ -1045,11 +1094,13 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
          qtile: present 3 20x14\n\
          qtile: present 4 20x14\n\
          qtile: present 5 20x14\n\
-         qtile: present 6 20x14\n"
+         qtile: present 6 20x14\n\
+         qtile: remove 1\n"
     );
     assert!(!rt.join("qtile-1").exists() && !rt.join("qtile-1.lock").exists());
     assert!(fs::symlink_metadata(&ipc_sock).is_err() && fs::symlink_metadata(&ipc_lock).is_err());
     assert_eq!(stalled.read(&mut [0u8; 1])?, 0);
+    assert_eq!(sub.next_event()?, None);
     UnixStream::connect(&parent_path)?;
     Ok(())
 }
