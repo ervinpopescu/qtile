@@ -185,7 +185,8 @@ def test_server_and_map_check_report_stderr_and_resolve_foot(monkeypatch):
         rt, rt2 = root / "rt", root / "rt2"
         rt.mkdir(mode=0o700)
         rt2.mkdir(mode=0o700)
-        emit = 'print("srv-tail", file=sys.stderr, flush=True)\nprint("qtile-1"'
+        msg = "qtile: frame 1 0xff0f1217 0xff0f1217\\nsrv-tail"
+        emit = f'print("{msg}", file=sys.stderr, flush=True)\nprint("qtile-1"'
         scripts = {
             "bad": f"#!{sys.executable}\nimport sys\nsys.stderr.write('srv-boom\\n')\n",
             "srv": STUB.replace('print("qtile-1"', emit),
@@ -202,12 +203,19 @@ def test_server_and_map_check_report_stderr_and_resolve_foot(monkeypatch):
         monkeypatch.setenv("PATH", "")
         with pytest.raises(RuntimeError, match="foot not found on PATH"):
             SESSION["map_check"](rt, root / "bad")
+        (root / "rt3").mkdir(mode=0o700)
+        with pytest.raises(RuntimeError, match="foot not found on PATH"):
+            SESSION["pixels_check"](root / "rt3", root / "bad")
         # Shebang-wrapped foot on PATH must stop cleanly and timeout must include srv_log.
         monkeypatch.setenv("PATH", str(root))
         ticks = iter([0.0, 20.0])
         monkeypatch.setattr(SESSION["time"], "monotonic", lambda: next(ticks, 20.0))
         with pytest.raises(RuntimeError, match=r"(?s)timed out waiting for foot map.*srv-tail"):
             SESSION["map_check"](rt2, root / "srv")
+        (root / "rt4").mkdir(mode=0o700)
+        ticks = iter([0.0, 20.0])
+        with pytest.raises(RuntimeError, match=r"(?s)timed out waiting for .*srv-tail"):
+            SESSION["pixels_check"](root / "rt4", root / "srv")
 
 
 def test_map_check_checks_foot_liveness_and_exit_status(monkeypatch):
@@ -250,3 +258,39 @@ def test_map_check_checks_foot_liveness_and_exit_status(monkeypatch):
             else:
                 with pytest.raises(RuntimeError, match=err):
                     SESSION["map_check"](rt, srv)
+
+
+def test_parse_frames_and_check_pixel_frames():
+    bg, red, green = 0xFF0F1217, 0xFFFF0000, 0xFF00FF00
+    log = (
+        "qtile: frame 1 0xff0f1217 0xff0f1217\n"
+        "[1.0][rs] <- wl_surface@7.commit\n"
+        "qtile: map 1\n"
+        "qtile: frame 2 0xff242424 0xff242424\n"
+        "qtile: frame 3 0xffff0000 0xffff0000\n"
+        "qtile: frame 5 0xff00ff00 0xff00ff00\n"
+        "qtile: frame 6 0xff0f1217 0xff0f1217\n"
+        "qtile: frame 7 0xff112233 0xff112233"
+    )
+    frames = SESSION["parse_frames"](log)
+    assert frames == [
+        (1, bg, bg),
+        (2, 0xFF242424, 0xFF242424),
+        (3, red, red),
+        (5, green, green),
+        (6, bg, bg),
+    ]
+    assert SESSION["check_pixel_frames"](frames, red, green) == (bg, bg)
+    for bad, pattern in [
+        ([], "no frame samples"),
+        ([(1, bg, red)], "non-uniform"),
+        ([(1, bg, bg), (1, red, red)], "non-increasing"),
+        ([(1, bg, bg), (2, bg, bg)], "duplicate"),
+        ([(1, bg, bg), (2, green, green), (3, red, red), (4, bg, bg)], "missing second color"),
+        ([(1, bg, bg), (2, red, bg), (3, green, green), (4, bg, bg)], "missing first color"),
+        ([(1, bg, bg), (2, red, red), (3, green, green)], "not restored"),
+    ]:
+        with pytest.raises(RuntimeError, match=pattern):
+            SESSION["check_pixel_frames"](bad, red, green)
+    with pytest.raises(RuntimeError, match="distinct colors"):
+        SESSION["check_pixel_frames"](frames, red, red)

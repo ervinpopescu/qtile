@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from itertools import pairwise
 from pathlib import Path
 
 from build_cli import build_cli
@@ -29,7 +30,10 @@ REQUIRED_GLOBALS = {
 }
 INTERFACE_RE = re.compile(r"^interface: '([^']+)',\s*version:\s*(\d+),", re.MULTILINE)
 LIFECYCLE_RE = re.compile(r"^qtile: (map|remove) ([0-9]+)\n", re.MULTILINE)
+FRAME_RE = re.compile(r"^qtile: frame ([0-9]+) (0x[0-9a-f]{8}) (0x[0-9a-f]{8})\n", re.MULTILINE)
 MSG_RE = re.compile(r"(->\s+)?([a-z0-9_]+)[@#](\d+)\.([a-z0-9_]+)\((.*)\)\s*$")
+COLOR_A = 0xFFFF0000
+COLOR_B = 0xFF00FF00
 
 
 def require(ok, message):
@@ -168,6 +172,31 @@ def parse_lifecycle(text):
     return [(kind, int(wid)) for kind, wid in LIFECYCLE_RE.findall(text)]
 
 
+def parse_frames(text):
+    return [(int(seq), int(p0, 16), int(p1, 16)) for seq, p0, p1 in FRAME_RE.findall(text)]
+
+
+def check_pixel_frames(frames, color_a, color_b):
+    require(bool(frames), "no frame samples recorded")
+    for prev, curr in pairwise(frames):
+        require(curr[0] > prev[0], f"non-increasing frame sequence: {prev} -> {curr}")
+        require(curr[1:] != prev[1:], f"duplicate frame sample: {prev} -> {curr}")
+    bg = frames[0][1:]
+    require(bg[0] == bg[1], f"non-uniform initial background: {bg}")
+    target_a = (color_a, color_a)
+    target_b = (color_b, color_b)
+    require(len({bg, target_a, target_b}) == 3, f"expected distinct colors: {bg}")
+    idx_a = next((i for i, f in enumerate(frames) if i > 0 and f[1:] == target_a), None)
+    require(idx_a is not None, f"missing first color {color_a:#010x} in {frames}")
+    idx_b = next((i for i, f in enumerate(frames) if i > idx_a and f[1:] == target_b), None)
+    require(idx_b is not None, f"missing second color {color_b:#010x} in {frames}")
+    require(
+        len(frames) - 1 > idx_b and frames[-1][1:] == bg,
+        f"background {bg} not restored in {frames}",
+    )
+    return bg
+
+
 def parse_client_trace(text):
     xdg_to_wl = {}
     wl_id = xdg_id = top_id = None
@@ -253,27 +282,39 @@ def server_tail(handle):
     return f"\nserver stderr:\n{tail}" if tail else ""
 
 
-def map_check(directory, binary):
-    cache, env = private_env(directory)
+def find_foot(env):
     foot_bin = shutil.which("foot", path=env.get("PATH"))
     require(foot_bin is not None, "foot not found on PATH")
-    foot_bin = os.path.abspath(foot_bin)
+    return os.path.abspath(foot_bin)
+
+
+@contextmanager
+def launch_foot(cmd, env, name, cli_log, srv_log, stop):
+    expected = [os.fsencode(arg) for arg in cmd]
+    null = subprocess.DEVNULL
+    cli_env = dict(env, WAYLAND_DISPLAY=name, WAYLAND_DEBUG="client")
+    foot = subprocess.Popen(cmd, cwd=ROOT, env=cli_env, stdin=null, stdout=null, stderr=cli_log)
+    try:
+        yield foot
+        stop.touch()
+        foot.wait(timeout=4)
+    finally:
+        stop_child(foot, expected)
+    if foot.returncode != 0:
+        tail = f"{log_tail(read_log(cli_log))}{server_tail(srv_log)}"
+        raise RuntimeError(f"foot exited unexpectedly: {foot.returncode}\n{tail}")
+
+
+def map_check(directory, binary):
+    cache, env = private_env(directory)
+    foot_bin = find_foot(env)
     stop = cache / "stop"
     # foot exits 230 (its failure code) on SIGTERM; let its shell exit cleanly for 0.
     wait_sh = 'while [ ! -e "$1" ]; do sleep 0.05; done'
     cmd = [foot_bin, "--config=/dev/null", "--title=one", "sh", "-c", wait_sh, "sh", str(stop)]
-    expected = [os.fsencode(arg) for arg in cmd]
     with tempfile.TemporaryFile("a+b") as srv_log, tempfile.TemporaryFile("a+b") as cli_log:
         with server(dict(env, WAYLAND_DEBUG="server"), binary, stderr=srv_log) as (name, _, _):
-            foot = subprocess.Popen(
-                cmd,
-                cwd=ROOT,
-                env=dict(env, WAYLAND_DISPLAY=name, WAYLAND_DEBUG="client"),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=cli_log,
-            )
-            try:
+            with launch_foot(cmd, env, name, cli_log, srv_log, stop) as foot:
                 deadline = time.monotonic() + 15
                 while True:
                     cli_text = read_log(cli_log)
@@ -291,13 +332,6 @@ def map_check(directory, binary):
                             f"timed out waiting for foot map: {trace} events={events}\n{tail}"
                         )
                     time.sleep(0.02)
-                stop.touch()
-                foot.wait(timeout=4)
-            finally:
-                stop_child(foot, expected)
-            if foot.returncode != 0:
-                tail = f"{log_tail(read_log(cli_log))}{server_tail(srv_log)}"
-                raise RuntimeError(f"foot exited unexpectedly: {foot.returncode}\n{tail}")
             deadline = time.monotonic() + 5
             while len(parse_lifecycle(read_log(srv_log))) < 2 and time.monotonic() < deadline:
                 time.sleep(0.02)
@@ -324,6 +358,78 @@ def map_check(directory, binary):
     print(f"Toplevel map passed (id=1, ack={trace['acked']}, 1 map, 1 removal)")
 
 
+def wait_frame(srv_log, after_seq, target, timeout, child=None, cli_log=None):
+    deadline = time.monotonic() + timeout
+    while True:
+        frames = parse_frames(read_log(srv_log))
+        match = next((f for f in frames if f[0] > after_seq and f[1:] == target), None)
+        exited = child is not None and child.poll() is not None
+        if match is not None and not exited:
+            return match
+        if exited or time.monotonic() >= deadline:
+            cli_tail = log_tail(read_log(cli_log)) if cli_log is not None else ""
+            tail = f"{cli_tail}{server_tail(srv_log)}"
+            if exited:
+                raise RuntimeError(
+                    f"foot exited {child.returncode} waiting for {target}: {frames}\n{tail}"
+                )
+            raise RuntimeError(
+                f"timed out waiting for {target} after seq {after_seq}: {frames}\n{tail}"
+            )
+        time.sleep(0.02)
+
+
+def pixels_check(directory, binary):
+    cache, env = private_env(directory)
+    foot_bin = find_foot(env)
+    script = (
+        "paint() { printf '\\033[?25l\\033[%sm\\033[2J\\033[H' \"$c\"; }; "
+        "trap paint WINCH; "
+        "c='48;2;255;0;0'; paint; "
+        'i=0; while [ ! -e "$1" ] && [ "$i" -lt 1500 ]; do i=$((i + 1)); sleep 0.02; done; '
+        '[ -e "$1" ] || exit 1; '
+        "c='48;2;0;255;0'; paint; "
+        'i=0; while [ ! -e "$2" ] && [ "$i" -lt 600 ]; do i=$((i + 1)); sleep 0.05; done'
+    )
+    with (
+        tempfile.TemporaryDirectory(prefix="qpx-") as ctrl,
+        tempfile.TemporaryFile("a+b") as srv_log,
+        tempfile.TemporaryFile("a+b") as cli_log,
+    ):
+        gate, stop = Path(ctrl) / "go", Path(ctrl) / "stop"
+        cmd = [foot_bin, "--config=/dev/null", "--font=monospace:size=10", "--title=pixels"]
+        cmd += ["sh", "-c", script, "sh", str(gate), str(stop)]
+        with server(dict(env, WAYLAND_DEBUG="server"), binary, stderr=srv_log) as (name, _, _):
+            initial = parse_frames(read_log(srv_log))
+            require(
+                len(initial) == 1, f"expected one initial frame: {initial}{server_tail(srv_log)}"
+            )
+            bg_seq, bg0, bg1 = initial[0]
+            bg = (bg0, bg1)
+            with launch_foot(cmd, env, name, cli_log, srv_log, stop) as foot:
+                first = wait_frame(srv_log, bg_seq, (COLOR_A, COLOR_A), 15, foot, cli_log)
+                gate.touch()
+                second = wait_frame(srv_log, first[0], (COLOR_B, COLOR_B), 15, foot, cli_log)
+            restored = wait_frame(srv_log, second[0], bg, 5)
+            inspect(env, name)
+        trace = parse_client_trace(read_log(cli_log))
+        srv_text = read_log(srv_log)
+        tail = server_tail(srv_log)
+    frames = parse_frames(srv_text)
+    events = parse_lifecycle(srv_text)
+    require(not trace["errors"], f"client protocol error: {trace['errors']}{tail}")
+    require(
+        events == [("map", 1), ("remove", 1)], f"expected one map and removal: {events}{tail}"
+    )
+    check_pixel_frames(frames, COLOR_A, COLOR_B)
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    print(
+        f"Headless pixels passed (bg={bg0:#010x}@{bg_seq}, "
+        f"a={first[1]:#010x}@{first[0]}, b={second[1]:#010x}@{second[0]}, "
+        f"restored={restored[1]:#010x}@{restored[0]})"
+    )
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
@@ -331,9 +437,14 @@ def selectors_readable(stream, timeout):
 
 
 if __name__ == "__main__":
-    cases = {"registry": registry, "globals": globals_check, "map": map_check}
+    cases = {
+        "registry": registry,
+        "globals": globals_check,
+        "map": map_check,
+        "pixels": pixels_check,
+    }
     if len(sys.argv) != 3 or sys.argv[1] != "headless" or sys.argv[2] not in cases:
-        sys.exit("usage: session headless registry|globals|map")
+        sys.exit("usage: session headless registry|globals|map|pixels")
     binary = build_cli()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)

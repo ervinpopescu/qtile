@@ -6,7 +6,7 @@ use super::{
 use crate::{
     display::{
         State, step,
-        tests::{Harness, setup_with},
+        tests::{Harness, Log, setup_with},
     },
     windows::MAX_PENDING_CONFIGURES,
 };
@@ -23,35 +23,11 @@ use smithay::{
     },
     wayland::shell::xdg::XdgShellHandler,
 };
-use std::{
-    error::Error,
-    io::{self, Write},
-    num::NonZeroU32,
-    sync::{Arc, Mutex},
-};
+use std::{error::Error, num::NonZeroU32};
 use wayland_client::{
     backend::WaylandError,
     protocol::{wl_buffer, wl_keyboard, wl_shm, wl_shm_pool, wl_surface},
 };
-
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl Log {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
-impl Write for Log {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 struct Win {
     wl: wl_surface::WlSurface,
