@@ -2,6 +2,7 @@
 use crate::display::State;
 use crate::windows::{Ack, Commit};
 use qtile_core::{Effect, Event, WindowId};
+use qtile_ipc::events::EventKind;
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     reexports::{
@@ -46,6 +47,9 @@ pub(crate) fn commit(state: &mut State, surface: &WlSurface) {
             if let Some(id) = new_id {
                 state.windows.bind(surface, id);
                 log_event(state, "map", id);
+                let group = state.core.active_group().map(|g| g.name.clone());
+                // Emit managed before focus so observers learn the ID without client_new (baseline focuses first).
+                state.emit(EventKind::ClientManaged, Some(id.0), group, None);
             }
             apply(state, &effects);
         }
@@ -71,6 +75,11 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
     if !effects.is_empty() {
         state.dirty = true;
     }
+    for effect in effects {
+        if let Effect::Focus(target) = *effect {
+            state.emit(EventKind::ClientFocus, target.map(|id| id.0), None, None);
+        }
+    }
     let Some(target) = state.windows.apply(effects) else {
         return;
     };
@@ -88,6 +97,7 @@ fn retire(state: &mut State, id: WindowId) {
     state.dirty = true;
     let effects = state.core.handle(Event::Remove(id));
     log_event(state, "remove", id);
+    state.emit(EventKind::ClientKilled, Some(id.0), None, None);
     apply(state, &effects);
 }
 

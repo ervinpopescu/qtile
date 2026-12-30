@@ -1,5 +1,5 @@
 //! Non-blocking calloop integration for `qtile_ipc::server` and live command routing.
-use crate::{display::State, xdg};
+use crate::display::State;
 use calloop::{
     Dispatcher, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
     generic::Generic,
@@ -11,8 +11,13 @@ use qtile_core::{
 };
 use qtile_ipc::{
     Reply, Request, Status,
+    events::{EventKind, SubscribeRequest, SubscriberHub, SubscriberId, SubscriberState},
     selectors::{LayoutSelector, TargetSelector, parse_selectors},
-    server::{self, IpcServer, PeerId, PeerInterest, ServerConfig},
+    server::{self, IpcServer, PeerId, PeerInterest, PeerOutcome, RequestAction, ServerConfig},
+};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
 };
 use serde_json::Value;
 use std::{
@@ -21,35 +26,97 @@ use std::{
     env,
     error::Error,
     mem,
-    os::fd::OwnedFd,
+    os::fd::{BorrowedFd, OwnedFd},
     path::PathBuf,
     rc::Rc,
+    slice,
     time::Instant,
 };
 
 const MAX_PEERS_PER_TICK: usize = 16;
 const MAX_ECHO_NAME_LEN: usize = 64;
 
+pub(crate) struct LiveEvent {
+    pub(crate) kind: EventKind,
+    pub(crate) window_id: Option<u64>,
+    pub(crate) group: Option<String>,
+    pub(crate) layout: Option<String>,
+}
+
 #[derive(Default)]
 struct Pending {
     accept: bool,
     ready: BTreeSet<PeerId>,
+    subscribers: BTreeSet<SubscriberId>,
     sweep: bool,
 }
 
-struct PeerWatch<'l, D> {
+struct Watch<'l, D, I> {
     token: RegistrationToken,
     dispatcher: Dispatcher<'l, Generic<OwnedFd>, D>,
-    interest: PeerInterest,
+    interest: I,
+}
+
+fn register_watch<'l, D: 'l, I>(
+    handle: &LoopHandle<'l, D>,
+    fd: BorrowedFd<'_>,
+    state: I,
+    interest: Interest,
+    mut on_ready: impl FnMut() + 'l,
+) -> Result<Watch<'l, D, I>, Box<dyn Error>> {
+    let fd = fd.try_clone_to_owned()?;
+    let dispatcher = Dispatcher::new(Generic::new(fd, interest, Mode::Level), move |_, _, _| {
+        on_ready();
+        Ok(PostAction::Continue)
+    });
+    let token = handle.register_dispatcher(dispatcher.clone())?;
+    Ok(Watch {
+        token,
+        dispatcher,
+        interest: state,
+    })
+}
+
+fn update_watch<'l, D, I: Copy + Eq>(
+    handle: &LoopHandle<'l, D>,
+    watch: &mut Watch<'l, D, I>,
+    next: I,
+    interest: Interest,
+) -> Result<(), calloop::Error> {
+    if watch.interest != next {
+        watch.dispatcher.as_source_mut().interest = interest;
+        handle.update(&watch.token)?;
+        watch.interest = next;
+    }
+    Ok(())
+}
+
+fn is_hung_up(fd: BorrowedFd<'_>) -> bool {
+    let mut entry = PollFd::new(&fd, PollFlags::empty());
+    loop {
+        match poll(slice::from_mut(&mut entry), Some(&Timespec::default())) {
+            Ok(0) => return false,
+            Ok(_) => {
+                return entry
+                    .revents()
+                    .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
+            }
+            Err(Errno::INTR) => continue,
+            Err(_) => return true,
+        }
+    }
 }
 
 /// Live IPC server registered on a `calloop` event loop, reusable across backends.
 pub(crate) struct IpcRuntime<'l, D> {
     server: IpcServer,
+    hub: SubscriberHub,
     handle: LoopHandle<'l, D>,
     pending: Rc<RefCell<Pending>>,
     listener: RegistrationToken,
-    peers: BTreeMap<PeerId, PeerWatch<'l, D>>,
+    peers: BTreeMap<PeerId, Watch<'l, D, PeerInterest>>,
+    subscribers: BTreeMap<SubscriberId, Watch<'l, D, bool>>,
+    turn_budgets: BTreeMap<SubscriberId, usize>,
     timer: Option<(RegistrationToken, Instant)>,
     tick_budget: usize,
     cursor: Option<PeerId>,
@@ -61,6 +128,9 @@ impl<D> Drop for IpcRuntime<'_, D> {
             self.handle.remove(token);
         }
         for (_, watch) in mem::take(&mut self.peers) {
+            self.handle.remove(watch.token);
+        }
+        for (_, watch) in mem::take(&mut self.subscribers) {
             self.handle.remove(watch.token);
         }
         self.handle.remove(self.listener);
@@ -78,13 +148,14 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             env::var_os("XDG_CACHE_HOME").as_deref(),
             env::var_os("HOME").as_deref(),
         )?;
-        Self::bind(path, ServerConfig::default(), handle)
+        Self::bind(path, ServerConfig::default(), SubscriberHub::new(), handle)
     }
 
     /// Bind an explicit socket path and register its listener without arming a timer.
     pub(crate) fn bind(
         path: PathBuf,
         config: ServerConfig,
+        hub: SubscriberHub,
         handle: &LoopHandle<'l, D>,
     ) -> Result<Self, Box<dyn Error>> {
         let server = IpcServer::bind(path, config)?;
@@ -103,28 +174,61 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             .map_err(|err| err.error)?;
         Ok(Self {
             server,
+            hub,
             handle: handle.clone(),
             pending,
             listener,
             peers: BTreeMap::new(),
+            subscribers: BTreeMap::new(),
+            turn_budgets: BTreeMap::new(),
             timer: None,
             tick_budget: config.max_io_bytes_per_tick,
             cursor: None,
         })
     }
 
-    /// Service IPC readiness recorded by `EventLoop::dispatch`. Call outside dispatch callbacks.
-    pub(crate) fn poll(
+    /// Start a new turn: reset subscriber flush budgets, publish queued events, and service IPC.
+    pub(crate) fn service(&mut self, state: &mut State) -> Result<bool, Box<dyn Error>> {
+        self.turn_budgets.clear();
+        self.publish(state.events.drain(..))?;
+        let mut handled = false;
+        self.poll_turn(|req, out| {
+            handled = true;
+            let reply = dispatch(state, req);
+            out.append(&mut state.events);
+            reply
+        })?;
+        Ok(handled)
+    }
+
+    /// Start a new turn and service IPC readiness recorded by `EventLoop::dispatch`.
+    #[cfg(test)]
+    fn poll(
         &mut self,
-        mut on_request: impl FnMut(Request) -> Reply,
+        on_request: impl FnMut(Request, &mut Vec<LiveEvent>) -> Reply,
+    ) -> Result<(), Box<dyn Error>> {
+        self.turn_budgets.clear();
+        self.poll_turn(on_request)
+    }
+
+    /// Service IPC readiness within the current turn. Call outside dispatch callbacks.
+    fn poll_turn(
+        &mut self,
+        mut on_request: impl FnMut(Request, &mut Vec<LiveEvent>) -> Reply,
     ) -> Result<(), Box<dyn Error>> {
         let pending = mem::take(&mut *self.pending.borrow_mut());
-        if !pending.accept && pending.ready.is_empty() && !pending.sweep {
+        if !pending.accept
+            && pending.ready.is_empty()
+            && pending.subscribers.is_empty()
+            && !pending.sweep
+        {
             return Ok(());
         }
         if pending.sweep {
             self.timer = None;
         }
+        // Reap and flush ready subscribers and peers first so closed sockets free slots and fds.
+        self.service_subscribers(pending.subscribers)?;
         let now = Instant::now();
         let mut budget = self.tick_budget;
         let mut peers_left = MAX_PEERS_PER_TICK;
@@ -133,7 +237,6 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             let split = order.partition_point(|&id| id <= last);
             order.rotate_left(split);
         }
-        // Service ready peers and sweep idle ones first so closing peers free slots and fds.
         // Unserviced peers stay registered in Mode::Level and wake the next dispatch.
         for id in order {
             if budget == 0 || peers_left == 0 {
@@ -141,10 +244,7 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             }
             let before = budget;
             peers_left -= 1;
-            let next = self
-                .server
-                .service_peer_budgeted(id, now, &mut budget, &mut on_request);
-            self.sync_peer(id, next)?;
+            self.step_peer(id, now, &mut budget, &mut on_request)?;
             if budget == before && self.server.is_pending_decode(id) {
                 // Keep a deferred decode at the front so it gets a full budget next tick.
                 self.cursor = id.0.checked_sub(1).map(PeerId);
@@ -161,17 +261,109 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
         if pending.accept {
             // shortcut: propagates accept/dup EMFILE like the Wayland listener, add backoff in phase 2.
             for id in self.server.accept_pending(now)? {
-                let next = if budget > 0 && peers_left > 0 {
+                if budget > 0 && peers_left > 0 {
                     peers_left -= 1;
-                    self.server
-                        .service_peer_budgeted(id, now, &mut budget, &mut on_request)
+                    self.step_peer(id, now, &mut budget, &mut on_request)?;
                 } else {
-                    PeerInterest::Read
-                };
-                self.sync_peer(id, next)?;
+                    self.sync_peer(id, PeerInterest::Read)?;
+                }
             }
         }
         self.sync_timer()?;
+        Ok(())
+    }
+
+    /// Publish queued live events using the current turn's remaining per-subscriber flush budget.
+    pub(crate) fn publish(
+        &mut self,
+        events: impl IntoIterator<Item = LiveEvent>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut iter = events.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+        // Drain already-ready subscribers before queueing so newly drained peers keep headroom.
+        let ready = mem::take(&mut self.pending.borrow_mut().subscribers);
+        self.service_subscribers(ready)?;
+        for ev in iter {
+            for id in self.hub.publish(ev.kind, ev.window_id, ev.group, ev.layout) {
+                self.remove_subscriber(id);
+            }
+            if self.subscribers.is_empty() {
+                continue;
+            }
+            let idle_ready: Vec<SubscriberId> = self
+                .subscribers
+                .iter()
+                .filter(|&(&id, watch)| !watch.interest && self.hub.wants_write(id))
+                .map(|(&id, _)| id)
+                .collect();
+            for id in idle_ready {
+                self.flush_budgeted(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn step_peer(
+        &mut self,
+        id: PeerId,
+        now: Instant,
+        budget: &mut usize,
+        on_request: &mut impl FnMut(Request, &mut Vec<LiveEvent>) -> Reply,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut emitted = Vec::new();
+        let has_room = self.hub.has_capacity();
+        let outcome = self
+            .server
+            .service_peer_budgeted_with(id, now, budget, &mut |req| {
+                match SubscribeRequest::from_request(&req) {
+                    Ok(Some(sub)) if has_room => RequestAction::Subscribe(sub),
+                    Ok(Some(_)) => RequestAction::Reply(Reply(
+                        Status::CommandError,
+                        Value::String("subscriber limit reached".into()),
+                    )),
+                    Err(msg) => RequestAction::Reply(error_reply(CommandError::command(msg))),
+                    Ok(None) => RequestAction::Reply(on_request(req, &mut emitted)),
+                }
+            });
+        match outcome {
+            PeerOutcome::Interest(next) => self.sync_peer(id, next)?,
+            PeerOutcome::Subscribe(stream, sub) => {
+                self.remove_peer(id);
+                if let Ok(sub_id) = self.hub.add_subscriber(stream, sub.events) {
+                    self.flush_budgeted(sub_id)?;
+                }
+            }
+        }
+        if !emitted.is_empty() {
+            self.publish(emitted)?;
+        }
+        Ok(())
+    }
+
+    fn flush_budgeted(&mut self, id: SubscriberId) -> Result<(), Box<dyn Error>> {
+        let left = self.turn_budgets.entry(id).or_insert(self.tick_budget);
+        let (state, sent) = self.hub.flush_subscriber(id, *left);
+        *left = left.saturating_sub(sent);
+        self.sync_subscriber(id, state)
+    }
+
+    fn service_subscribers(&mut self, ready: BTreeSet<SubscriberId>) -> Result<(), Box<dyn Error>> {
+        for id in ready {
+            let Some(fd) = self.hub.subscriber_fd(id) else {
+                self.remove_subscriber(id);
+                continue;
+            };
+            if is_hung_up(fd) {
+                self.hub.remove_subscriber(id);
+                self.remove_subscriber(id);
+                continue;
+            }
+            if self.hub.wants_write(id) {
+                self.flush_budgeted(id)?;
+            }
+        }
         Ok(())
     }
 
@@ -185,37 +377,64 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             }
         };
         if let Some(watch) = self.peers.get_mut(&id) {
-            if watch.interest != next {
-                watch.dispatcher.as_source_mut().interest = interest;
-                self.handle.update(&watch.token)?;
-                watch.interest = next;
-            }
-            return Ok(());
+            return Ok(update_watch(&self.handle, watch, next, interest)?);
         }
         let Some(fd) = self.server.peer_fd(id) else {
             return Ok(());
         };
-        let fd = fd.try_clone_to_owned()?;
         let wake = Rc::clone(&self.pending);
-        let dispatcher =
-            Dispatcher::new(Generic::new(fd, interest, Mode::Level), move |_, _, _| {
-                wake.borrow_mut().ready.insert(id);
-                Ok(PostAction::Continue)
-            });
-        let token = self.handle.register_dispatcher(dispatcher.clone())?;
-        self.peers.insert(
-            id,
-            PeerWatch {
-                token,
-                dispatcher,
-                interest: next,
-            },
-        );
+        let watch = register_watch(&self.handle, fd, next, interest, move || {
+            wake.borrow_mut().ready.insert(id);
+        })?;
+        self.peers.insert(id, watch);
+        Ok(())
+    }
+
+    fn sync_subscriber(
+        &mut self,
+        id: SubscriberId,
+        next: SubscriberState,
+    ) -> Result<(), Box<dyn Error>> {
+        // Peers half-closed write, so EPOLLIN would spin; Linux epoll still reports HUP/ERR on EMPTY.
+        // shortcut: slow subscribers drop on queue overflow without a write-stall timer, add a deadline in phase 2.
+        let (writable, interest) = match next {
+            SubscriberState::Idle => (false, Interest::EMPTY),
+            SubscriberState::Writable => (true, Interest::WRITE),
+            SubscriberState::Dropped => {
+                self.remove_subscriber(id);
+                return Ok(());
+            }
+        };
+        if let Some(watch) = self.subscribers.get_mut(&id) {
+            return Ok(update_watch(&self.handle, watch, writable, interest)?);
+        }
+        let Some(fd) = self.hub.subscriber_fd(id) else {
+            return Ok(());
+        };
+        let wake = Rc::clone(&self.pending);
+        let watch = match register_watch(&self.handle, fd, writable, interest, move || {
+            wake.borrow_mut().subscribers.insert(id);
+        }) {
+            Ok(watch) => watch,
+            Err(err) => {
+                self.hub.remove_subscriber(id);
+                self.turn_budgets.remove(&id);
+                return Err(err);
+            }
+        };
+        self.subscribers.insert(id, watch);
         Ok(())
     }
 
     fn remove_peer(&mut self, id: PeerId) {
         if let Some(watch) = self.peers.remove(&id) {
+            self.handle.remove(watch.token);
+        }
+    }
+
+    fn remove_subscriber(&mut self, id: SubscriberId) {
+        self.turn_budgets.remove(&id);
+        if let Some(watch) = self.subscribers.remove(&id) {
             self.handle.remove(watch.token);
         }
     }
@@ -272,7 +491,7 @@ fn error_reply(err: CommandError) -> Reply {
     Reply(status, Value::String(message))
 }
 
-/// Route one IPC request through `Core::dispatch` and apply its effects outside the reducer.
+/// Route one IPC request through `State::dispatch_command` outside the reducer.
 pub(crate) fn dispatch(state: &mut State, request: Request) -> Reply {
     let Request(selectors, name, args, kwargs, lifted) = request;
     let parsed = match parse_selectors(&selectors) {
@@ -280,18 +499,14 @@ pub(crate) fn dispatch(state: &mut State, request: Request) -> Reply {
         Err(message) => return error_reply(CommandError::command(message)),
     };
     let steps: Vec<TargetStep> = parsed.into_iter().map(to_target_step).collect();
-    let output = match state
+    match state
         .core
         .resolve_target(&steps)
-        .and_then(|target| state.core.dispatch(&target, &name, &args, &kwargs, lifted))
+        .and_then(|target| state.dispatch_command(&target, &name, &args, &kwargs, lifted))
     {
-        Ok(output) => output,
-        Err(err) => return error_reply(err),
-    };
-    if !output.effects.is_empty() {
-        xdg::apply(state, &output.effects);
+        Ok(value) => Reply(Status::Success, value),
+        Err(err) => error_reply(err),
     }
-    Reply(Status::Success, output.value)
 }
 
 #[cfg(test)]
@@ -309,7 +524,10 @@ mod tests {
     };
     use calloop::EventLoop;
     use qtile_core::{Core, OutputSize, WindowId, layout::Layout};
-    use qtile_ipc::call;
+    use qtile_ipc::{
+        call,
+        events::{EventMessage, subscribe_stream},
+    };
     use serde_json::json;
     use smithay::reexports::{
         wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel},
@@ -398,10 +616,11 @@ mod tests {
     fn bind_locked<'l, D: 'l>(
         path: PathBuf,
         config: ServerConfig,
+        hub: SubscriberHub,
         handle: &LoopHandle<'l, D>,
     ) -> Result<IpcRuntime<'l, D>, Box<dyn Error>> {
         let _guard = UMASK_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        IpcRuntime::bind(path, config, handle)
+        IpcRuntime::bind(path, config, hub, handle)
     }
 
     fn rpc(path: &std::path::Path, req: Request) -> io::Result<(Status, Value)> {
@@ -438,13 +657,13 @@ mod tests {
             max_io_bytes_per_tick: 16,
             ..ServerConfig::default()
         };
-        let mut ipc = bind_locked(path.clone(), config, &handle)?;
+        let mut ipc = bind_locked(path.clone(), config, SubscriberHub::new(), &handle)?;
         assert_eq!(
             fs::symlink_metadata(tmp.0.join("qtile"))?.mode() & 0o777,
             0o700
         );
         assert_eq!(fs::symlink_metadata(&path)?.mode() & 0o777, 0o600);
-        assert!(bind_locked(path.clone(), config, &handle).is_err());
+        assert!(bind_locked(path.clone(), config, SubscriberHub::new(), &handle).is_err());
         assert!(fs::symlink_metadata(&path).is_ok());
         fs::write(&other, b"keep")?;
 
@@ -452,7 +671,7 @@ mod tests {
         let mut stalled = UnixStream::connect(&path)?;
         stalled.write_all(b"[[], \"stat")?;
         events.dispatch(Some(WAIT), &mut ticks)?;
-        ipc.poll(|req| dispatch(&mut state, req))?;
+        ipc.poll(|req, _| dispatch(&mut state, req))?;
         assert_eq!(ipc.peers.len(), 1);
         let stalled_id = *ipc.peers.keys().next().unwrap();
         assert!(ipc.timer.is_some());
@@ -521,7 +740,7 @@ mod tests {
             while !(job.is_finished() && ticks >= 2 && ipc.peers.len() == 1) {
                 assert!(Instant::now() < deadline, "calloop IPC test timed out");
                 events.dispatch(Some(Duration::from_millis(50)), &mut ticks)?;
-                ipc.poll(|req| dispatch(&mut state, req))?;
+                ipc.poll(|req, _| dispatch(&mut state, req))?;
                 for (&id, watch) in &ipc.peers {
                     let armed = watch.dispatcher.as_source_ref().interest;
                     if watch.interest == PeerInterest::Read && armed.readable && !armed.writable {
@@ -569,7 +788,7 @@ mod tests {
             idle_timeout: Duration::from_millis(40),
             ..ServerConfig::default()
         };
-        let mut ipc = bind_locked(path.clone(), config, &events.handle())?;
+        let mut ipc = bind_locked(path.clone(), config, SubscriberHub::new(), &events.handle())?;
         assert!(ipc.timer.is_none());
         events.dispatch(Some(Duration::ZERO), &mut ())?;
         assert!(!ipc.pending.borrow().accept && !ipc.pending.borrow().sweep);
@@ -577,17 +796,17 @@ mod tests {
         // A peer that closes before the timeout must disarm the timer right away.
         let quick = UnixStream::connect(&path)?;
         events.dispatch(Some(WAIT), &mut ())?;
-        ipc.poll(|_| Reply(Status::Success, Value::Null))?;
+        ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
         assert!(ipc.timer.is_some());
         drop(quick);
         events.dispatch(Some(WAIT), &mut ())?;
-        ipc.poll(|_| Reply(Status::Success, Value::Null))?;
+        ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
         assert!(ipc.peers.is_empty() && ipc.timer.is_none());
 
         let mut stalled = UnixStream::connect(&path)?;
         stalled.write_all(b"[")?;
         events.dispatch(Some(WAIT), &mut ())?;
-        ipc.poll(|_| Reply(Status::Success, Value::Null))?;
+        ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
         assert_eq!(ipc.peers.len(), 1);
         assert!(ipc.timer.is_some());
 
@@ -595,7 +814,7 @@ mod tests {
         while !ipc.peers.is_empty() {
             assert!(Instant::now() < deadline, "idle sweep did not fire");
             events.dispatch(Some(Duration::from_millis(200)), &mut ())?;
-            ipc.poll(|_| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
         }
         assert_eq!(ipc.server.peer_count(), 0);
         assert!(ipc.timer.is_none());
@@ -614,13 +833,13 @@ mod tests {
             max_io_bytes_per_tick: 40,
             ..ServerConfig::default()
         };
-        let mut ipc = bind_locked(path.clone(), config, &events.handle())?;
+        let mut ipc = bind_locked(path.clone(), config, SubscriberHub::new(), &events.handle())?;
         let mut clients = Vec::new();
         for _ in 0..3 {
             let stream = UnixStream::connect(&path)?;
             stream.set_read_timeout(Some(WAIT))?;
             events.dispatch(Some(WAIT), &mut ())?;
-            ipc.poll(|_| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
             clients.push(stream);
         }
         let send_cmd = |stream: &mut UnixStream, name: &str| -> io::Result<()> {
@@ -650,7 +869,7 @@ mod tests {
         .enumerate()
         {
             events.dispatch(Some(WAIT), &mut ())?;
-            ipc.poll(|req| {
+            ipc.poll(|req, _| {
                 seen.push(req.1);
                 Reply(Status::Success, payload.clone())
             })?;
@@ -668,7 +887,7 @@ mod tests {
                 "timed out draining budgeted peers"
             );
             events.dispatch(Some(WAIT), &mut ())?;
-            ipc.poll(|_| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
         }
         for mut stream in clients {
             let mut raw = Vec::new();
@@ -688,12 +907,12 @@ mod tests {
             max_io_bytes_per_tick: 64,
             ..ServerConfig::default()
         };
-        let mut ipc = bind_locked(path.clone(), config, &events.handle())?;
+        let mut ipc = bind_locked(path.clone(), config, SubscriberHub::new(), &events.handle())?;
         let mut open = || -> Result<UnixStream, Box<dyn Error>> {
             let stream = UnixStream::connect(&path)?;
             stream.set_read_timeout(Some(WAIT))?;
             events.dispatch(Some(WAIT), &mut ())?;
-            ipc.poll(|_| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
             Ok(stream)
         };
         let mut large = [open()?, open()?, open()?];
@@ -717,7 +936,7 @@ mod tests {
             drip.write_all(b"          ")?;
             events.dispatch(Some(WAIT), &mut ())?;
             let mut tick_seen = Vec::new();
-            ipc.poll(|req| {
+            ipc.poll(|req, _| {
                 tick_seen.push(req.1);
                 Reply(Status::Success, json!("ok"))
             })?;
@@ -761,12 +980,7 @@ mod tests {
             while !(served && ipc.peers.is_empty()) && !job.is_finished() {
                 assert!(Instant::now() < deadline, "IPC RPC timed out");
                 events.dispatch(Some(Duration::from_millis(5)), &mut ())?;
-                let mut handled = false;
-                ipc.poll(|r| {
-                    handled = true;
-                    dispatch(state, r)
-                })?;
-                if handled {
+                if ipc.service(state)? {
                     served = true;
                     display.flush_clients()?;
                 }
@@ -819,7 +1033,12 @@ mod tests {
         let tmp = TempDir::new()?;
         let path = server::socket_path("qtile-1", Some(tmp.0.as_os_str()), None)?;
         let mut events = EventLoop::<()>::try_new()?;
-        let mut ipc = bind_locked(path.clone(), ServerConfig::default(), &events.handle())?;
+        let mut ipc = bind_locked(
+            path.clone(),
+            ServerConfig::default(),
+            SubscriberHub::new(),
+            &events.handle(),
+        )?;
         use Status::{CommandError, Exception, Success};
         macro_rules! send {
             ($sel:tt, $cmd:expr) => {
@@ -1131,6 +1350,601 @@ mod tests {
         assert!(a.probe.trace.is_empty() && b.probe.trace.is_empty());
         assert_eq!(state.windows.len(), 2);
         assert_eq!(pixels(&mut backend)?, (GREEN, GREEN));
+        Ok(())
+    }
+
+    fn two_group_core(size: OutputSize) -> Core {
+        let cols = NonZeroU32::new(2).unwrap();
+        Core::with_groups(
+            size,
+            ["a", "b"].map(|name| {
+                (
+                    name.into(),
+                    vec![
+                        Layout::max(true, 0, [0; 4]),
+                        Layout::columns(cols, 2, 0, [0; 4], [0; 4]),
+                    ],
+                    0,
+                )
+            }),
+        )
+        .unwrap()
+    }
+
+    fn pump_state(
+        events: &mut EventLoop<'_, ()>,
+        ipc: &mut IpcRuntime<'_, ()>,
+        state: &mut State,
+        timeout: Duration,
+    ) -> Result<(), Box<dyn Error>> {
+        events.dispatch(Some(timeout), &mut ())?;
+        ipc.service(state)?;
+        Ok(())
+    }
+
+    fn read_line_raw(stream: &mut UnixStream) -> io::Result<String> {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            if stream.read(&mut byte)? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            let [b] = byte;
+            if b == b'\n' {
+                return String::from_utf8(buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+            buf.push(b);
+        }
+    }
+
+    #[test]
+    fn live_loop_streams_events_rejects_bad_and_cleans_disconnect() -> Result<(), Box<dyn Error>> {
+        use EventKind::{ClientFocus, ClientKilled, ClientManaged, LayoutChange};
+        let (mut display, mut state) =
+            setup_with(two_group_core(OutputSize::new(800, 600).unwrap()), None);
+        let tmp = TempDir::new()?;
+        let path = server::socket_path("qtile-1", Some(tmp.0.as_os_str()), None)?;
+        let mut events = EventLoop::<()>::try_new()?;
+        let config = ServerConfig {
+            max_io_bytes_per_tick: 16,
+            ..ServerConfig::default()
+        };
+        let mut ipc = bind_locked(
+            path.clone(),
+            config,
+            SubscriberHub::with_limits(2, 64 * 1024, 64),
+            &events.handle(),
+        )?;
+
+        for bad in [
+            json!([[], "subscribe", [], {}, true]),
+            json!([[], "subscribe", ["bogus"], {}, true]),
+            json!([[], "subscribe", [1], {}, true]),
+            json!([[], "subscribe", ["client_focus"], {"x": 1}, true]),
+            json!([[["group", "a"]], "subscribe", ["client_focus"], {}, true]),
+        ] {
+            let (st, msg) = pump_rpc(&path, bad, &mut events, &mut ipc, &mut display, &mut state)?;
+            assert_eq!(st, Status::CommandError, "{msg}");
+        }
+        assert!(ipc.subscribers.is_empty() && ipc.hub.subscriber_count() == 0);
+
+        // Fragmented subscribe request and ack must promote cleanly and return WRITE -> EMPTY.
+        let all = [ClientManaged, ClientFocus, ClientKilled, LayoutChange];
+        let mut saw_writable = false;
+        let mut sub = std::thread::scope(|scope| -> Result<_, Box<dyn Error>> {
+            let job = scope.spawn(|| subscribe_stream(UnixStream::connect(&path)?, &all, WAIT));
+            let deadline = Instant::now() + WAIT;
+            while !job.is_finished()
+                || ipc.subscribers.len() != 1
+                || ipc.subscribers.values().any(|w| w.interest)
+            {
+                assert!(Instant::now() < deadline, "subscribe timed out");
+                pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+                saw_writable |= ipc.subscribers.values().any(|w| {
+                    let armed = w.dispatcher.as_source_ref().interest;
+                    w.interest && armed.writable && !armed.readable
+                });
+            }
+            Ok(job.join().map_err(|_| "subscriber panicked")??)
+        })?;
+        assert!(saw_writable, "expected fragmented WRITE interest");
+
+        // Second raw subscriber checks wire ack and hits the subscriber cap on a third peer.
+        let mut raw = UnixStream::connect(&path)?;
+        raw.set_read_timeout(Some(WAIT))?;
+        raw.write_all(br#"[[],"subscribe",["client_focus"],{},true]"#)?;
+        raw.shutdown(Shutdown::Write)?;
+        let deadline = Instant::now() + WAIT;
+        while ipc.subscribers.len() != 2 || ipc.subscribers.values().any(|w| w.interest) {
+            assert!(Instant::now() < deadline, "raw subscribe timed out");
+            pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+        }
+        assert_eq!(
+            read_line_raw(&mut raw)?,
+            r#"{"ok":true,"events":["client_focus"]}"#
+        );
+        assert_eq!(
+            pump_rpc(
+                &path,
+                json!([[], "subscribe", ["client_focus"], {}, true]),
+                &mut events,
+                &mut ipc,
+                &mut display,
+                &mut state,
+            )?,
+            (Status::CommandError, json!("subscriber limit reached"))
+        );
+
+        // Idle half-closed subscribers must neither arm the idle timer nor spin epoll.
+        assert!(ipc.peers.is_empty() && ipc.timer.is_none());
+        assert!(
+            ipc.server
+                .sweep_idle(Instant::now() + Duration::from_secs(60))
+                .is_empty()
+        );
+        events.dispatch(Some(Duration::ZERO), &mut ())?;
+        assert!(ipc.pending.borrow().subscribers.is_empty());
+        assert!(ipc.subscribers.values().all(|w| {
+            let armed = w.dispatcher.as_source_ref().interest;
+            !armed.readable && !armed.writable
+        }));
+
+        // Closing an idle subscriber triggers HUP cleanup without publishing any event.
+        drop(raw);
+        let deadline = Instant::now() + WAIT;
+        while ipc.subscribers.len() != 1 {
+            assert!(Instant::now() < deadline, "idle disconnect not reaped");
+            pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(50))?;
+        }
+        assert_eq!(ipc.hub.subscriber_count(), 1);
+
+        let mut a = Harness::connect(&mut display, &mut state)?;
+        let wa = map_window(&mut a, &mut display, &mut state, "one", (2, 2), 0)?;
+        let mut b = Harness::connect(&mut display, &mut state)?;
+        let wb = map_window(&mut b, &mut display, &mut state, "two", (2, 2), 0)?;
+        for (wire, want) in [
+            (json!([[], "next_layout", [], {}, true]), Status::Success),
+            (json!([[], "next_layout", ["b"], {}, true]), Status::Success),
+            (
+                json!([[["layout", null]], "left", [], {}, true]),
+                Status::Success,
+            ),
+            (
+                json!([[["window", null]], "togroup", ["b"], {}, true]),
+                Status::Success,
+            ),
+            (
+                json!([[["group", "b"]], "toscreen", [], {}, true]),
+                Status::Success,
+            ),
+            (
+                json!([[["group", "b"]], "toscreen", [], {}, true]),
+                Status::Success,
+            ),
+            (json!([[], "restart", [], {}, true]), Status::CommandError),
+            (
+                json!([[["window", 1]], "togroup", ["a", true], {}, false]),
+                Status::Success,
+            ),
+        ] {
+            let (st, _) = pump_rpc(&path, wire, &mut events, &mut ipc, &mut display, &mut state)?;
+            assert_eq!(st, want);
+        }
+        wa.top.destroy();
+        a.sync(&mut display, &mut state)?;
+        wb.top.destroy();
+        b.sync(&mut display, &mut state)?;
+        ipc.publish(state.events.drain(..))?;
+        let deadline = Instant::now() + WAIT;
+        while ipc.subscribers.values().any(|w| w.interest) {
+            assert!(Instant::now() < deadline, "event flush timed out");
+            pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+        }
+        assert_eq!(
+            pump_rpc(
+                &path,
+                json!([[], "status", [], {}, true]),
+                &mut events,
+                &mut ipc,
+                &mut display,
+                &mut state,
+            )?,
+            (Status::Success, json!("OK"))
+        );
+
+        drop(ipc);
+        let got: Vec<EventMessage> = sub.by_ref().collect::<io::Result<_>>()?;
+        let ev = |seq, event, window_id, group: Option<&str>, layout: Option<&str>| EventMessage {
+            seq,
+            event,
+            window_id,
+            group: group.map(Into::into),
+            layout: layout.map(Into::into),
+        };
+        assert_eq!(
+            got,
+            vec![
+                ev(1, ClientManaged, Some(1), Some("a"), None),
+                ev(2, ClientFocus, Some(1), None, None),
+                ev(3, ClientManaged, Some(2), Some("a"), None),
+                ev(4, ClientFocus, Some(2), None, None),
+                ev(5, LayoutChange, None, Some("a"), Some("columns")),
+                ev(6, LayoutChange, None, Some("b"), Some("columns")),
+                ev(7, ClientFocus, Some(1), None, None),
+                ev(8, ClientFocus, Some(2), None, None),
+                ev(9, ClientFocus, Some(1), None, None),
+                ev(10, LayoutChange, None, Some("b"), Some("columns")),
+                ev(11, LayoutChange, None, Some("a"), Some("columns")),
+                ev(12, ClientKilled, Some(1), None, None),
+                ev(13, ClientFocus, Some(2), None, None),
+                ev(14, ClientKilled, Some(2), None, None),
+                ev(15, ClientFocus, None, None, None),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_loop_drops_slow_subscriber_keeps_healthy_and_reconnects() -> Result<(), Box<dyn Error>>
+    {
+        let size = OutputSize::new(40, 20).unwrap();
+        let mut display = Display::<State>::new()?;
+        let mut state = State::new(
+            &display.handle(),
+            "qtile-1".into(),
+            size,
+            two_group_core(size),
+            None,
+        )?;
+        let mut backend = Headless::new(size)?;
+        assert!(backend.present(&mut state)?);
+        let mut a = Harness::connect(&mut display, &mut state)?;
+        let _wa = map_window(
+            &mut a,
+            &mut display,
+            &mut state,
+            "one",
+            (40, 20),
+            0xffff_0000,
+        )?;
+        let mut b = Harness::connect(&mut display, &mut state)?;
+        let _wb = map_window(
+            &mut b,
+            &mut display,
+            &mut state,
+            "two",
+            (40, 20),
+            0xff00_ff00,
+        )?;
+        assert!(backend.present(&mut state)?);
+        let frame_before = backend.seq();
+
+        let tmp = TempDir::new()?;
+        let path = server::socket_path("qtile-1", Some(tmp.0.as_os_str()), None)?;
+        let mut events = EventLoop::<()>::try_new()?;
+        let mut ipc = bind_locked(
+            path.clone(),
+            ServerConfig::default(),
+            SubscriberHub::with_limits(4, 2048, 8),
+            &events.handle(),
+        )?;
+        // Drain pre-subscribe map events so seq advances and new subscribers never replay them.
+        ipc.publish(state.events.drain(..))?;
+
+        let mut slow = UnixStream::connect(&path)?;
+        slow.set_read_timeout(Some(WAIT))?;
+        rustix::net::sockopt::set_socket_recv_buffer_size(&slow, 4096)?;
+        slow.write_all(br#"[[],"subscribe",["layout_change"],{},true]"#)?;
+        slow.shutdown(Shutdown::Write)?;
+        pump_state(&mut events, &mut ipc, &mut state, WAIT)?;
+        assert_eq!(
+            read_line_raw(&mut slow)?,
+            r#"{"ok":true,"events":["layout_change"]}"#
+        );
+        let slow_id = *ipc.hub.subscriber_ids().first().unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(
+            ipc.hub.subscriber_fd(slow_id).unwrap(),
+            4096,
+        )?;
+
+        let fast_path = path.clone();
+        let (acked_tx, acked_rx) = std::sync::mpsc::channel();
+        let fast_reader = std::thread::spawn(move || -> io::Result<Vec<u64>> {
+            let sub = subscribe_stream(
+                UnixStream::connect(&fast_path)?,
+                &[EventKind::LayoutChange],
+                WAIT,
+            )?;
+            let _ = acked_tx.send(());
+            sub.map(|r| r.map(|m| m.seq)).collect()
+        });
+        let deadline = Instant::now() + WAIT;
+        while acked_rx.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "fast subscribe timed out");
+            pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+        }
+        assert_eq!(ipc.subscribers.len(), 2);
+
+        let mut sent = 0_u64;
+        let mut saw_backpressure = false;
+        while ipc.subscribers.contains_key(&slow_id) && sent < 200 {
+            let (st, _) = pump_rpc(
+                &path,
+                json!([[], "next_layout", ["b"], {}, true]),
+                &mut events,
+                &mut ipc,
+                &mut display,
+                &mut state,
+            )?;
+            assert_eq!(st, Status::Success);
+            sent += 1;
+            if !saw_backpressure && ipc.subscribers.get(&slow_id).is_some_and(|w| w.interest) {
+                saw_backpressure = true;
+                // While slow is stalled with queued data, status and frames keep moving.
+                assert_eq!(
+                    pump_rpc(
+                        &path,
+                        json!([[], "status", [], {}, true]),
+                        &mut events,
+                        &mut ipc,
+                        &mut display,
+                        &mut state,
+                    )?,
+                    (Status::Success, json!("OK"))
+                );
+                assert_eq!(
+                    pump_rpc(
+                        &path,
+                        json!([[], "next_layout", [], {}, true]),
+                        &mut events,
+                        &mut ipc,
+                        &mut display,
+                        &mut state,
+                    )?
+                    .0,
+                    Status::Success
+                );
+                sent += 1;
+                assert!(backend.present(&mut state)?);
+                assert!(backend.seq() > frame_before);
+                assert_eq!(
+                    (backend.pixel(10, 5)?, backend.pixel(30, 10)?),
+                    (0xffff_0000, 0xff00_ff00)
+                );
+            }
+        }
+        assert!(saw_backpressure, "slow subscriber never hit backpressure");
+        assert!(!ipc.subscribers.contains_key(&slow_id), "slow not dropped");
+        assert!(ipc.hub.subscriber_fd(slow_id).is_none());
+        assert_eq!(ipc.subscribers.len(), 1);
+
+        // Dropping the slow subscriber must also close its duped calloop fd immediately.
+        let mut slow_buf = Vec::new();
+        slow.read_to_end(&mut slow_buf)?;
+        let slow_lines = slow_buf.iter().filter(|&&b| b == b'\n').count() as u64;
+        assert!(slow_lines < sent, "expected loss: {slow_lines} vs {sent}");
+
+        // Reconnect and query current state, then verify only subsequent events arrive.
+        let (st, groups) = pump_rpc(
+            &path,
+            json!([[], "get_groups", [], {}, true]),
+            &mut events,
+            &mut ipc,
+            &mut display,
+            &mut state,
+        )?;
+        assert_eq!(st, Status::Success);
+        assert_eq!(groups.pointer("/a/layout"), Some(&json!("columns")));
+        let mut cmd_first = UnixStream::connect(&path)?;
+        cmd_first.set_read_timeout(Some(WAIT))?;
+        cmd_first.write_all(br#"[[],"next_layout",["b"],{},true]"#)?;
+        cmd_first.shutdown(Shutdown::Write)?;
+        let mut rejoined = UnixStream::connect(&path)?;
+        rejoined.set_read_timeout(Some(WAIT))?;
+        rejoined.write_all(br#"[[],"subscribe",["layout_change"],{},true]"#)?;
+        rejoined.shutdown(Shutdown::Write)?;
+        pump_state(&mut events, &mut ipc, &mut state, WAIT)?;
+        sent += 1;
+        let mut cmd_reply = Vec::new();
+        cmd_first.read_to_end(&mut cmd_reply)?;
+        assert_eq!(
+            serde_json::from_slice::<Reply>(&cmd_reply)?.0,
+            Status::Success
+        );
+        assert_eq!(
+            read_line_raw(&mut rejoined)?,
+            r#"{"ok":true,"events":["layout_change"]}"#
+        );
+
+        assert_eq!(
+            pump_rpc(
+                &path,
+                json!([[], "next_layout", [], {}, true]),
+                &mut events,
+                &mut ipc,
+                &mut display,
+                &mut state,
+            )?
+            .0,
+            Status::Success
+        );
+        sent += 1;
+        let deadline = Instant::now() + WAIT;
+        while ipc.subscribers.values().any(|w| w.interest) {
+            assert!(Instant::now() < deadline, "final event flush timed out");
+            pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+        }
+        drop(ipc);
+
+        let mut rejoined_rest = String::new();
+        rejoined.read_to_string(&mut rejoined_rest)?;
+        let rejoined_msgs: Vec<EventMessage> = rejoined_rest
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(
+            rejoined_msgs,
+            vec![EventMessage {
+                seq: 4 + sent,
+                event: EventKind::LayoutChange,
+                window_id: None,
+                group: Some("a".into()),
+                layout: Some("max".into()),
+            }]
+        );
+        let fast_seqs = fast_reader.join().map_err(|_| "fast reader panicked")??;
+        assert_eq!(fast_seqs, (5..=4 + sent).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_caps_bytes_per_subscriber_across_burst() -> Result<(), Box<dyn Error>> {
+        let tmp = TempDir::new()?;
+        let path = server::socket_path("qtile-1", Some(tmp.0.as_os_str()), None)?;
+        let mut events = EventLoop::<()>::try_new()?;
+        let config = ServerConfig {
+            max_io_bytes_per_tick: 60,
+            ..ServerConfig::default()
+        };
+        let mut ipc = bind_locked(path.clone(), config, SubscriberHub::new(), &events.handle())?;
+        let mut client = UnixStream::connect(&path)?;
+        client.set_read_timeout(Some(WAIT))?;
+        client.write_all(br#"[[],"subscribe",["client_focus"],{},true]"#)?;
+        client.shutdown(Shutdown::Write)?;
+        let deadline = Instant::now() + WAIT;
+        while ipc.subscribers.is_empty() || ipc.subscribers.values().any(|w| w.interest) {
+            assert!(Instant::now() < deadline, "subscribe timed out");
+            events.dispatch(Some(WAIT), &mut ())?;
+            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+        }
+        assert_eq!(
+            read_line_raw(&mut client)?,
+            r#"{"ok":true,"events":["client_focus"]}"#
+        );
+        // Start a fresh turn so the ack bytes do not reduce the burst budget below.
+        ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+
+        // Each focus line is 47 bytes (< 60), so two lines must stop at 60 bytes and arm WRITE.
+        ipc.publish([1, 2].map(|id| LiveEvent {
+            kind: EventKind::ClientFocus,
+            window_id: Some(id),
+            group: None,
+            layout: None,
+        }))?;
+        assert!(ipc.subscribers.values().all(|w| w.interest));
+        client.set_nonblocking(true)?;
+        let mut buf = [0u8; 256];
+        assert_eq!(client.read(&mut buf)?, 60);
+        assert_eq!(
+            client.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn turn_shares_subscriber_budget_across_commands_and_publish() -> Result<(), Box<dyn Error>> {
+        let size = OutputSize::new(800, 600).unwrap();
+        let cols = NonZeroU32::new(2).unwrap();
+        let core = Core::with_groups(
+            size,
+            [(
+                "g".repeat(30),
+                vec![
+                    Layout::max(true, 0, [0; 4]),
+                    Layout::columns(cols, 2, 0, [0; 4], [0; 4]),
+                ],
+                0,
+            )],
+        )
+        .unwrap();
+        let (_display, mut state) = setup_with(core, None);
+        let tmp = TempDir::new()?;
+        let path = server::socket_path("qtile-1", Some(tmp.0.as_os_str()), None)?;
+        let mut events = EventLoop::<()>::try_new()?;
+        // Two 29-byte next_layout calls spend 2 * (29 read + 29 decode + 8 reply) = 132 <= 160.
+        let config = ServerConfig {
+            max_io_bytes_per_tick: 160,
+            ..ServerConfig::default()
+        };
+        let mut ipc = bind_locked(path.clone(), config, SubscriberHub::new(), &events.handle())?;
+
+        let mut sub = UnixStream::connect(&path)?;
+        sub.set_read_timeout(Some(WAIT))?;
+        sub.write_all(br#"[[],"subscribe",["layout_change"],{},true]"#)?;
+        sub.shutdown(Shutdown::Write)?;
+        pump_state(&mut events, &mut ipc, &mut state, WAIT)?;
+        assert_eq!(
+            read_line_raw(&mut sub)?,
+            r#"{"ok":true,"events":["layout_change"]}"#
+        );
+        sub.set_nonblocking(true)?;
+
+        let mut cmds = Vec::new();
+        for _ in 0..2 {
+            let stream = UnixStream::connect(&path)?;
+            stream.set_read_timeout(Some(WAIT))?;
+            pump_state(&mut events, &mut ipc, &mut state, WAIT)?;
+            cmds.push(stream);
+        }
+        for stream in &mut cmds {
+            stream.write_all(br#"[[],"next_layout",[],{},true]"#)?;
+            stream.shutdown(Shutdown::Write)?;
+        }
+
+        let read_ready = |stream: &mut UnixStream, out: &mut Vec<u8>| -> io::Result<usize> {
+            let start = out.len();
+            let mut chunk = [0u8; 512];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => return Ok(out.len() - start),
+                    Ok(n) => out.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(out.len() - start);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+
+        // Both commands finish in one turn; their 94- and 90-byte events must cap at 160 bytes.
+        events.dispatch(Some(WAIT), &mut ())?;
+        assert!(ipc.service(&mut state)?);
+        assert!(ipc.peers.is_empty());
+        for mut stream in cmds {
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw)?;
+            assert_eq!(serde_json::from_slice::<Reply>(&raw)?.0, Status::Success);
+        }
+        let mut received = Vec::new();
+        assert_eq!(read_ready(&mut sub, &mut received)?, 160);
+        assert!(ipc.subscribers.values().all(|w| w.interest));
+
+        // Next turn drains the 24-byte tail and shares the remaining 136 bytes with publish.
+        events.dispatch(Some(WAIT), &mut ())?;
+        assert!(!ipc.service(&mut state)?);
+        assert!(ipc.subscribers.values().all(|w| !w.interest));
+        ipc.publish([LiveEvent {
+            kind: EventKind::LayoutChange,
+            window_id: None,
+            group: Some("p".repeat(90)),
+            layout: Some("max".into()),
+        }])?;
+        assert_eq!(read_ready(&mut sub, &mut received)?, 160);
+        assert!(ipc.subscribers.values().all(|w| w.interest));
+
+        // A third turn resets the budget again and drains the final 14 bytes cleanly.
+        events.dispatch(Some(WAIT), &mut ())?;
+        assert!(!ipc.service(&mut state)?);
+        assert!(ipc.subscribers.values().all(|w| !w.interest));
+        assert_eq!(read_ready(&mut sub, &mut received)?, 14);
+        let seqs: Vec<u64> = std::str::from_utf8(&received)?
+            .lines()
+            .map(|line| serde_json::from_str::<EventMessage>(line).map(|m| m.seq))
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(seqs, [1, 2, 3]);
         Ok(())
     }
 }

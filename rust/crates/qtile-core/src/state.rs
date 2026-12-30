@@ -219,7 +219,8 @@ impl Core {
         Ok(id)
     }
 
-    pub(crate) fn group_entries(&self) -> impl Iterator<Item = (GroupId, &Group)> + '_ {
+    /// Iterate over groups in ascending [`GroupId`] order.
+    pub fn group_entries(&self) -> impl Iterator<Item = (GroupId, &Group)> + '_ {
         self.groups.iter().map(|(&id, g)| (id, g))
     }
 
@@ -234,7 +235,7 @@ impl Core {
         self.groups.get(&id)
     }
 
-    pub(crate) fn active_group_id(&self) -> Option<GroupId> {
+    pub fn active_group_id(&self) -> Option<GroupId> {
         Some(self.screens.get(&ScreenId(0))?.group)
     }
 
