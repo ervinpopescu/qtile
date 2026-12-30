@@ -33,20 +33,14 @@ fn main() -> ExitCode {
                 Err(error) => eprintln!("start: {error}"),
             }
         }
-        [cmd, socket, path, object, root, function, name]
-            if cmd == "cmd-obj"
-                && socket == "-s"
-                && object == "-o"
-                && root == "root"
-                && function == "-f" =>
-        {
-            match cmd_obj::run(Path::new(path), name) {
-                Ok(code) => return code,
-                Err(error) => eprintln!("cmd-obj: {error}"),
-            }
-        }
+        [cmd, rest @ ..] if cmd == "cmd-obj" => match cmd_obj::run(rest) {
+            Ok(code) => return code,
+            Err(error) => eprintln!("cmd-obj: {error}"),
+        },
         _ => {
-            eprintln!("usage: qtile-rs check --config FILE | cmd-obj -s PATH -o root -f NAME");
+            eprintln!(
+                "usage: qtile-rs check --config FILE | cmd-obj [-s PATH] [-o OBJECT [SELECTOR]]... -f NAME [-a ARG ...]"
+            );
             #[cfg(all(target_os = "linux", feature = "wayland"))]
             eprintln!("       qtile-rs start --backend headless|nested --config FILE");
         }
