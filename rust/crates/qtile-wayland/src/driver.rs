@@ -113,6 +113,13 @@ impl Backend for State {
                 xdg::apply(self, slice::from_ref(effect));
                 self.driver.request_render(&mut self.dirty)
             }
+            Effect::SetIdleInhibited(_)
+            | Effect::SetIdleTimers(_)
+            | Effect::Close(_)
+            | Effect::ChangeVt(_)
+            | Effect::SyncWorkspaces
+            | Effect::SyncToplevel(_)
+            | Effect::Shutdown => Err(BackendError::Unsupported),
         }
     }
 }
@@ -137,6 +144,10 @@ mod tests {
         assert!(!state.dirty);
         Backend::apply(&mut state, &Effect::Focus(None))?;
         assert!(state.dirty);
+        assert_eq!(
+            Backend::apply(&mut state, &Effect::SyncWorkspaces),
+            Err(BackendError::Unsupported)
+        );
 
         // Backend::apply updates wl_surface enter/leave when placing and hiding windows.
         let (mut display, mut state) = setup_with(Core::new(size), None);
