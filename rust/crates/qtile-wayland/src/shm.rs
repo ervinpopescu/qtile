@@ -18,8 +18,7 @@ use smithay::{
 };
 use std::error::Error;
 
-// Formats accepted by both GLES 2 and GLES 3 in Smithay 0.7.1 without an EGL context.
-// shortcut: static GLES 2 floor omits GLES 3 10-bit formats, query live GlesRenderer in S12.
+// Headless has no EGL context, so keep the GLES 2/3 common floor; nested queries live GLES.
 const GLES_BASE_FORMATS: [wl_shm::Format; 4] = [
     wl_shm::Format::Argb8888,
     wl_shm::Format::Xrgb8888,
@@ -28,10 +27,18 @@ const GLES_BASE_FORMATS: [wl_shm::Format; 4] = [
 ];
 
 pub(crate) fn init(display: &DisplayHandle) -> Result<ShmState, Box<dyn Error>> {
+    init_with(display, &GLES_BASE_FORMATS)
+}
+
+/// Intersect Pixman's SHM formats with the active GLES renderer's formats.
+pub(crate) fn init_with(
+    display: &DisplayHandle,
+    gles_formats: &[wl_shm::Format],
+) -> Result<ShmState, Box<dyn Error>> {
     let pixman = PixmanRenderer::new()?;
     let formats = pixman
         .shm_formats()
-        .filter(|format| GLES_BASE_FORMATS.contains(format));
+        .filter(|format| gles_formats.contains(format));
     Ok(ShmState::new::<State>(display, formats))
 }
 

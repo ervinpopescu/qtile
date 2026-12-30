@@ -16,6 +16,7 @@ pub enum Event {
     Map(String),
     Focus(WindowId),
     Remove(WindowId),
+    Resize(OutputSize),
     ToScreen(GroupId),
     /// Move a window from the active group. Ignore stale or off-screen sources.
     ToGroup {
@@ -293,6 +294,12 @@ impl Core {
                     return vec![];
                 }
             }
+            Event::Resize(size) => {
+                if screen.size == size {
+                    return vec![];
+                }
+                screen.size = size;
+            }
             Event::ToScreen(id) => screen.select(id),
             Event::ToGroup {
                 window,
@@ -429,10 +436,86 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn resize_places_visible_windows_and_preserves_state() -> Result<(), &'static str> {
+        let initial = OutputSize::new(800, 600).ok_or("size")?;
+        let grown = OutputSize::new(1024, 768).ok_or("size")?;
+        let shrunk = OutputSize::new(640, 480).ok_or("size")?;
+        let count = std::num::NonZeroU32::new(2).ok_or("columns")?;
+        let layouts = vec![
+            Layout::max(true, 0, [0; 4]),
+            Layout::max(false, 0, [0; 4]),
+            Layout::columns(count, 2, 0, [0; 4], [0; 4]),
+        ];
+        let mut core = Core::with_layouts(initial, layouts, 0).ok_or("core")?;
+        core.handle(Event::Map("one".into()));
+        core.handle(Event::Map("two".into()));
+        let (a, b) = (WindowId(1), WindowId(2));
+        core.handle(Event::Focus(a));
+
+        let p_init = Placement::inset(initial, 0, [0; 4]);
+        let p_grown = Placement::inset(grown, 0, [0; 4]);
+        let p_shrunk = Placement::inset(shrunk, 0, [0; 4]);
+        assert!(core.handle(Event::Resize(initial)).is_empty());
+        assert_eq!(
+            core.handle(Event::Resize(grown)),
+            [Effect::Place(a, p_grown)]
+        );
+        assert!(core.handle(Event::Resize(grown)).is_empty());
+        assert_eq!(core.members(), [a, b]);
+        assert_eq!(core.focus_history(), [b, a]);
+        assert_eq!(core.focus(), Some(a));
+        assert_eq!(core.placement(a), Some((p_grown, true)));
+        assert_eq!(core.placement(b), Some((p_init, false)));
+
+        // Revealing the hidden window picks up the new size; resizing places both without raising.
+        assert_eq!(
+            core.handle(Event::NextLayout),
+            [Effect::Show(b, p_grown), Effect::Raise(a)]
+        );
+        assert_eq!(
+            core.handle(Event::Resize(shrunk)),
+            [Effect::Place(a, p_shrunk), Effect::Place(b, p_shrunk)]
+        );
+        assert_eq!(core.members(), [a, b]);
+        assert_eq!(core.focus(), Some(a));
+
+        // Columns splits evenly and at 1x1 emits Place only for the window that moved.
+        let place = |x, border, w, h| -> Result<Placement, &'static str> {
+            Ok(Placement {
+                x,
+                y: 0,
+                border,
+                size: OutputSize::new(w, h).ok_or("size")?,
+            })
+        };
+        assert_eq!(
+            core.handle(Event::NextLayout),
+            [
+                Effect::Place(a, place(0, 2, 316, 476)?),
+                Effect::Place(b, place(320, 2, 316, 476)?),
+            ]
+        );
+        assert_eq!(
+            core.handle(Event::Resize(OutputSize::new(2, 1).ok_or("size")?)),
+            [
+                Effect::Place(a, place(0, 0, 1, 1)?),
+                Effect::Place(b, place(1, 0, 1, 1)?),
+            ]
+        );
+        assert_eq!(
+            core.handle(Event::Resize(OutputSize::new(1, 1).ok_or("size")?)),
+            [Effect::Place(b, place(0, 0, 1, 1)?)]
+        );
+        assert_eq!(core.placement(a), Some((place(0, 0, 1, 1)?, true)));
+        assert_eq!(core.focus(), Some(a));
+        Ok(())
+    }
+
     proptest! {
         #[test]
         fn membership_focus_and_visible_effects_agree(
-            actions in prop::collection::vec((0..8u8, 0..32u64), 1..100),
+            actions in prop::collection::vec((0..9u8, 0..32u64), 1..100),
             w in 1..4096i32, h in 1..4096i32,
         ) {
             let size = OutputSize::new(w, h).ok_or(TestCaseError::fail("size"))?;
@@ -458,6 +541,11 @@ mod tests {
                     },
                     5 => Event::NextLayout,
                     6 => Event::PrevLayout,
+                    7 => {
+                        let rw = (id.0 as i32) + 1;
+                        let rh = ((id.0 % 16) as i32) + 1;
+                        Event::Resize(OutputSize::new(rw, rh).ok_or(TestCaseError::fail("size"))?)
+                    }
                     _ => {
                         visible.remove(&id);
                         Event::Remove(id)

@@ -1,0 +1,423 @@
+//! Nested winit + GLES backend presenting the shared scene on a parent Wayland display.
+use crate::{
+    display::{self, BoundSocket, State},
+    render::{self, Scene},
+    shm,
+    windows::Windows,
+};
+use calloop::{EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
+use qtile_core::{Core, OutputSize};
+use smithay::{
+    backend::{
+        renderer::{ImportMemWl, element::RenderElementStates, gles::GlesRenderer},
+        winit::{self, WinitEvent, WinitEventLoop, WinitGraphicsBackend},
+    },
+    reexports::{
+        wayland_server::{Display, protocol::wl_shm},
+        winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::Window},
+    },
+    utils::{Physical, Rectangle, Transform},
+};
+use std::{
+    env,
+    error::Error,
+    fs,
+    io::{self, Write},
+    mem,
+    os::unix::fs::FileTypeExt,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+trait Backend {
+    const TRANSFORM: Transform;
+    fn window_size(&self) -> (i32, i32);
+    fn shm_formats(&mut self) -> Vec<wl_shm::Format>;
+    fn buffer_age(&self) -> usize;
+    fn draw(
+        &mut self,
+        scene: &mut Scene,
+        age: usize,
+        windows: &Windows,
+    ) -> Result<(bool, RenderElementStates), Box<dyn Error>>;
+    fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>>;
+    fn request_redraw(&self);
+}
+
+impl Backend for WinitGraphicsBackend<GlesRenderer> {
+    // GlesRenderer flips Y for top-down FBOs; undo that for a bottom-left EGL window surface.
+    const TRANSFORM: Transform = Transform::Flipped180;
+
+    fn window_size(&self) -> (i32, i32) {
+        let size = Self::window_size(self);
+        (size.w, size.h)
+    }
+
+    fn shm_formats(&mut self) -> Vec<wl_shm::Format> {
+        self.renderer().shm_formats().collect()
+    }
+
+    fn buffer_age(&self) -> usize {
+        Self::buffer_age(self).unwrap_or(0)
+    }
+
+    fn draw(
+        &mut self,
+        scene: &mut Scene,
+        age: usize,
+        windows: &Windows,
+    ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
+        let (renderer, mut target) = self.bind()?;
+        Ok(scene.render(renderer, &mut target, age, windows, |_| true)?)
+    }
+
+    fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>> {
+        Self::submit(self, Some(damage))?;
+        Ok(())
+    }
+
+    fn request_redraw(&self) {
+        self.window().request_redraw();
+    }
+}
+
+trait WinitPump: EventSource {
+    fn pump(&mut self, callback: &mut dyn FnMut(WinitEvent)) -> PumpStatus;
+}
+
+impl WinitPump for WinitEventLoop {
+    fn pump(&mut self, callback: &mut dyn FnMut(WinitEvent)) -> PumpStatus {
+        self.dispatch_new_events(callback)
+    }
+}
+
+/// Wrap `WinitEventLoop` so `PumpStatus::Exit` stops or fails instead of dropping the source.
+struct WinitSource<P> {
+    inner: P,
+    wake_token: Option<Token>,
+    pending: Vec<WinitEvent>,
+    exit: Option<i32>,
+}
+
+impl<P> WinitSource<P> {
+    fn new(inner: P) -> Self {
+        Self {
+            inner,
+            wake_token: None,
+            pending: Vec::new(),
+            exit: None,
+        }
+    }
+}
+
+impl<P: WinitPump> EventSource for WinitSource<P> {
+    type Event = WinitEvent;
+    type Metadata = ();
+    type Ret = ();
+    type Error = io::Error;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        if self.exit.is_none() {
+            let mut pending = mem::take(&mut self.pending);
+            let status = self.inner.pump(&mut |event| pending.push(event));
+            self.pending = pending;
+            if let PumpStatus::Exit(code) = status {
+                self.exit = Some(code);
+            }
+        }
+        if self.pending.is_empty() && self.exit.is_none() {
+            return Ok(None);
+        }
+        let token = self
+            .wake_token
+            .ok_or_else(|| io::Error::other("winit source is not registered"))?;
+        Ok(Some((Readiness::EMPTY, token)))
+    }
+
+    fn process_events<F>(
+        &mut self,
+        _readiness: Readiness,
+        _token: Token,
+        mut callback: F,
+    ) -> Result<PostAction, Self::Error>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        for event in self.pending.drain(..) {
+            callback(event, &mut ());
+        }
+        if self.exit.is_none()
+            && let PumpStatus::Exit(code) = self.inner.pump(&mut |event| callback(event, &mut ()))
+        {
+            self.exit = Some(code);
+        }
+        match self.exit {
+            None => Ok(PostAction::Continue),
+            Some(0) => {
+                callback(WinitEvent::CloseRequested, &mut ());
+                Ok(PostAction::Remove)
+            }
+            Some(code) => Err(io::Error::other(format!(
+                "parent Wayland event loop exited with code {code}"
+            ))),
+        }
+    }
+
+    fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.wake_token = Some(factory.token());
+        self.inner.register(poll, factory)
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.wake_token = Some(factory.token());
+        self.inner.reregister(poll, factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.wake_token = None;
+        self.inner.unregister(poll)
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    stop: bool,
+    redraw: bool,
+    resize: Option<(i32, i32)>,
+}
+
+impl Pending {
+    fn record(&mut self, event: WinitEvent) {
+        match event {
+            WinitEvent::CloseRequested => self.stop = true,
+            WinitEvent::Redraw => self.redraw = true,
+            // shortcut: ignore winit scale_factor at fixed scale 1, wire output scale in phase 2.
+            // Wait for winit's frame-paced Redraw so EGL swap interval 1 cannot block on resize.
+            WinitEvent::Resized { size, .. } => self.resize = Some((size.w, size.h)),
+            // shortcut: drop nested focus and input events, forward keyboard input in S16.
+            WinitEvent::Focus(_) | WinitEvent::Input(_) => {}
+        }
+    }
+}
+
+struct Presenter {
+    size: OutputSize,
+    scene: Scene,
+    start: Instant,
+    paused: bool,
+    has_frame: bool,
+    redraw_armed: bool,
+    seq: u64,
+}
+
+impl Presenter {
+    fn new(size: OutputSize, transform: Transform) -> Self {
+        Self {
+            size,
+            scene: Scene::with_transform(size, transform),
+            start: Instant::now(),
+            paused: false,
+            has_frame: false,
+            redraw_armed: false,
+            seq: 0,
+        }
+    }
+
+    /// Pause on zero or invalid sizes; otherwise resume and feed size changes through Core.
+    fn resize(&mut self, (w, h): (i32, i32), state: &mut State) -> bool {
+        let Some(next) = OutputSize::new(w, h) else {
+            self.paused = true;
+            return false;
+        };
+        let resumed = mem::replace(&mut self.paused, false);
+        let changed = self.size != next;
+        if changed {
+            self.size = next;
+            self.scene.resize(next);
+            state.resize_output(next);
+        }
+        if resumed || changed {
+            self.has_frame = false;
+            state.dirty = true;
+        }
+        resumed || changed
+    }
+
+    /// Bind, render pending damage, submit when drawn, and deliver surface frame callbacks.
+    fn present<B: Backend>(
+        &mut self,
+        backend: &mut B,
+        state: &mut State,
+        force: bool,
+    ) -> Result<bool, Box<dyn Error>> {
+        if self.paused {
+            return Ok(false);
+        }
+        // Align scene bounds with the size bind() will latch before querying buffer age.
+        self.resize(backend.window_size(), state);
+        if self.paused {
+            return Ok(false);
+        }
+        let was_dirty = mem::take(&mut state.dirty);
+        if !was_dirty && !force {
+            return Ok(false);
+        }
+        // Skip buffer_age() after resize or restore so EGL cannot latch a stale back buffer.
+        let age = if self.has_frame && !force {
+            backend.buffer_age()
+        } else {
+            0
+        };
+        let (damaged, shown) = backend.draw(&mut self.scene, age, &state.windows)?;
+        if damaged {
+            // Submit only after render() ran so the EGL window surface is current.
+            backend.submit(self.scene.damage())?;
+            self.seq = self.seq.saturating_add(1);
+            if let Some(log) = state.log.as_mut() {
+                let (w, h) = self.size.dimensions();
+                let line = format!("qtile: present {} {w}x{h}\n", self.seq);
+                let _ = log.write_all(line.as_bytes());
+            }
+        }
+        self.has_frame = true;
+        render::send_frames(&state.windows, &shown, self.start.elapsed());
+        Ok(damaged)
+    }
+}
+
+/// Require a valid parent Wayland display or socket fd before opening compositor fds.
+fn resolve_parent(
+    runtime: &Path,
+    wayland_display: Option<&str>,
+    wayland_socket: Option<&str>,
+) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let display = wayland_display.filter(|value| !value.is_empty());
+    if let Some(raw) = wayland_socket.filter(|value| !value.is_empty()) {
+        let fd: u32 = raw
+            .parse()
+            .map_err(|_| format!("invalid WAYLAND_SOCKET: {raw}"))?;
+        let meta = fs::metadata(format!("/proc/self/fd/{fd}"))
+            .map_err(|err| format!("WAYLAND_SOCKET fd {fd}: {err}"))?;
+        if !meta.file_type().is_socket() {
+            return Err(format!("WAYLAND_SOCKET fd {fd} is not a socket").into());
+        }
+        return Ok(display.map(PathBuf::from));
+    }
+    let Some(display) = display else {
+        return Err("missing WAYLAND_DISPLAY".into());
+    };
+    let path = runtime.join(display);
+    let meta =
+        fs::metadata(&path).map_err(|err| format!("parent Wayland display {display}: {err}"))?;
+    if !meta.file_type().is_socket() {
+        return Err(format!("parent Wayland display {display} is not a socket").into());
+    }
+    Ok(Some(PathBuf::from(display)))
+}
+
+fn run_loop<B: Backend>(
+    mut events: EventLoop<'_, Pending>,
+    listener: BoundSocket,
+    mut backend: B,
+    size: OutputSize,
+    core: Core,
+    log: Option<Box<dyn Write>>,
+    mut ready: impl Write,
+) -> Result<(), Box<dyn Error>> {
+    let handle = events.handle();
+    let name = listener.name().to_owned();
+    let mut display = Display::<State>::new()?;
+    let gles_formats = backend.shm_formats();
+    let shm = shm::init_with(&display.handle(), &gles_formats)?;
+    let mut state = State::new_nested(&display.handle(), name.clone(), size, core, shm, log)?;
+    display::attach_display(&handle, listener, &display, &state)?;
+
+    let mut presenter = Presenter::new(size, B::TRANSFORM);
+    // Align to the initial window size, bind, and present before announcing readiness.
+    if !presenter.present(&mut backend, &mut state, true)? {
+        return Err("initial nested window size is invalid".into());
+    }
+    writeln!(ready, "{name}")?;
+    ready.flush()?;
+
+    let mut pending = Pending::default();
+    while !pending.stop {
+        if state.dirty && !presenter.paused && !presenter.redraw_armed {
+            backend.request_redraw();
+            presenter.redraw_armed = true;
+        }
+        events.dispatch(None, &mut pending)?;
+        if pending.stop {
+            break;
+        }
+        let mut resized = false;
+        if let Some(next) = pending.resize.take() {
+            presenter.resize(next, &mut state);
+            resized = true;
+        }
+        display::step(&mut display, &mut state)?;
+        if mem::take(&mut pending.redraw) {
+            let was_armed = mem::take(&mut presenter.redraw_armed);
+            let force = resized || !was_armed || !state.dirty;
+            let damaged = presenter.present(&mut backend, &mut state, force)?;
+            if !damaged && !presenter.paused {
+                // Commit every RedrawRequested so coalesced configures finish and pace frames.
+                presenter.present(&mut backend, &mut state, true)?;
+            }
+            // Flush frame callbacks and reap any client killed by a bad SHM map during render.
+            display::step(&mut display, &mut state)?;
+        }
+    }
+    Ok(())
+}
+
+/// Open a nested Wayland window on the parent display and announce the child socket name.
+pub fn run(size: OutputSize, core: Core, ready: impl Write) -> Result<(), Box<dyn Error>> {
+    let runtime = display::runtime_dir()?;
+    // Match winit 0.30's UTF-8 env check so it always selects the Wayland backend.
+    let wayland_display = env::var("WAYLAND_DISPLAY").ok();
+    let wayland_socket = match env::var("WAYLAND_SOCKET") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => return Err("invalid WAYLAND_SOCKET".into()),
+    };
+    let parent = resolve_parent(
+        &runtime,
+        wayland_display.as_deref(),
+        wayland_socket.as_deref(),
+    )?;
+
+    let events = EventLoop::<Pending>::try_new()?;
+    let handle = events.handle();
+    // Register signals and bind the socket while single-threaded, before EGL spawns workers.
+    display::attach_signals(&handle, |pending| pending.stop = true)?;
+    let listener = display::listen_in(&runtime, parent.as_deref())?;
+
+    let (width, height) = size.dimensions();
+    let attrs = Window::default_attributes()
+        .with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)))
+        .with_title(format!("Qtile ({})", listener.name()))
+        .with_visible(true);
+    let (backend, winit_events) = winit::init_from_attributes::<GlesRenderer>(attrs)
+        .map_err(|err| format!("failed to open nested window: {err:?}"))?;
+    handle
+        .insert_source(WinitSource::new(winit_events), |event, _, pending| {
+            pending.record(event);
+        })
+        .map_err(|err| err.error)?;
+
+    run_loop(
+        events,
+        listener,
+        backend,
+        size,
+        core,
+        display::debug_log(),
+        ready,
+    )
+}
+
+#[cfg(test)]
+mod tests;

@@ -145,6 +145,10 @@ def test_parse_client_trace_and_lifecycle():
         "committed": True,
         "placed": True,
         "enters": 1,
+        "configures": [(800, 600)],
+        "committed_sizes": [],
+        "framed_sizes": [],
+        "output_modes": [],
         "errors": [],
     }
     # Subsurface buffer commit or mismatched ack must not count as a mapped toplevel.
@@ -294,3 +298,103 @@ def test_parse_frames_and_check_pixel_frames():
             SESSION["check_pixel_frames"](bad, red, green)
     with pytest.raises(RuntimeError, match="distinct colors"):
         SESSION["check_pixel_frames"](frames, red, red)
+
+
+def test_parse_resize_trace_presents_and_tree_pids():
+    log = "\n".join(
+        [
+            "[1.0] wl_output#3.mode(3, 800, 600, 60000)",
+            "[1.1] wl_output#3.done()",
+            "[1.2]  -> xdg_wm_base#5.get_xdg_surface(new id xdg_surface#8, wl_surface#7)",
+            "[1.3]  -> xdg_surface#8.get_toplevel(new id xdg_toplevel#9)",
+            "[1.35]  -> wl_surface#7.commit()",
+            "[1.4] xdg_toplevel#9.configure(0, 0, array[0])",
+            "[1.5] xdg_surface#8.configure(1)",
+            "[1.6]  -> xdg_surface#8.ack_configure(1)",
+            "[1.7]  -> wl_surface#7.attach(wl_buffer#11, 0, 0)",
+            "[1.8]  -> wl_surface#7.frame(new id wl_callback#12)",
+            "[1.9]  -> wl_surface#7.commit()",
+            "[2.0] wl_callback#12.done(16)",
+            # Reused callback ID for wl_display.sync must not count as a frame callback.
+            "[2.1]  -> wl_display#1.sync(new id wl_callback#12)",
+            "[2.2] wl_callback#12.done(2)",
+            "[2.3] wl_output#3.mode(3, 1024, 768, 60000)",
+            "[2.4] xdg_toplevel#9.configure(1024, 768, array[4])",
+            "[2.5] xdg_surface#8.configure(2)",
+            # Unacked configure is not committed yet; non-current mode is ignored.
+            "[2.6]  -> wl_surface#7.attach(wl_buffer#13, 0, 0)",
+            "[2.7]  -> wl_surface#7.commit()",
+            "[2.8] wl_output#3.done()",
+            "[2.9] wl_output#3.mode(0, 640, 480, 60000)",
+            "[3.0] wl_output#3.done()",
+            "[3.1] wl_output#3.mode(3, 1280, 720, 60000)",
+            "[3.2]  -> xdg_surface#8.ack_configure(2)",
+            # Bufferless commit after ack keeps the last buffer-committed size.
+            "[3.21]  -> wl_surface#7.frame(new id wl_callback#16)",
+            "[3.22]  -> wl_surface#7.commit()",
+            "[3.23] wl_callback#16.done(24)",
+            "[3.3]  -> wl_surface#7.attach(wl_buffer#14, 0, 0)",
+            "[3.4]  -> wl_surface#7.frame(new id wl_callback#15)",
+            "[3.5]  -> wl_surface#7.commit()",
+            "[3.6] wl_callback#15.done(32)",
+        ]
+    )
+    trace = SESSION["parse_client_trace"](log)
+    assert trace["configures"] == [(0, 0), (1024, 768)]
+    assert trace["committed_sizes"] == [(0, 0), (0, 0), (1024, 768)]
+    assert trace["framed_sizes"] == [(0, 0), (0, 0), (1024, 768)]
+    assert trace["output_modes"] == [(800, 600), (1024, 768)]
+    assert trace["errors"] == []
+    err_log = log + '\n[3.7] wl_display#1.error(xdg_surface#8, 1, "bad")'
+    assert len(SESSION["parse_client_trace"](err_log)["errors"]) == 1
+
+    srv = (
+        "qtile: present 1 800x600\nqtile: map 1\nqtile: present 2 1024x768\nqtile: present 3 1x1"
+    )
+    assert SESSION["parse_presents"](srv) == [(1, 800, 600), (2, 1024, 768)]
+
+    tree = {
+        "nodes": [{"pid": 10, "nodes": [], "floating_nodes": [{"pid": 20}]}],
+        "floating_nodes": [{"pid": None}],
+    }
+    assert SESSION["tree_pids"](tree) == {10, 20}
+
+
+def test_wait_nested_reports_server_stderr(monkeypatch):
+    class FakeProc:
+        def __init__(self, rc=None):
+            self.returncode = rc
+
+        def poll(self):
+            return self.returncode
+
+    with tempfile.TemporaryFile("a+b") as srv_log, tempfile.TemporaryFile("a+b") as cli_log:
+        srv_log.write(b"nested-boom\n")
+        srv_log.flush()
+        cli_log.write(b"foot-line\n")
+        cli_log.flush()
+        with pytest.raises(RuntimeError, match=r"(?s)foot exited 1.*foot-line.*nested-boom"):
+            SESSION["wait_nested"](
+                srv_log, cli_log, FakeProc(1), FakeProc(), 5, "map", lambda *_: (800, 600)
+            )
+        with pytest.raises(RuntimeError, match=r"(?s)timed out.*foot-line.*nested-boom"):
+            SESSION["wait_nested"](
+                srv_log, cli_log, FakeProc(), FakeProc(), 0, "map", lambda *_: None
+            )
+        for rc, ok in [
+            (0, True),
+            (230, True),
+            (-signal.SIGTERM, True),
+            (1, False),
+            (-signal.SIGUSR1, False),
+        ]:
+            monkeypatch.setattr(
+                SESSION["subprocess"], "Popen", lambda *_, rc=rc, **__: FakeProc(rc)
+            )
+            ctx = SESSION["launch_foot"](["foot"], {}, "qtile-1", cli_log, srv_log, stop=None)
+            if ok:
+                with ctx:
+                    pass
+            else:
+                with pytest.raises(RuntimeError, match=rf"unexpectedly: {rc}\b"), ctx:
+                    pass
