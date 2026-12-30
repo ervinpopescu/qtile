@@ -3,7 +3,7 @@ use qtile_core::Core;
 use std::{error::Error, io, path::Path};
 
 pub fn run(nested: bool, path: &Path) -> Result<(), Box<dyn Error>> {
-    let config = super::config(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config = super::config(path)?;
     let [size] = config.screens.as_slice() else {
         let mode = if nested { "nested" } else { "headless" };
         return Err(format!("{mode} mode requires one configured screen").into());

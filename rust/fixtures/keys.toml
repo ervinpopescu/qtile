@@ -1,0 +1,27 @@
+[vars]
+mod = "control+mod1"
+
+[[key]]
+bind = "$mod+Return"
+desc = "Launch terminal"
+run = [{ spawn = ["foot"] }]
+
+[[key]]
+bind = "$mod+space"
+desc = "Next layout"
+run = [{ cmd = "root.next_layout" }]
+
+[[key]]
+bind = "$mod+h"
+desc = "Focus left"
+run = [{ cmd = "layout.left", when.layout = ["columns"] }]
+
+[[key]]
+bind = "$mod+shift+b"
+desc = "Move window to group b"
+run = [{ cmd = "window.togroup", args = ["b"] }]
+
+[[key]]
+bind = "$mod+b"
+desc = "Show group b"
+run = [{ cmd = "group[b].toscreen" }]

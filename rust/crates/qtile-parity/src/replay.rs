@@ -200,7 +200,8 @@ fn replays_each_columns_instance_and_checks_the_intermediate_swap() -> Result<()
 
 #[test]
 fn snapshot_preserves_hidden_windows_and_group_focus() -> Result<()> {
-    let cfg = qtile_config::parse(include_str!("../../../fixtures/slice.toml"))?;
+    let slice = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/slice.toml");
+    let cfg = qtile_config::parse_file(&slice)?;
     let mut core = drive::configured(&cfg, *cfg.screens.first().ok_or("screen")?)?;
     core.handle(Event::Map("one".into()));
     core.handle(Event::Map("two".into()));
