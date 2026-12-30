@@ -543,7 +543,7 @@ impl Core {
         Ok(id)
     }
 
-    fn is_group_visible(&self, id: GroupId) -> bool {
+    pub fn is_group_visible(&self, id: GroupId) -> bool {
         self.screens.values().any(|s| s.group == id)
     }
 

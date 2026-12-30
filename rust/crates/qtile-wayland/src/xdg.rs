@@ -78,15 +78,20 @@ pub(crate) fn reap_dead(state: &mut State) {
 
 pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
     let mut focus_changed = false;
+    let mut sync_ws = false;
     for effect in effects {
         match *effect {
             Effect::SyncToplevel(id) => crate::proto::foreign_toplevel::sync_toplevel(state, id),
             Effect::Close(id) => {
                 let _ = crate::proto::foreign_toplevel::send_close(state, id);
             }
+            Effect::SyncWorkspaces => sync_ws = true,
             Effect::Focus(_) => focus_changed = true,
             _ => {}
         }
+    }
+    if sync_ws {
+        state.sync_workspaces();
     }
     if effects.iter().all(|e| {
         matches!(
