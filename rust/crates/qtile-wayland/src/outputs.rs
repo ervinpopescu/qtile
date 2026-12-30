@@ -84,6 +84,8 @@ pub(crate) struct ManagedOutput {
     make: &'static str,
     model: &'static str,
     serial: Option<String>,
+    powered: bool,
+    disabled_by_opm: bool,
 }
 
 impl ManagedOutput {
@@ -158,6 +160,8 @@ impl Outputs {
             make: spec.make,
             model: spec.model,
             serial: spec.serial,
+            powered: true,
+            disabled_by_opm: false,
         });
         id
     }
@@ -176,6 +180,34 @@ impl Outputs {
 
     pub(crate) fn entries(&self) -> &[ManagedOutput] {
         &self.entries
+    }
+
+    pub(crate) fn id_for_output(&self, output: &Output) -> Option<OutputId> {
+        self.entries
+            .iter()
+            .find(|e| &e.output == output)
+            .map(|e| e.id)
+    }
+
+    pub(crate) fn is_powered(&self, id: OutputId) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.powered)
+    }
+
+    pub(crate) fn is_disabled_by_opm(&self, id: OutputId) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.disabled_by_opm)
+    }
+
+    pub(crate) fn set_power(&mut self, id: OutputId, on: bool, by_opm: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.powered = on;
+            entry.disabled_by_opm = !on && by_opm;
+        }
     }
 
     /// Replace the active mode of `id`, dropping the prior mode so late binders stay concise.

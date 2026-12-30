@@ -79,13 +79,21 @@ impl Driver {
         self.test_mode(output, size, refresh)
     }
 
-    #[allow(dead_code)] // Hook for output-power and DRM tracks.
+    pub(crate) fn supports_output_power(&self) -> bool {
+        matches!(self, Self::Headless)
+    }
+
     pub(crate) fn set_output_power(
         &mut self,
         _output: OutputId,
         _on: bool,
     ) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported)
+        match self {
+            Self::Headless => Ok(()),
+            Self::Nested => Err(BackendError::Unsupported),
+            #[cfg(feature = "drm")]
+            Self::Drm(_) => Err(BackendError::Unsupported),
+        }
     }
 
     #[allow(dead_code)] // Hook for gamma-control and DRM tracks.
@@ -249,14 +257,18 @@ mod tests {
             headless.test_mode(id, size, 0),
             Err(BackendError::Failed(_))
         ));
-        assert_eq!(
-            headless.set_output_power(id, false),
-            Err(BackendError::Unsupported)
-        );
+        assert!(headless.supports_output_power());
+        assert_eq!(headless.set_output_power(id, false), Ok(()));
+        assert_eq!(headless.set_output_power(id, true), Ok(()));
         assert_eq!(headless.set_gamma(id, &[]), Err(BackendError::Unsupported));
         assert_eq!(headless.change_vt(2), Err(BackendError::Unsupported));
 
         let mut nested = Driver::Nested;
+        assert!(!nested.supports_output_power());
+        assert_eq!(
+            nested.set_output_power(id, false),
+            Err(BackendError::Unsupported)
+        );
         assert_eq!(
             nested.test_mode(id, size, 60_000),
             Err(BackendError::Unsupported)
