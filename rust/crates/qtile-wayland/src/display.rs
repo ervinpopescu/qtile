@@ -215,7 +215,7 @@ impl State {
         self.dirty = true;
     }
 
-    pub(crate) fn sync_surface_outputs(&self) {
+    pub(crate) fn sync_surface_outputs(&mut self) {
         let visible: Vec<_> = self
             .windows
             .visible_top_down()
@@ -229,6 +229,7 @@ impl State {
                 .map(|(_, p)| *p);
             self.outputs.sync_surface_tree(surface, placement);
         }
+        crate::proto::foreign_toplevel::sync_outputs(self);
     }
 
     #[cfg(test)]
