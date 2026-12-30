@@ -204,5 +204,17 @@ fn rejects_invalid_cli_arguments() -> std::io::Result<()> {
             "{args:?}: {err}"
         );
     }
+    for args in [
+        &["-o", "root", "-f", "subscribe", "-a", "client_focus"][..],
+        &["-f", "subscribe", "-a", "client_focus"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_qtile-rs"))
+            .arg("cmd-obj")
+            .args(args)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("qtile-rs subscribe"), "{args:?}: {stderr}");
+    }
     Ok(())
 }

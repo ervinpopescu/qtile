@@ -3,6 +3,7 @@
 mod cmd_obj;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod start;
+mod subscribe;
 
 use std::{env, fs, path::Path, process::ExitCode};
 
@@ -37,9 +38,13 @@ fn main() -> ExitCode {
             Ok(code) => return code,
             Err(error) => eprintln!("cmd-obj: {error}"),
         },
+        [cmd, rest @ ..] if cmd == "subscribe" => match subscribe::run(rest) {
+            Ok(code) => return code,
+            Err(error) => eprintln!("subscribe: {error}"),
+        },
         _ => {
             eprintln!(
-                "usage: qtile-rs check --config FILE | cmd-obj [-s PATH] [-o OBJECT [SELECTOR]]... -f NAME [-a ARG ...]"
+                "usage: qtile-rs check --config FILE | cmd-obj [-s PATH] [-o OBJECT [SELECTOR]]... -f NAME [-a ARG ...] | subscribe [-s PATH | --socket PATH] EVENT ..."
             );
             #[cfg(all(target_os = "linux", feature = "wayland"))]
             eprintln!("       qtile-rs start --backend headless|nested --config FILE");
