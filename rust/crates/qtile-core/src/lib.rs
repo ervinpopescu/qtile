@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
+pub mod backend;
 pub mod command;
+pub mod geom;
 pub mod keys;
 pub mod layout;
 mod state;
+pub use backend::{Backend, BackendError, Capabilities, OutputId, OutputInfo, WindowMeta};
+pub use geom::{Rect, ReserveSource, Struts};
 pub use state::{Core, Effect, Event, Group, GroupId, ScreenId, WindowId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
