@@ -112,9 +112,18 @@ fn blocked_sender_times_out_without_changing_socket_options() -> io::Result<()> 
     let (writer, _reader) = UnixStream::pair()?;
     rustix::net::sockopt::set_socket_send_buffer_size(&writer, 4096)?;
     let reply = Reply(Status::Success, json!("a".repeat(512 * 1024)));
+    let start = Instant::now();
     let result = send_reply(&writer, &reply, Duration::from_millis(150));
+    let elapsed = start.elapsed();
     assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+    assert!(elapsed < Duration::from_secs(1), "elapsed {elapsed:?}");
     assert_eq!(writer.write_timeout()?, None);
+    assert!(!rustix::fs::fcntl_getfl(&writer)?.contains(rustix::fs::OFlags::NONBLOCK));
+
+    writer.set_nonblocking(true)?;
+    let result = send_reply(&writer, &reply, Duration::from_millis(50));
+    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+    assert!(rustix::fs::fcntl_getfl(&writer)?.contains(rustix::fs::OFlags::NONBLOCK));
     Ok(())
 }
 

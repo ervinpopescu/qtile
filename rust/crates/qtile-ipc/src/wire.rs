@@ -64,6 +64,33 @@ fn receive<T: DeserializeOwned>(peer: &UnixStream, end: Instant) -> io::Result<T
     }
 }
 
+#[cfg(target_vendor = "apple")]
+struct Nonblock<'a> {
+    peer: &'a UnixStream,
+    saved: Option<rustix::fs::OFlags>,
+}
+
+#[cfg(target_vendor = "apple")]
+impl<'a> Nonblock<'a> {
+    fn enable(peer: &'a UnixStream) -> io::Result<Self> {
+        let flags = rustix::fs::fcntl_getfl(peer)?;
+        let saved = (!flags.contains(rustix::fs::OFlags::NONBLOCK)).then_some(flags);
+        if saved.is_some() {
+            rustix::fs::fcntl_setfl(peer, flags | rustix::fs::OFlags::NONBLOCK)?;
+        }
+        Ok(Self { peer, saved })
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+impl Drop for Nonblock<'_> {
+    fn drop(&mut self) {
+        if let Some(flags) = self.saved {
+            let _ = rustix::fs::fcntl_setfl(self.peer, flags);
+        }
+    }
+}
+
 fn send(peer: &UnixStream, value: &impl Serialize, end: Instant) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > LIMIT {
@@ -73,6 +100,9 @@ fn send(peer: &UnixStream, value: &impl Serialize, end: Instant) -> io::Result<(
     let flags = SendFlags::DONTWAIT;
     #[cfg(target_os = "linux")]
     let flags = flags | SendFlags::NOSIGNAL;
+    // Darwin ignores MSG_DONTWAIT on AF_UNIX stream sends; enable O_NONBLOCK temporarily.
+    #[cfg(target_vendor = "apple")]
+    let nonblock = Nonblock::enable(peer)?;
     while !rest.is_empty() {
         let n = transfer(peer, PollFlags::OUT, end, || net::send(peer, rest, flags))?;
         if n == 0 {
@@ -80,6 +110,8 @@ fn send(peer: &UnixStream, value: &impl Serialize, end: Instant) -> io::Result<(
         }
         rest = rest.split_at(n).1;
     }
+    #[cfg(target_vendor = "apple")]
+    drop(nonblock);
     peer.shutdown(Shutdown::Write)
 }
 
