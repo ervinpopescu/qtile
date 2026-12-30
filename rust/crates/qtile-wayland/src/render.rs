@@ -28,7 +28,7 @@ pub(crate) const BACKGROUND_ARGB: u32 = 0xff0f_1217;
 pub(crate) const BORDER_FOCUS_ARGB: u32 = 0xff00_00ff;
 pub(crate) const BORDER_NORMAL_ARGB: u32 = 0xff44_4444;
 
-// shortcut: fixed scale 1 and normal transform, wire output scale and transform in phase 2.
+// shortcut: fixed scale 1 and backend-only transform, wire output scale and transform in phase 2.
 pub(crate) const SCALE: f64 = 1.0;
 
 type Rect = Rectangle<i32, Physical>;
@@ -102,17 +102,39 @@ pub(crate) fn clamp_geometry_origin(surface: &WlSurface) -> Option<(i32, i32)> {
 
 pub(crate) struct Scene {
     size: OutputSize,
+    transform: Transform,
     tracker: OutputDamageTracker,
     borders: BTreeMap<WindowId, [SolidColorBuffer; 4]>,
+    damage: Vec<Rect>,
 }
 
 impl Scene {
     pub(crate) fn new(size: OutputSize) -> Self {
+        Self::with_transform(size, Transform::Normal)
+    }
+
+    pub(crate) fn with_transform(size: OutputSize, transform: Transform) -> Self {
         Self {
             size,
-            tracker: OutputDamageTracker::new(size.dimensions(), SCALE, Transform::Normal),
+            transform,
+            tracker: OutputDamageTracker::new(size.dimensions(), SCALE, transform),
             borders: BTreeMap::new(),
+            damage: Vec::new(),
         }
+    }
+
+    /// Reset damage tracking for a new output size while keeping persistent border buffers.
+    pub(crate) fn resize(&mut self, size: OutputSize) {
+        if self.size != size {
+            self.size = size;
+            self.tracker = OutputDamageTracker::new(size.dimensions(), SCALE, self.transform);
+            self.damage.clear();
+        }
+    }
+
+    /// Damage rectangles drawn by the most recent `render` call, in top-left physical coords.
+    pub(crate) fn damage(&self) -> &[Rect] {
+        &self.damage
     }
 
     /// Render visible windows front-to-back; return damage flag and element states.
@@ -188,10 +210,15 @@ impl Scene {
                 }
             }
         }
+        self.damage.clear();
         let result = self
             .tracker
             .render_output(renderer, target, age, &elements, BACKGROUND)?;
-        Ok((result.damage.is_some(), result.states))
+        if let Some(damage) = result.damage {
+            self.damage.extend_from_slice(damage);
+            return Ok((true, result.states));
+        }
+        Ok((false, result.states))
     }
 }
 

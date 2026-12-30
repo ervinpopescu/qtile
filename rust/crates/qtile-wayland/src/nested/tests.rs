@@ -1,0 +1,997 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::{Backend, Pending, Presenter, WinitPump, WinitSource, resolve_parent, run_loop};
+use crate::{
+    display::{
+        self, State, step,
+        tests::{Harness, Probe},
+    },
+    render::Scene,
+    shm,
+    windows::Windows,
+};
+use calloop::{
+    EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory, channel, ping,
+};
+use qtile_core::{Core, OutputSize, WindowId, layout::Placement};
+use rustix::fs::{MemfdFlags, memfd_create};
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            Bind, ExportMem, Offscreen, element::RenderElementStates, pixman::PixmanRenderer,
+        },
+        winit::WinitEvent,
+    },
+    reexports::{
+        pixman::Image,
+        wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel},
+        wayland_server::{Display, protocol::wl_shm as srv_shm},
+        winit::platform::pump_events::PumpStatus,
+    },
+    utils::{Physical, Rectangle, Transform},
+};
+use std::{
+    collections::{HashSet, VecDeque},
+    env,
+    error::Error,
+    fs::{self, DirBuilder, File},
+    io::{self, Write},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+};
+
+const FORMAT: Fourcc = Fourcc::Argb8888;
+const RED: u32 = 0xffff_0000;
+const GREEN: u32 = 0xff00_ff00;
+
+// Serialize process-global umask swaps in display::listen_in across parallel test threads.
+static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+fn listen_locked(
+    runtime: &Path,
+    skip: Option<&Path>,
+) -> Result<display::BoundSocket, Box<dyn Error>> {
+    let _guard = UMASK_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    display::listen_in(runtime, skip)
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("qn-{pid}-{id}"));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+                    return Ok(Self(path));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+type Submit = ((i32, i32), Vec<Rectangle<i32, Physical>>);
+
+struct Shared {
+    size: (i32, i32),
+    binds: usize,
+    age_queries: usize,
+    redraw_requests: usize,
+    submits: Vec<Submit>,
+    submit_tx: Option<mpsc::Sender<(i32, i32)>>,
+    redraw_tx: Option<mpsc::Sender<()>>,
+}
+
+struct FakeBackend {
+    renderer: PixmanRenderer,
+    buffer: Image<'static, 'static>,
+    buf_size: (i32, i32),
+    formats: Vec<srv_shm::Format>,
+    fail_bind: bool,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl FakeBackend {
+    fn new(size: (i32, i32), formats: Vec<srv_shm::Format>) -> (Self, Arc<Mutex<Shared>>) {
+        let mut renderer = PixmanRenderer::new().unwrap();
+        let buffer = renderer.create_buffer(FORMAT, size.into()).unwrap();
+        let shared = Arc::new(Mutex::new(Shared {
+            size,
+            binds: 0,
+            age_queries: 0,
+            redraw_requests: 0,
+            submits: Vec::new(),
+            submit_tx: None,
+            redraw_tx: None,
+        }));
+        let backend = Self {
+            renderer,
+            buffer,
+            buf_size: size,
+            formats,
+            fail_bind: false,
+            shared: Arc::clone(&shared),
+        };
+        (backend, shared)
+    }
+
+    fn pixel(&mut self, x: i32, y: i32) -> u32 {
+        let target = self.renderer.bind(&mut self.buffer).unwrap();
+        let point = Rectangle::new((x, y).into(), (1, 1).into());
+        let mapping = self
+            .renderer
+            .copy_framebuffer(&target, point, FORMAT)
+            .unwrap();
+        let bytes = self.renderer.map_texture(&mapping).unwrap();
+        u32::from_le_bytes(bytes.get(..4).unwrap().try_into().unwrap())
+    }
+}
+
+impl Backend for FakeBackend {
+    const TRANSFORM: Transform = Transform::Normal;
+
+    fn window_size(&self) -> (i32, i32) {
+        self.shared.lock().unwrap().size
+    }
+
+    fn shm_formats(&mut self) -> Vec<srv_shm::Format> {
+        self.formats.clone()
+    }
+
+    fn buffer_age(&self) -> usize {
+        self.shared.lock().unwrap().age_queries += 1;
+        1
+    }
+
+    fn draw(
+        &mut self,
+        scene: &mut Scene,
+        age: usize,
+        windows: &Windows,
+    ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
+        let size = {
+            let mut s = self.shared.lock().unwrap();
+            s.binds += 1;
+            s.size
+        };
+        if self.fail_bind {
+            return Err("simulated bind failure".into());
+        }
+        if self.buf_size != size {
+            self.buffer = self.renderer.create_buffer(FORMAT, size.into())?;
+            self.buf_size = size;
+        }
+        let mut target = self.renderer.bind(&mut self.buffer)?;
+        Ok(scene.render(&mut self.renderer, &mut target, age, windows, |_| true)?)
+    }
+
+    fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>> {
+        let mut s = self.shared.lock().unwrap();
+        s.submits.push((self.buf_size, damage.to_vec()));
+        if let Some(tx) = &s.submit_tx {
+            let _ = tx.send(self.buf_size);
+        }
+        Ok(())
+    }
+
+    fn request_redraw(&self) {
+        let mut s = self.shared.lock().unwrap();
+        s.redraw_requests += 1;
+        if let Some(tx) = &s.redraw_tx {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[derive(Default)]
+struct OutputProbe {
+    output: Option<wl_output::WlOutput>,
+    model: String,
+    events: Vec<String>,
+    formats: HashSet<wl_shm::Format>,
+    syncs: usize,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for OutputProbe {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_output" => state.output = Some(reg.bind(name, version.min(4), qh, ())),
+                "wl_shm" => {
+                    let _: wl_shm::WlShm = reg.bind(name, 1, qh, ());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for OutputProbe {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_output::Event::Geometry { model, .. } => state.model = model,
+            wl_output::Event::Mode { width, height, .. } => {
+                state.events.push(format!("mode:{width}x{height}"));
+            }
+            wl_output::Event::Done => state.events.push("done".into()),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_shm::WlShm, ()> for OutputProbe {
+    fn event(
+        state: &mut Self,
+        _: &wl_shm::WlShm,
+        event: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_shm::Event::Format {
+            format: WEnum::Value(fmt),
+        } = event
+        {
+            state.formats.insert(fmt);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for OutputProbe {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.syncs += 1;
+        }
+    }
+}
+
+struct OutputClient {
+    conn: Connection,
+    queue: EventQueue<OutputProbe>,
+    qh: QueueHandle<OutputProbe>,
+    probe: OutputProbe,
+}
+
+impl OutputClient {
+    fn connect(display: &mut Display<State>, state: &mut State) -> Result<Self, Box<dyn Error>> {
+        let (srv, cli) = UnixStream::pair()?;
+        state.insert_peer(&mut display.handle(), srv)?;
+        let conn = Connection::from_socket(cli)?;
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut client = Self {
+            conn,
+            queue,
+            qh,
+            probe: OutputProbe::default(),
+        };
+        client.sync(display, state)?;
+        client.sync(display, state)?;
+        Ok(client)
+    }
+
+    fn sync(
+        &mut self,
+        display: &mut Display<State>,
+        state: &mut State,
+    ) -> Result<(), Box<dyn Error>> {
+        let before = self.probe.syncs;
+        self.conn.display().sync(&self.qh, ());
+        self.queue.flush()?;
+        step(display, state)?;
+        self.queue.dispatch_pending(&mut self.probe)?;
+        if let Some(guard) = self.queue.prepare_read() {
+            guard.read()?;
+        }
+        self.queue.dispatch_pending(&mut self.probe)?;
+        assert_eq!(self.probe.syncs, before + 1);
+        Ok(())
+    }
+}
+
+fn make_buf(
+    h: &Harness,
+    w: i32,
+    h_px: i32,
+    pixels: &[u32],
+    id: u32,
+) -> (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
+    let mut file = File::from(memfd_create(c"qtile-nested-shm", MemfdFlags::CLOEXEC).unwrap());
+    let mut bytes = Vec::with_capacity(pixels.len() * 4);
+    for &px in pixels {
+        bytes.extend_from_slice(&px.to_le_bytes());
+    }
+    file.write_all(&bytes).unwrap();
+    let len = i32::try_from(bytes.len()).unwrap();
+    let pool = h
+        .probe
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), len, &h.qh, ());
+    let buf = pool.create_buffer(0, w, h_px, w * 4, wl_shm::Format::Argb8888, &h.qh, id);
+    (pool, buf)
+}
+
+fn map_toplevel(
+    h: &mut Harness,
+    display: &mut Display<State>,
+    state: &mut State,
+    buf: &wl_buffer::WlBuffer,
+) -> Result<
+    (
+        wl_surface::WlSurface,
+        xdg_surface::XdgSurface,
+        xdg_toplevel::XdgToplevel,
+    ),
+    Box<dyn Error>,
+> {
+    let wl = h
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&h.qh, ());
+    let xdg = h
+        .probe
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&wl, &h.qh, ());
+    let top = xdg.get_toplevel(&h.qh, ());
+    wl.commit();
+    h.sync(display, state)?;
+    xdg.ack_configure(*h.probe.serials.last().unwrap());
+    wl.attach(Some(buf), 0, 0);
+    wl.damage_buffer(0, 0, i32::MAX, i32::MAX);
+    let _ = wl.frame(&h.qh, 1);
+    wl.commit();
+    h.sync(display, state)?;
+    Ok((wl, xdg, top))
+}
+
+#[test]
+fn resize_minimize_restore_and_damage_redraw() -> Result<(), Box<dyn Error>> {
+    let size = OutputSize::new(16, 12).unwrap();
+    let mut display = Display::<State>::new()?;
+    let gles_formats = vec![
+        srv_shm::Format::Abgr8888,
+        srv_shm::Format::Abgr2101010,
+        srv_shm::Format::Abgr16161616f,
+    ];
+    let shm_state = shm::init_with(&display.handle(), &gles_formats)?;
+    let mut state = State::new_nested(
+        &display.handle(),
+        "qtile-1".into(),
+        size,
+        Core::new(size),
+        shm_state,
+        None,
+    )?;
+    let (mut backend, shared) = FakeBackend::new((16, 12), gles_formats);
+    let mut presenter = Presenter::new(size, FakeBackend::TRANSFORM);
+
+    // SHM formats reflect the Pixman and live GLES intersection plus mandatory formats.
+    let mut out = OutputClient::connect(&mut display, &mut state)?;
+    assert_eq!(out.probe.model, "Nested");
+    assert_eq!(out.probe.events, ["mode:16x12", "done"]);
+    let mut expected_formats = HashSet::from([
+        wl_shm::Format::Argb8888,
+        wl_shm::Format::Xrgb8888,
+        wl_shm::Format::Abgr8888,
+    ]);
+    #[cfg(target_endian = "little")]
+    expected_formats.insert(wl_shm::Format::Abgr2101010);
+    assert_eq!(out.probe.formats, expected_formats);
+
+    // Map a toplevel with a distinct top row (green) and red body.
+    let mut client = Harness::connect(&mut display, &mut state)?;
+    let mut pixels = vec![RED; 16 * 12];
+    for px in pixels.iter_mut().take(16) {
+        *px = GREEN;
+    }
+    let (_p1, b1) = make_buf(&client, 16, 12, &pixels, 1);
+    let (wl, _xdg, _top) = map_toplevel(&mut client, &mut display, &mut state, &b1)?;
+    let id = WindowId(1);
+
+    assert!(presenter.present(&mut backend, &mut state, true)?);
+    client.sync(&mut display, &mut state)?;
+    assert_eq!(client.probe.frames, [1]);
+    assert_eq!(backend.pixel(0, 0), GREEN);
+    assert_eq!(backend.pixel(0, 11), RED);
+    assert_eq!(shared.lock().unwrap().age_queries, 0);
+
+    // Idle call skips bind; damage-less dirty commit skips submit and still fires callbacks.
+    let binds = shared.lock().unwrap().binds;
+    assert!(!presenter.present(&mut backend, &mut state, false)?);
+    assert_eq!(shared.lock().unwrap().binds, binds);
+    let _ = wl.frame(&client.qh, 2);
+    wl.commit();
+    client.sync(&mut display, &mut state)?;
+    let submits = shared.lock().unwrap().submits.len();
+    assert!(!presenter.present(&mut backend, &mut state, false)?);
+    client.sync(&mut display, &mut state)?;
+    assert_eq!(shared.lock().unwrap().submits.len(), submits);
+    assert_eq!(shared.lock().unwrap().age_queries, 1);
+    assert_eq!(client.probe.frames, [1, 2]);
+
+    // Partial damage redraws and submits only the damaged region.
+    *pixels.get_mut(16 * 5 + 4).unwrap() = GREEN;
+    let (_p2, b2) = make_buf(&client, 16, 12, &pixels, 2);
+    wl.attach(Some(&b2), 0, 0);
+    wl.damage_buffer(4, 5, 1, 1);
+    wl.commit();
+    client.sync(&mut display, &mut state)?;
+    assert!(presenter.present(&mut backend, &mut state, false)?);
+    assert_eq!(backend.pixel(4, 5), GREEN);
+    {
+        let s = shared.lock().unwrap();
+        let (sz, dmg) = s.submits.last().unwrap();
+        assert_eq!(*sz, (16, 12));
+        assert_eq!(
+            dmg.as_slice(),
+            [Rectangle::new((4, 5).into(), (1, 1).into())]
+        );
+    }
+
+    // Repeated resize updates Core, XDG configure, wl_output, and redraws without querying age.
+    client.probe.trace.clear();
+    out.probe.events.clear();
+    let age_before = shared.lock().unwrap().age_queries;
+    for next in [(24, 18), (10, 8)] {
+        shared.lock().unwrap().size = next;
+        assert!(presenter.resize(next, &mut state));
+        assert!(presenter.present(&mut backend, &mut state, false)?);
+        let expected = Placement {
+            x: 0,
+            y: 0,
+            border: 0,
+            size: OutputSize::new(next.0, next.1).unwrap(),
+        };
+        assert_eq!(state.core.placement(id), Some((expected, true)));
+        let s = shared.lock().unwrap();
+        assert_eq!(s.age_queries, age_before);
+        assert_eq!(
+            s.submits.last().unwrap(),
+            &(next, vec![Rectangle::from_size(next.into())])
+        );
+    }
+    assert!(!presenter.resize((10, 8), &mut state));
+    client.sync(&mut display, &mut state)?;
+    out.sync(&mut display, &mut state)?;
+    assert_eq!(
+        client.probe.trace,
+        ["top:24x18:true", "cfg", "top:10x8:true", "cfg"]
+    );
+    assert_eq!(
+        out.probe.events,
+        ["mode:24x18", "done", "mode:10x8", "done"]
+    );
+
+    // Late wl_output binds receive the resized mode; releasing prunes the weak handle.
+    let mut late = OutputClient::connect(&mut display, &mut state)?;
+    assert_eq!(late.probe.events, ["mode:10x8", "done"]);
+    assert_eq!(state.output_count(), 2);
+    late.probe.output.take().unwrap().release();
+    late.sync(&mut display, &mut state)?;
+    assert_eq!(state.output_count(), 1);
+
+    // Zero or invalid sizes pause rendering without touching Core, outputs, or queued frames.
+    out.probe.events.clear();
+    client.probe.trace.clear();
+    let (binds_before, submits_before) = {
+        let s = shared.lock().unwrap();
+        (s.binds, s.submits.len())
+    };
+    let _ = wl.frame(&client.qh, 3);
+    wl.commit();
+    client.sync(&mut display, &mut state)?;
+    for invalid in [(0, 0), (0, 8), (10, 0), (-1, 8), (i32::MAX, 1)] {
+        assert!(!presenter.resize(invalid, &mut state));
+        assert!(!presenter.present(&mut backend, &mut state, true)?);
+    }
+    assert!(state.dirty);
+    let kept = Placement {
+        x: 0,
+        y: 0,
+        border: 0,
+        size: OutputSize::new(10, 8).unwrap(),
+    };
+    assert_eq!(state.core.placement(id), Some((kept, true)));
+    {
+        let s = shared.lock().unwrap();
+        assert_eq!((s.binds, s.submits.len()), (binds_before, submits_before));
+    }
+    client.sync(&mut display, &mut state)?;
+    out.sync(&mut display, &mut state)?;
+    assert_eq!(client.probe.frames, [1, 2]);
+    assert!(client.probe.trace.is_empty() && out.probe.events.is_empty());
+
+    // Restoring to the same valid size resumes with a full redraw and delivers held callbacks.
+    assert!(presenter.resize((10, 8), &mut state));
+    assert!(presenter.present(&mut backend, &mut state, false)?);
+    client.sync(&mut display, &mut state)?;
+    out.sync(&mut display, &mut state)?;
+    assert_eq!(client.probe.frames, [1, 2, 3]);
+    assert!(out.probe.events.is_empty());
+    assert_eq!(shared.lock().unwrap().submits.len(), submits_before + 1);
+
+    // Flipped180 puts the top row (green) at the bottom row for bottom-left EGL surfaces.
+    let mut flipped = Scene::with_transform(OutputSize::new(10, 8).unwrap(), Transform::Flipped180);
+    {
+        let mut target = backend.renderer.bind(&mut backend.buffer)?;
+        let (damaged, shown) = flipped.render(
+            &mut backend.renderer,
+            &mut target,
+            0,
+            &state.windows,
+            |_| true,
+        )?;
+        assert!(damaged);
+        assert!(
+            state
+                .windows
+                .visible_top_down()
+                .all(|w| shown.element_was_presented(w.surface))
+        );
+    }
+    assert_eq!(backend.pixel(0, 0), RED);
+    assert_eq!(backend.pixel(0, 7), GREEN);
+    Ok(())
+}
+
+#[test]
+fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let rt = dir.path();
+    assert!(resolve_parent(rt, None, None).is_err());
+    assert!(resolve_parent(rt, Some(""), Some("")).is_err());
+    assert!(resolve_parent(rt, Some("missing"), None).is_err());
+    let regular_path = rt.join("regular");
+    fs::write(&regular_path, "not a socket")?;
+    assert!(resolve_parent(rt, Some("regular"), None).is_err());
+    let regular = File::open(&regular_path)?;
+    for bad in [
+        "abc".to_owned(),
+        "-1".to_owned(),
+        i32::MAX.to_string(),
+        regular.as_raw_fd().to_string(),
+    ] {
+        assert!(resolve_parent(rt, None, Some(&bad)).is_err(), "{bad}");
+    }
+    let (sock_a, _sock_b) = UnixStream::pair()?;
+    let sock_fd = sock_a.as_raw_fd().to_string();
+    assert_eq!(resolve_parent(rt, None, Some(&sock_fd))?, None);
+    assert_eq!(
+        resolve_parent(rt, Some("qtile-1"), Some(&sock_fd))?,
+        Some(PathBuf::from("qtile-1"))
+    );
+
+    // Skip the parent display name even if it is not yet present on disk.
+    let skipped = listen_locked(rt, Some(Path::new("qtile-1")))?;
+    assert_eq!(skipped.name(), "qtile-2");
+    drop(skipped);
+
+    let parent_path = rt.join("wayland-1");
+    let _parent = UnixListener::bind(&parent_path)?;
+    assert_eq!(
+        resolve_parent(rt, Some("wayland-1"), None)?,
+        Some(PathBuf::from("wayland-1"))
+    );
+
+    // Bind failure or invalid initial size drops the owned child socket and lock without readiness.
+    let size = OutputSize::new(12, 10).unwrap();
+    for (fail_bind, init_size, needle) in [
+        (true, (12, 10), "simulated bind failure"),
+        (false, (32768, 32768), "initial nested window size"),
+    ] {
+        let listener = listen_locked(rt, Some(Path::new("wayland-1")))?;
+        assert_eq!(listener.name(), "qtile-1");
+        let (mut backend, shared) = FakeBackend::new((12, 10), vec![]);
+        backend.fail_bind = fail_bind;
+        shared.lock().unwrap().size = init_size;
+        let events = EventLoop::<Pending>::try_new()?;
+        let mut ready = Vec::new();
+        let err = run_loop(
+            events,
+            listener,
+            backend,
+            size,
+            Core::new(size),
+            None,
+            &mut ready,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(needle), "{err}");
+        assert!(ready.is_empty());
+        assert!(!rt.join("qtile-1").exists() && !rt.join("qtile-1.lock").exists());
+        UnixStream::connect(&parent_path)?;
+    }
+
+    // Exhausted child slots leave the live qtile-1 parent socket and no lock files behind.
+    let live = rt.join("qtile-1");
+    let _live_owner = UnixListener::bind(&live)?;
+    for i in 2..=32 {
+        fs::write(rt.join(format!("qtile-{i}")), "occupied")?;
+    }
+    let err = match listen_locked(rt, Some(Path::new("qtile-1"))) {
+        Ok(_) => return Err("expected socket exhaustion".into()),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("no free display"), "{err}");
+    UnixStream::connect(&live)?;
+    assert!(!rt.join("qtile-1.lock").exists());
+    Ok(())
+}
+
+struct ReadyPipe {
+    buf: Vec<u8>,
+    tx: mpsc::Sender<String>,
+}
+
+impl Write for ReadyPipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self
+            .tx
+            .send(String::from_utf8_lossy(&self.buf).into_owned());
+        Ok(())
+    }
+}
+
+struct CloseGuard(channel::Sender<(WinitEvent, Option<mpsc::Sender<()>>)>);
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send((WinitEvent::CloseRequested, None));
+    }
+}
+
+#[test]
+fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let rt = dir.path().to_path_buf();
+    let parent_path = rt.join("wayland-1");
+    let _parent = UnixListener::bind(&parent_path)?;
+
+    let size = OutputSize::new(12, 10).unwrap();
+    let listener = listen_locked(&rt, Some(Path::new("wayland-1")))?;
+    let (backend, shared) = FakeBackend::new((12, 10), vec![]);
+    let (submit_tx, submit_rx) = mpsc::channel();
+    let (redraw_tx, redraw_rx) = mpsc::channel();
+    {
+        let mut s = shared.lock().unwrap();
+        s.submit_tx = Some(submit_tx);
+        s.redraw_tx = Some(redraw_tx);
+    }
+
+    let events = EventLoop::<Pending>::try_new()?;
+    let (ev_tx, ev_rx) = channel::channel::<(WinitEvent, Option<mpsc::Sender<()>>)>();
+    events
+        .handle()
+        .insert_source(ev_rx, |msg, _, pending| {
+            if let channel::Event::Msg((event, ack)) = msg {
+                pending.record(event);
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
+                }
+            }
+        })
+        .map_err(|err| err.error)?;
+    // A separate ping fires only on a later poll, after run_loop finishes the prior iteration.
+    let (barrier, barrier_src) = ping::make_ping()?;
+    let (barrier_tx, barrier_rx) = mpsc::channel();
+    events
+        .handle()
+        .insert_source(barrier_src, move |(), &mut (), _| {
+            let _ = barrier_tx.send(());
+        })
+        .map_err(|err| err.error)?;
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let log = Log::default();
+    let driver_shared = Arc::clone(&shared);
+    let driver_rt = rt.clone();
+    let driver = thread::spawn(move || {
+        let guard = CloseGuard(ev_tx);
+        let timeout = Duration::from_secs(2);
+        let send_step = |event: WinitEvent| {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            guard.0.send((event, Some(ack_tx))).unwrap();
+            ack_rx.recv_timeout(timeout).unwrap();
+            barrier.ping();
+            barrier_rx.recv_timeout(timeout).unwrap();
+        };
+        let resized = |w, h, scale_factor| WinitEvent::Resized {
+            size: (w, h).into(),
+            scale_factor,
+        };
+
+        assert_eq!(ready_rx.recv_timeout(timeout).unwrap(), "qtile-1\n");
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (12, 10));
+        let sock = driver_rt.join("qtile-1");
+        assert_eq!(fs::metadata(&sock).unwrap().mode() & 0o777, 0o600);
+        assert!(driver_rt.join("qtile-1.lock").exists());
+
+        // Resized waits for Redraw and arms request_redraw only once across dirty ticks.
+        driver_shared.lock().unwrap().size = (18, 12);
+        send_step(resized(18, 12, 1.0));
+        redraw_rx.recv_timeout(timeout).unwrap();
+        driver_shared.lock().unwrap().size = (20, 14);
+        send_step(resized(20, 14, 2.0));
+        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 1);
+        assert_eq!(driver_shared.lock().unwrap().binds, 1);
+        assert!(submit_rx.try_recv().is_err());
+        guard.0.send((WinitEvent::Redraw, None)).unwrap();
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
+
+        // Parent-initiated redraw commits even when no child surface is dirty.
+        guard.0.send((WinitEvent::Redraw, None)).unwrap();
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
+        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 1);
+
+        // Minimize pauses binds across separate dispatches; restore re-arms and waits for Redraw.
+        let binds = driver_shared.lock().unwrap().binds;
+        driver_shared.lock().unwrap().size = (0, 0);
+        send_step(resized(0, 0, 1.0));
+        send_step(WinitEvent::Redraw);
+        send_step(WinitEvent::Focus(false));
+        assert_eq!(driver_shared.lock().unwrap().binds, binds);
+        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 1);
+        assert!(submit_rx.try_recv().is_err());
+
+        driver_shared.lock().unwrap().size = (20, 14);
+        send_step(resized(20, 14, 1.0));
+        redraw_rx.recv_timeout(timeout).unwrap();
+        assert!(submit_rx.try_recv().is_err());
+        guard.0.send((WinitEvent::Redraw, None)).unwrap();
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
+
+        // A damage-less dirty commit still forces a commit on Redraw for coalesced configures.
+        let conn = Connection::from_socket(UnixStream::connect(&sock).unwrap()).unwrap();
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut probe = Probe::default();
+        conn.display().get_registry(&qh, ());
+        queue.roundtrip(&mut probe).unwrap();
+        let mut shm_file =
+            File::from(memfd_create(c"qtile-loop-shm", MemfdFlags::CLOEXEC).unwrap());
+        shm_file.write_all(&RED.to_le_bytes()).unwrap();
+        let pool = probe
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(shm_file.as_fd(), 4, &qh, ());
+        let buf = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, 1);
+        let wl = probe.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let xdg = probe
+            .wm_base
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&wl, &qh, ());
+        let _top = xdg.get_toplevel(&qh, ());
+        wl.commit();
+        queue.roundtrip(&mut probe).unwrap();
+        xdg.ack_configure(*probe.serials.last().unwrap());
+        wl.attach(Some(&buf), 0, 0);
+        wl.damage_buffer(0, 0, 1, 1);
+        wl.commit();
+        queue.roundtrip(&mut probe).unwrap();
+        redraw_rx.recv_timeout(timeout).unwrap();
+        guard.0.send((WinitEvent::Redraw, None)).unwrap();
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
+
+        let binds_before = driver_shared.lock().unwrap().binds;
+        let _ = wl.frame(&qh, 1);
+        wl.commit();
+        queue.roundtrip(&mut probe).unwrap();
+        redraw_rx.recv_timeout(timeout).unwrap();
+        guard.0.send((WinitEvent::Redraw, None)).unwrap();
+        assert_eq!(submit_rx.recv_timeout(timeout).unwrap(), (20, 14));
+        // Clean probe (age 1) plus forced full commit (age 0).
+        assert_eq!(driver_shared.lock().unwrap().binds, binds_before + 2);
+        assert_eq!(driver_shared.lock().unwrap().redraw_requests, 4);
+        queue.roundtrip(&mut probe).unwrap();
+        assert_eq!(probe.frames, [1]);
+        let (ack_tx, ack_rx) = mpsc::channel();
+        guard
+            .0
+            .send((WinitEvent::CloseRequested, Some(ack_tx)))
+            .unwrap();
+        ack_rx.recv_timeout(timeout).unwrap();
+        drop(guard);
+    });
+
+    let result = run_loop(
+        events,
+        listener,
+        backend,
+        size,
+        Core::new(size),
+        Some(Box::new(log.clone())),
+        ReadyPipe {
+            buf: Vec::new(),
+            tx: ready_tx,
+        },
+    );
+    let joined = driver.join();
+    result?;
+    joined.expect("driver thread panicked");
+
+    assert_eq!(shared.lock().unwrap().binds, 7);
+    assert_eq!(
+        log.text(),
+        "qtile: present 1 12x10\n\
+         qtile: present 2 20x14\n\
+         qtile: present 3 20x14\n\
+         qtile: present 4 20x14\n\
+         qtile: map 1\n\
+         qtile: present 5 20x14\n\
+         qtile: present 6 20x14\n"
+    );
+    assert!(!rt.join("qtile-1").exists() && !rt.join("qtile-1.lock").exists());
+    UnixStream::connect(&parent_path)?;
+    Ok(())
+}
+
+struct FakePump {
+    ping: ping::PingSource,
+    statuses: VecDeque<PumpStatus>,
+    calls: Arc<AtomicU64>,
+}
+
+impl EventSource for FakePump {
+    type Event = ();
+    type Metadata = ();
+    type Ret = ();
+    type Error = io::Error;
+
+    fn process_events<F>(&mut self, _: Readiness, _: Token, _: F) -> io::Result<PostAction>
+    where
+        F: FnMut((), &mut ()),
+    {
+        Ok(PostAction::Continue)
+    }
+
+    fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.ping.register(poll, factory)
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.ping.reregister(poll, factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.ping.unregister(poll)
+    }
+}
+
+impl WinitPump for FakePump {
+    fn pump(&mut self, _: &mut dyn FnMut(WinitEvent)) -> PumpStatus {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.statuses.pop_front().unwrap_or(PumpStatus::Continue)
+    }
+}
+
+#[test]
+fn winit_source_stops_on_exit_zero_and_errors_on_nonzero() -> Result<(), Box<dyn Error>> {
+    for (code, in_process_events) in [(0, false), (0, true), (42, false), (42, true)] {
+        let (pinger, ping) = ping::make_ping()?;
+        let mut statuses = VecDeque::new();
+        if in_process_events {
+            statuses.push_back(PumpStatus::Continue);
+            pinger.ping();
+        }
+        statuses.push_back(PumpStatus::Exit(code));
+        let expected_calls = statuses.len() as u64;
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut events = EventLoop::<Pending>::try_new()?;
+        let source = WinitSource::new(FakePump {
+            ping,
+            statuses,
+            calls: Arc::clone(&calls),
+        });
+        events
+            .handle()
+            .insert_source(source, |event, _, pending| pending.record(event))
+            .map_err(|err| err.error)?;
+        let mut pending = Pending::default();
+        let first = events.dispatch(Some(Duration::from_secs(1)), &mut pending);
+        if code == 0 {
+            first?;
+            assert!(pending.stop, "in_process_events={in_process_events}");
+            events.dispatch(Some(Duration::ZERO), &mut pending)?;
+        } else {
+            let err = first.unwrap_err();
+            assert!(err.to_string().contains("42"), "{err}");
+            assert!(!pending.stop);
+            assert!(events.dispatch(Some(Duration::ZERO), &mut pending).is_err());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+    }
+    Ok(())
+}

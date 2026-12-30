@@ -25,10 +25,10 @@ fn main() -> ExitCode {
         [cmd, backend, mode, flag, file]
             if cmd == "start"
                 && backend == "--backend"
-                && mode == "headless"
+                && (mode == "headless" || mode == "nested")
                 && flag == "--config" =>
         {
-            match start::headless(Path::new(file)) {
+            match start::run(mode == "nested", Path::new(file)) {
                 Ok(()) => return ExitCode::SUCCESS,
                 Err(error) => eprintln!("start: {error}"),
             }
@@ -48,7 +48,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("usage: qtile-rs check --config FILE | cmd-obj -s PATH -o root -f NAME");
             #[cfg(all(target_os = "linux", feature = "wayland"))]
-            eprintln!("       qtile-rs start --backend headless --config FILE");
+            eprintln!("       qtile-rs start --backend headless|nested --config FILE");
         }
     }
     ExitCode::from(2)

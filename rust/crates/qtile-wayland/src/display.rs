@@ -1,16 +1,16 @@
-//! Headless Wayland display and core terminal globals. No physical input is required.
+//! Shared Wayland display, core terminal globals and headless event loop.
 use crate::{headless::Headless, seat, shm, windows::Windows, xdg};
 use calloop::{
-    EventLoop, Interest, Mode, PostAction,
+    EventLoop, Interest, LoopHandle, Mode, PostAction,
     generic::Generic,
     signals::{Signal, Signals},
 };
-use qtile_core::{Core, OutputSize};
+use qtile_core::{Core, Event, OutputSize};
 use rustix::fs::{FlockOperation, flock};
 use smithay::{
     backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
     reexports::wayland_server::{
-        Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
+        Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource, Weak,
         backend::{ClientData, ClientId, DisconnectReason},
         delegate_dispatch, delegate_global_dispatch,
         protocol::{
@@ -44,7 +44,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         net::{SocketAddr, UnixListener, UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -61,6 +61,8 @@ pub(crate) struct State {
     pub(crate) xdg: XdgShellState,
     pub(crate) core: Core,
     pub(crate) windows: Windows,
+    output_size: OutputSize,
+    outputs: Vec<Weak<WlOutput>>,
     pub(crate) dirty: bool,
     dead_clients: DeadClients,
     pub(crate) log: Option<Box<dyn Write>>,
@@ -74,19 +76,88 @@ impl State {
         core: Core,
         log: Option<Box<dyn Write>>,
     ) -> Result<Self, Box<dyn Error>> {
-        display.create_global::<Self, WlOutput, _>(4, Output { name, size });
+        let output = Output {
+            name,
+            model: "Headless",
+            description: "Qtile headless output",
+        };
+        Self::with_output(display, output, size, core, shm::init(display)?, log)
+    }
+
+    pub(crate) fn new_nested(
+        display: &DisplayHandle,
+        name: String,
+        size: OutputSize,
+        core: Core,
+        shm: ShmState,
+        log: Option<Box<dyn Write>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let output = Output {
+            name,
+            model: "Nested",
+            description: "Qtile nested output",
+        };
+        Self::with_output(display, output, size, core, shm, log)
+    }
+
+    fn with_output(
+        display: &DisplayHandle,
+        output: Output,
+        size: OutputSize,
+        core: Core,
+        shm: ShmState,
+        log: Option<Box<dyn Write>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        display.create_global::<Self, WlOutput, _>(4, output);
         Ok(Self {
             display: display.clone(),
             compositor: CompositorState::new::<Self>(display),
-            shm: shm::init(display)?,
+            shm,
             seat: seat::SeatGlobals::new(display)?,
             xdg: XdgShellState::new_with_capabilities::<Self>(display, []),
             core,
             windows: Windows::default(),
+            output_size: size,
+            outputs: Vec::new(),
             dirty: true,
             dead_clients: Arc::default(),
             log,
         })
+    }
+
+    /// Feed a new output size through Core, reconfigure windows, and notify bound outputs.
+    pub(crate) fn resize_output(&mut self, size: OutputSize) {
+        if self.output_size == size {
+            return;
+        }
+        self.output_size = size;
+        let effects = self.core.handle(Event::Resize(size));
+        xdg::apply(self, &effects);
+        self.outputs.retain(|weak| {
+            let Ok(wl) = weak.upgrade() else {
+                return false;
+            };
+            send_mode(&wl, size);
+            if wl.version() >= 2 {
+                wl.done();
+            }
+            true
+        });
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn output_count(&self) -> usize {
+        self.outputs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_peer(
+        &self,
+        dh: &mut DisplayHandle,
+        stream: UnixStream,
+    ) -> io::Result<Client> {
+        insert_peer(dh, stream, &self.dead_clients)
     }
 }
 
@@ -410,12 +481,23 @@ delegate_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
 
 struct Output {
     name: String,
-    size: OutputSize,
+    model: &'static str,
+    description: &'static str,
+}
+
+fn send_mode(wl: &WlOutput, size: OutputSize) {
+    let (width, height) = size.dimensions();
+    wl.mode(
+        wl_output::Mode::Current | wl_output::Mode::Preferred,
+        width,
+        height,
+        60_000,
+    );
 }
 
 impl GlobalDispatch<WlOutput, Output> for State {
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         _: &DisplayHandle,
         _: &Client,
         resource: New<WlOutput>,
@@ -423,7 +505,6 @@ impl GlobalDispatch<WlOutput, Output> for State {
         init: &mut DataInit<'_, Self>,
     ) {
         let wl = init.init(resource, ());
-        let (width, height) = output.size.dimensions();
         wl.geometry(
             0,
             0,
@@ -431,23 +512,19 @@ impl GlobalDispatch<WlOutput, Output> for State {
             0,
             wl_output::Subpixel::Unknown,
             "Qtile".into(),
-            "Headless".into(),
+            output.model.into(),
             wl_output::Transform::Normal,
         );
-        wl.mode(
-            wl_output::Mode::Current | wl_output::Mode::Preferred,
-            width,
-            height,
-            60_000,
-        );
+        send_mode(&wl, state.output_size);
         if wl.version() >= 4 {
             wl.name(output.name.clone());
-            wl.description("Qtile headless output".into());
+            wl.description(output.description.into());
         }
         if wl.version() >= 2 {
             wl.scale(1);
             wl.done();
         }
+        state.outputs.push(wl.downgrade());
     }
 }
 
@@ -462,6 +539,10 @@ impl Dispatch<WlOutput, ()> for State {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+    }
+
+    fn destroyed(state: &mut Self, _: ClientId, resource: &WlOutput, _: &()) {
+        state.outputs.retain(|weak| weak.id() != resource.id());
     }
 }
 
@@ -479,11 +560,17 @@ impl Drop for LockFile {
     }
 }
 
-struct BoundSocket {
+pub(crate) struct BoundSocket {
     listener: UnixListener,
     socket_path: PathBuf,
     _lock: LockFile,
     name: String,
+}
+
+impl BoundSocket {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 impl AsFd for BoundSocket {
@@ -498,9 +585,17 @@ impl Drop for BoundSocket {
     }
 }
 
-fn listen() -> Result<BoundSocket, Box<dyn Error>> {
-    let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?);
-    let meta = fs::symlink_metadata(&runtime)?;
+pub(crate) fn runtime_dir() -> Result<PathBuf, Box<dyn Error>> {
+    Ok(PathBuf::from(
+        env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?,
+    ))
+}
+
+pub(crate) fn listen_in(
+    runtime: &Path,
+    skip: Option<&Path>,
+) -> Result<BoundSocket, Box<dyn Error>> {
+    let meta = fs::symlink_metadata(runtime)?;
     if !runtime.is_absolute()
         || !meta.is_dir()
         || meta.mode() & 0o777 != 0o700
@@ -510,6 +605,9 @@ fn listen() -> Result<BoundSocket, Box<dyn Error>> {
     }
     for i in 1..=32 {
         let name = format!("qtile-{i}");
+        if skip.is_some_and(|parent| parent.file_name() == Some(name.as_ref())) {
+            continue;
+        }
         let socket_path = runtime.join(&name);
         let lock_path = socket_path.with_extension("lock");
         // Never reclaim an existing socket path.
@@ -604,6 +702,60 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
     }
 }
 
+pub(crate) fn debug_log() -> Option<Box<dyn Write>> {
+    // shortcut: emit map/remove IDs and frame/present traces on stderr under WAYLAND_DEBUG=server|1, replace with IPC in S13/S18.
+    matches!(env::var_os("WAYLAND_DEBUG"), Some(v) if v == "1" || v == "server")
+        .then(|| Box::new(io::stderr()) as Box<dyn Write>)
+}
+
+/// Block and register termination signals before any backend spawns worker threads.
+pub(crate) fn attach_signals<D: 'static>(
+    handle: &LoopHandle<'_, D>,
+    mut on_stop: impl FnMut(&mut D) + 'static,
+) -> Result<(), Box<dyn Error>> {
+    let signals = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?;
+    handle
+        .insert_source(signals, move |_, _, data| on_stop(data))
+        .map_err(|err| err.error)?;
+    Ok(())
+}
+
+pub(crate) fn attach_display<D: 'static>(
+    handle: &LoopHandle<'_, D>,
+    listener: BoundSocket,
+    display: &Display<State>,
+    state: &State,
+) -> Result<(), Box<dyn Error>> {
+    let mut clients = display.handle();
+    let dead_clients = Arc::clone(&state.dead_clients);
+    handle
+        .insert_source(
+            Generic::new(listener, Interest::READ, Mode::Level),
+            move |_, socket, _| {
+                loop {
+                    match socket.listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = insert_peer(&mut clients, stream, &dead_clients);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| err.error)?;
+    // Watch a duplicate so the loop can poll the display without borrowing it during dispatch.
+    let fd = display.as_fd().try_clone_to_owned()?;
+    handle
+        .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, _, _| {
+            Ok(PostAction::Continue)
+        })
+        .map_err(|err| err.error)?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct LoopFlags {
     stop: bool,
@@ -612,41 +764,15 @@ struct LoopFlags {
 
 /// Announce the bound socket to the launcher on its dedicated pipe.
 pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Box<dyn Error>> {
-    let signals = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?;
     let mut events = EventLoop::<LoopFlags>::try_new()?;
     let handle = events.handle();
-    handle.insert_source(signals, |_, _, flags| flags.stop = true)?;
+    attach_signals(&handle, |flags| flags.stop = true)?;
     let mut display = Display::<State>::new()?;
-    let mut clients = display.handle();
-    let listener = listen()?;
-    let name = listener.name.clone();
-    // shortcut: emit map/remove IDs and frame samples on stderr under WAYLAND_DEBUG=server|1, replace with IPC in S13/S18.
-    let log = matches!(env::var_os("WAYLAND_DEBUG"), Some(v) if v == "1" || v == "server")
-        .then(|| Box::new(io::stderr()) as Box<dyn Write>);
-    let mut state = State::new(&clients, name.clone(), size, core, log)?;
-    let dead_clients = Arc::clone(&state.dead_clients);
+    let listener = listen_in(&runtime_dir()?, None)?;
+    let name = listener.name().to_owned();
+    let mut state = State::new(&display.handle(), name.clone(), size, core, debug_log())?;
     let mut backend = Headless::new(size)?;
-    handle.insert_source(
-        Generic::new(listener, Interest::READ, Mode::Level),
-        move |_, socket, _| {
-            loop {
-                match socket.listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = insert_peer(&mut clients, stream, &dead_clients);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(PostAction::Continue)
-        },
-    )?;
-    // Watch a duplicate so the loop can poll the display without borrowing it during dispatch.
-    let fd = display.as_fd().try_clone_to_owned()?;
-    handle.insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, _, _| {
-        Ok(PostAction::Continue)
-    })?;
+    attach_display(&handle, listener, &display, &state)?;
     // Clear and sample the initial frame before readiness so it precedes any client map.
     backend.present(&mut state)?;
     writeln!(ready, "{name}")?;

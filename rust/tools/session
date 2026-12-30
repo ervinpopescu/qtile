@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run clients only on disposable child displays, never on the login session."""
 
+import json
 import os
 import re
 import selectors
@@ -31,6 +32,7 @@ REQUIRED_GLOBALS = {
 INTERFACE_RE = re.compile(r"^interface: '([^']+)',\s*version:\s*(\d+),", re.MULTILINE)
 LIFECYCLE_RE = re.compile(r"^qtile: (map|remove) ([0-9]+)\n", re.MULTILINE)
 FRAME_RE = re.compile(r"^qtile: frame ([0-9]+) (0x[0-9a-f]{8}) (0x[0-9a-f]{8})\n", re.MULTILINE)
+PRESENT_RE = re.compile(r"^qtile: present ([0-9]+) ([0-9]+)x([0-9]+)\n", re.MULTILINE)
 MSG_RE = re.compile(r"(->\s+)?([a-z0-9_]+)[@#](\d+)\.([a-z0-9_]+)\((.*)\)\s*$")
 COLOR_A = 0xFFFF0000
 COLOR_B = 0xFF00FF00
@@ -64,16 +66,17 @@ def stop_child(process, expected):
 
 
 @contextmanager
-def server(env, binary, stderr=None):
+def server(env, binary, stderr=None, backend="headless"):
     def check(ok, message):
         if not ok:
             raise RuntimeError(f"{message}{server_tail(stderr)}")
 
-    start = [binary, "start", "--backend", "headless", "--config", "fixtures/slice.toml"]
+    start = [binary, "start", "--backend", backend, "--config", "fixtures/slice.toml"]
     expected = [os.fsencode(arg) for arg in start]
+    timeout = 10 if backend == "nested" else 5
     process = subprocess.Popen(start, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=stderr)
     try:
-        check(selectors_readable(process.stdout, 5), "display startup timed out")
+        check(selectors_readable(process.stdout, timeout), "display startup timed out")
         name = process.stdout.readline().decode().strip()
         check(re.fullmatch(r"qtile-[0-9]+", name), f"invalid readiness message: {name!r}")
         path = Path(env["XDG_RUNTIME_DIR"]) / name
@@ -89,10 +92,13 @@ def server(env, binary, stderr=None):
     check(not path.exists() and not path.with_suffix(".lock").exists(), "socket leaked")
 
 
-def inspect(env, name):
+def inspect(env, name, size=(800, 600)):
+    width, height = size
+    probe_env = dict(env, WAYLAND_DISPLAY=name)
+    probe_env.pop("WAYLAND_DEBUG", None)
     result = subprocess.run(
         ["wayland-info"],
-        env=dict(env, WAYLAND_DISPLAY=name),
+        env=probe_env,
         capture_output=True,
         text=True,
         timeout=5,
@@ -100,10 +106,10 @@ def inspect(env, name):
     )
     text = result.stdout
     require(text.count("interface: 'wl_output'") == 1, text)
-    require(re.search(r"width: 800 px, height: 600 px", text), text)
+    require(re.search(rf"width: {width} px, height: {height} px", text), text)
     require(f"name: {name}" in {line.strip() for line in text.splitlines()}, text)
     require("flags: current" in text and "scale: 1," in text, text)
-    print(f"{name}: wl_output 800x600, current")
+    print(f"{name}: wl_output {width}x{height}, current")
     return text
 
 
@@ -176,6 +182,10 @@ def parse_frames(text):
     return [(int(seq), int(p0, 16), int(p1, 16)) for seq, p0, p1 in FRAME_RE.findall(text)]
 
 
+def parse_presents(text):
+    return [(int(seq), int(w), int(h)) for seq, w, h in PRESENT_RE.findall(text)]
+
+
 def check_pixel_frames(frames, color_a, color_b):
     require(bool(frames), "no frame samples recorded")
     for prev, curr in pairwise(frames):
@@ -204,11 +214,19 @@ def parse_client_trace(text):
     title = None
     pending_buf = False
     initial_commit = False
-    seen_serials = set()
+    pending_cfg = acked_size = None
+    seen_serials = {}
     acked = None
     committed = False
     placed = False
     enters = 0
+    configures = []
+    committed_sizes = []
+    pending_frames = []
+    frame_sizes = {}
+    framed_sizes = []
+    pending_mode = {}
+    output_modes = []
     errors = []
     for line in text.splitlines():
         match = MSG_RE.search(line)
@@ -229,16 +247,29 @@ def parse_client_trace(text):
         elif out and iface == "xdg_toplevel" and oid == top_id and op == "set_title":
             title = args.removeprefix('"').removesuffix('"')
         elif not out and iface == "xdg_toplevel" and oid == top_id and op == "configure":
-            if committed and args.startswith("800, 600,"):
-                placed = True
+            m = re.match(r"(\d+),\s*(\d+),", args)
+            if m:
+                pending_cfg = (int(m.group(1)), int(m.group(2)))
+                configures.append(pending_cfg)
+                if committed and pending_cfg == (800, 600):
+                    placed = True
         elif not out and iface == "xdg_surface" and oid == xdg_id and op == "configure":
             if initial_commit and args.isdigit():
-                seen_serials.add(int(args))
+                seen_serials[int(args)] = pending_cfg
+            pending_cfg = None
         elif out and iface == "xdg_surface" and oid == xdg_id and op == "ack_configure":
-            if args.isdigit() and int(args) in seen_serials and acked is None:
-                acked = int(args)
+            if args.isdigit() and int(args) in seen_serials:
+                serial = int(args)
+                if acked is None:
+                    acked = serial
+                if seen_serials[serial] is not None:
+                    acked_size = seen_serials[serial]
         elif out and iface == "wl_surface" and oid == wl_id and op == "attach":
             pending_buf = args.startswith("wl_buffer")
+        elif out and iface == "wl_surface" and oid == wl_id and op == "frame":
+            m = re.search(r"wl_callback[@#](\d+)", args)
+            if m:
+                pending_frames.append(m.group(1))
         elif out and iface == "wl_surface" and oid == wl_id and op == "commit":
             if pending_buf and acked is None:
                 errors.append(line)
@@ -246,7 +277,21 @@ def parse_client_trace(text):
                 initial_commit = True
             elif acked is not None and pending_buf:
                 committed = True
+                if acked_size is not None:
+                    committed_sizes.append(acked_size)
+            last_size = committed_sizes[-1] if committed_sizes else None
+            for fid in pending_frames:
+                frame_sizes[fid] = last_size
+            pending_frames.clear()
             pending_buf = False
+        elif not out and iface == "wl_callback" and op == "done" and oid in frame_sizes:
+            framed_sizes.append(frame_sizes.pop(oid))
+        elif not out and iface == "wl_output" and op == "mode":
+            m = re.match(r"(\d+),\s*(\d+),\s*(\d+),", args)
+            if m and int(m.group(1)) & 1:
+                pending_mode[oid] = (int(m.group(2)), int(m.group(3)))
+        elif not out and iface == "wl_output" and op == "done" and oid in pending_mode:
+            output_modes.append(pending_mode.pop(oid))
         elif not out and iface == "wl_keyboard" and op == "enter":
             if wl_id and re.search(rf"wl_surface[@#]{wl_id}\b", args):
                 enters += 1
@@ -258,6 +303,10 @@ def parse_client_trace(text):
         "committed": committed,
         "placed": placed,
         "enters": enters,
+        "configures": configures,
+        "committed_sizes": committed_sizes,
+        "framed_sizes": framed_sizes,
+        "output_modes": output_modes,
         "errors": errors,
     }
 
@@ -296,11 +345,14 @@ def launch_foot(cmd, env, name, cli_log, srv_log, stop):
     foot = subprocess.Popen(cmd, cwd=ROOT, env=cli_env, stdin=null, stdout=null, stderr=cli_log)
     try:
         yield foot
-        stop.touch()
-        foot.wait(timeout=4)
+        if stop is not None:
+            stop.touch()
+            foot.wait(timeout=4)
     finally:
         stop_child(foot, expected)
-    if foot.returncode != 0:
+    # When stop is None the caller closed the display first; foot exits 230 on disconnect.
+    allowed = (0,) if stop is not None else (0, 230, -signal.SIGTERM)
+    if foot.returncode not in allowed:
         tail = f"{log_tail(read_log(cli_log))}{server_tail(srv_log)}"
         raise RuntimeError(f"foot exited unexpectedly: {foot.returncode}\n{tail}")
 
@@ -430,6 +482,333 @@ def pixels_check(directory, binary):
     )
 
 
+def swaymsg(sock, env, *args):
+    result = subprocess.run(
+        ["swaymsg", "-r", "-s", sock, *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    require(result.stdout.strip(), f"empty swaymsg output for {args}")
+    return json.loads(result.stdout)
+
+
+def sway_cmd(sock, env, command):
+    reply = swaymsg(sock, env, command)
+    require(
+        isinstance(reply, list) and reply and all(item.get("success") for item in reply),
+        f"swaymsg {command!r} failed: {reply}",
+    )
+
+
+def tree_pids(node):
+    pids = set()
+    if node.get("pid") is not None:
+        pids.add(node["pid"])
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key, ()):
+            pids.update(tree_pids(child))
+    return pids
+
+
+@contextmanager
+def parent_session(directory):
+    live = os.environ.get("WAYLAND_DISPLAY")
+    if live:
+        require(os.environ.get("XDG_RUNTIME_DIR"), "missing XDG_RUNTIME_DIR for live parent")
+        env = dict(os.environ)
+        for key in ("DISPLAY", "WAYLAND_SOCKET"):
+            env.pop(key, None)
+        yield "live", env, live, os.environ.get("SWAYSOCK") or None, False
+        return
+
+    runtime = directory / "p"
+    runtime.mkdir(mode=0o700)
+    parent_cache = directory / "pc"
+    parent_cache.mkdir(mode=0o700)
+    cfg = directory / "sway.cfg"
+    cfg.write_text(
+        "default_border none\n"
+        "default_floating_border none\n"
+        "xwayland disable\n"
+        "output HEADLESS-1 mode 800x600\n"
+    )
+    env = dict(
+        os.environ,
+        XDG_RUNTIME_DIR=str(runtime),
+        XDG_CACHE_HOME=str(parent_cache),
+        WLR_BACKENDS="headless",
+        WLR_HEADLESS_OUTPUTS="1",
+        WLR_RENDERER="pixman",
+        WLR_LIBINPUT_NO_DEVICES="1",
+        LIBGL_ALWAYS_SOFTWARE="1",
+    )
+    for key in (
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "SWAYSOCK",
+        "I3SOCK",
+        "WAYLAND_DEBUG",
+    ):
+        env.pop(key, None)
+    cmd = ["sway", "-c", str(cfg)]
+    expected = [os.fsencode(arg) for arg in cmd]
+    with tempfile.TemporaryFile("a+b") as sway_log:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=sway_log,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            sock = display = None
+            while True:
+                socks = list(runtime.glob(f"sway-ipc.*.{proc.pid}.sock"))
+                wls = [
+                    p
+                    for p in sorted(runtime.glob("wayland-*"))
+                    if not p.name.endswith(".lock") and p.is_socket()
+                ]
+                if socks and wls:
+                    try:
+                        if swaymsg(str(socks[0]), env, "-t", "get_outputs"):
+                            sock, display = str(socks[0]), wls[0].name
+                            break
+                    except (subprocess.SubprocessError, RuntimeError, json.JSONDecodeError):
+                        pass
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"headless sway exited {proc.returncode}\n{log_tail(read_log(sway_log))}"
+                    )
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"headless sway startup timed out\n{log_tail(read_log(sway_log))}"
+                    )
+                time.sleep(0.02)
+            parent_env = dict(env, WAYLAND_DISPLAY=display, SWAYSOCK=sock)
+            yield (
+                "isolated headless Sway (LIBGL_ALWAYS_SOFTWARE=1)",
+                parent_env,
+                display,
+                sock,
+                True,
+            )
+        finally:
+            stop_child(proc, expected)
+
+
+def wait_nested(srv_log, cli_log, foot, proc, timeout, label, predicate):
+    deadline = time.monotonic() + timeout
+    while True:
+        srv_text = read_log(srv_log)
+        cli_text = read_log(cli_log)
+        trace = parse_client_trace(cli_text)
+        presents = parse_presents(srv_text)
+        events = parse_lifecycle(srv_text)
+        found = predicate(trace, presents, events)
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"nested display exited {proc.returncode} waiting for {label}"
+                f"{server_tail(srv_log)}"
+            )
+        if foot.poll() is not None:
+            tail = f"{log_tail(cli_text)}{server_tail(srv_log)}"
+            raise RuntimeError(
+                f"foot exited {foot.returncode} waiting for {label}: {trace}\n{tail}"
+            )
+        if found is not None:
+            return found
+        if time.monotonic() >= deadline:
+            tail = f"{log_tail(cli_text)}{server_tail(srv_log)}"
+            raise RuntimeError(
+                f"timed out waiting for {label}: trace={trace} presents={presents} "
+                f"events={events}\n{tail}"
+            )
+        time.sleep(0.02)
+
+
+def nested_resize(directory, binary):
+    cache = directory / "c"
+    cache.mkdir(mode=0o700)
+    script = (
+        "printf '\\033[?25l\\033[48;2;255;0;0m\\033[2J\\033[Hone'; "
+        "trap 'printf \"\\033[48;2;0;255;0m\\033[2J\\033[Hresized\"' WINCH; "
+        "while :; do sleep 0.1; done"
+    )
+    cmd = [find_foot(os.environ), "--config=/dev/null", "--title=one", "sh", "-c", script]
+    with (
+        parent_session(directory) as (
+            parent_kind,
+            parent_env,
+            parent_display,
+            swaysock,
+            isolated,
+        ),
+        tempfile.TemporaryFile("a+b") as srv_log,
+        tempfile.TemporaryFile("a+b") as cli_log,
+    ):
+        parent_sock = Path(parent_env["XDG_RUNTIME_DIR"]) / parent_display
+        srv_env = dict(parent_env, WAYLAND_DEBUG="server")
+        with server(srv_env, binary, stderr=srv_log, backend="nested") as (name, path, proc):
+            require(
+                name != parent_display and path != parent_sock,
+                f"child display {name} matched parent {parent_display}",
+            )
+            initial_presents = parse_presents(read_log(srv_log))
+            require(
+                bool(initial_presents),
+                f"no initial nested frame presented before readiness{server_tail(srv_log)}",
+            )
+            init_seq = initial_presents[-1][0]
+            child_env = dict(
+                os.environ,
+                XDG_RUNTIME_DIR=parent_env["XDG_RUNTIME_DIR"],
+                XDG_CACHE_HOME=str(cache),
+            )
+            for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK"):
+                child_env.pop(key, None)
+            with launch_foot(cmd, child_env, name, cli_log, srv_log, stop=None) as foot:
+
+                def mapped(trace, presents, events):
+                    if ("map", 1) not in events or not trace["framed_sizes"]:
+                        return None
+                    if not presents or presents[-1][0] <= init_seq:
+                        return None
+                    return next(
+                        (
+                            sz
+                            for sz in reversed(trace["committed_sizes"])
+                            if sz[0] > 0 and sz[1] > 0
+                        ),
+                        None,
+                    )
+
+                initial_size = wait_nested(
+                    srv_log, cli_log, foot, proc, 15, "initial foot map", mapped
+                )
+                if swaysock:
+                    pids = tree_pids(swaymsg(swaysock, parent_env, "-t", "get_tree"))
+                    require(proc.pid in pids, f"nested window pid {proc.pid} missing from parent")
+                    require(foot.pid not in pids, "foot connected to parent display")
+
+                before_trace = parse_client_trace(read_log(cli_log))
+                before_committed = len(before_trace["committed_sizes"])
+                before_framed = len(before_trace["framed_sizes"])
+                before_seq = parse_presents(read_log(srv_log))[-1][0]
+                if isolated:
+                    target = (1024, 768) if initial_size != (1024, 768) else (960, 640)
+                    sway_cmd(
+                        swaysock,
+                        parent_env,
+                        f"output HEADLESS-1 mode {target[0]}x{target[1]}",
+                    )
+                    resize_timeout = 15
+                elif swaysock:
+                    # Shrink within the current size so Sway never clamps back to the output.
+                    want = (
+                        min(640, max(200, initial_size[0] - 160)),
+                        min(480, max(160, initial_size[1] - 120)),
+                    )
+                    if want == initial_size:
+                        want = (160, 120)
+                    sway_cmd(
+                        swaysock,
+                        parent_env,
+                        f"[pid={proc.pid}] floating enable, resize set {want[0]} px {want[1]} px",
+                    )
+                    target = None
+                    resize_timeout = 15
+                else:
+                    target = None
+                    resize_timeout = 25
+                    print(
+                        f"Resize and then close window 'Qtile ({name})' on {parent_display}",
+                        flush=True,
+                    )
+
+                def resized(trace, presents, _events):
+                    if not presents or presents[-1][0] <= before_seq or not trace["output_modes"]:
+                        return None
+                    sz = presents[-1][1:]
+                    if sz[0] <= 0 or sz[1] <= 0 or sz == initial_size:
+                        return None
+                    if target is not None and sz != target:
+                        return None
+                    if (
+                        trace["output_modes"][-1] == sz
+                        and sz in trace["committed_sizes"][before_committed:]
+                        and sz in trace["framed_sizes"][before_framed:]
+                    ):
+                        return sz
+                    return None
+
+                resized_size = wait_nested(
+                    srv_log, cli_log, foot, proc, resize_timeout, "resized foot frame", resized
+                )
+                inspect(child_env, name, resized_size)
+                if foot.poll() is not None and proc.poll() is None:
+                    tail = f"{log_tail(read_log(cli_log))}{server_tail(srv_log)}"
+                    raise RuntimeError(f"foot exited {foot.returncode} before close\n{tail}")
+
+                if swaysock:
+                    sway_cmd(swaysock, parent_env, f"[pid={proc.pid}] kill")
+                    close_timeout = 5
+                else:
+                    close_timeout = 25
+                try:
+                    proc.wait(timeout=close_timeout)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(
+                        f"nested display did not exit on close{server_tail(srv_log)}"
+                    ) from exc
+                require(
+                    proc.returncode == 0,
+                    f"nested display exited {proc.returncode} on close{server_tail(srv_log)}",
+                )
+
+        require(parent_sock.is_socket(), "parent Wayland socket disappeared")
+        if swaysock:
+            outputs = swaymsg(swaysock, parent_env, "-t", "get_outputs")
+            require(
+                isinstance(outputs, list) and bool(outputs), "parent sway returned no outputs"
+            )
+        else:
+            subprocess.run(
+                ["wayland-info"],
+                env=parent_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            )
+        trace = parse_client_trace(read_log(cli_log))
+        srv_text = read_log(srv_log)
+        srv_tail = server_tail(srv_log)
+    presents = parse_presents(srv_text)
+    events = parse_lifecycle(srv_text)
+    require(not trace["errors"], f"client protocol error: {trace['errors']}{srv_tail}")
+    require(
+        trace["toplevels"] == 1 and trace["title"] == "one",
+        f"unexpected client toplevel: {trace}{srv_tail}",
+    )
+    require(
+        events in ([("map", 1)], [("map", 1), ("remove", 1)]),
+        f"unexpected lifecycle events: {events}{srv_tail}",
+    )
+    print(
+        f"Nested resize passed (parent={parent_kind}, parent_display={parent_display}, "
+        f"child={name}, {initial_size[0]}x{initial_size[1]} -> "
+        f"{resized_size[0]}x{resized_size[1]}, presents={len(presents)}, "
+        f"frames_done={len(trace['framed_sizes'])}, exit=0, parent_ok=true)"
+    )
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
@@ -438,17 +817,19 @@ def selectors_readable(stream, timeout):
 
 if __name__ == "__main__":
     cases = {
-        "registry": registry,
-        "globals": globals_check,
-        "map": map_check,
-        "pixels": pixels_check,
+        ("headless", "registry"): registry,
+        ("headless", "globals"): globals_check,
+        ("headless", "map"): map_check,
+        ("headless", "pixels"): pixels_check,
+        ("nested", "resize"): nested_resize,
     }
-    if len(sys.argv) != 3 or sys.argv[1] != "headless" or sys.argv[2] not in cases:
-        sys.exit("usage: session headless registry|globals|map|pixels")
+    key = tuple(sys.argv[1:])
+    if key not in cases:
+        sys.exit("usage: session headless registry|globals|map|pixels | nested resize")
     binary = build_cli()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)
     signal.alarm(60)
     # Keep the runtime directory short so Unix sockets fit sun_path.
     with tempfile.TemporaryDirectory(prefix="qrs-") as work:
-        cases[sys.argv[2]](Path(work), binary)
+        cases[key](Path(work), binary)
