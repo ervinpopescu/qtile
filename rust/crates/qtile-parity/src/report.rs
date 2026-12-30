@@ -1,5 +1,5 @@
-use crate::replay;
 use crate::surface::{self, BASE, Contract, Outcome, Result, Status, Suite};
+use crate::{protocol, replay};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -102,6 +102,31 @@ fn collect() -> Result<Contract<Outcome>> {
     if let Some(id) = recorded.first() {
         return Err(format!("unknown trace: {id}").into());
     }
+    for (id, spec) in protocol::load()?.items {
+        let (status, reason) = match spec.version {
+            Some(ver) => (
+                Status::Open,
+                match spec.note {
+                    Some(note) => format!("baseline global v{ver}; {note}"),
+                    None => format!("baseline global v{ver}; not yet verified"),
+                },
+            ),
+            None => (
+                Status::NotCovered,
+                spec.note
+                    .unwrap_or_else(|| "conditional global absent in headless Pixman".into()),
+            ),
+        };
+        results.items.insert(
+            id,
+            Outcome {
+                suite: Suite::Protocol,
+                status,
+                reason,
+                source: spec.source,
+            },
+        );
+    }
     for extra in EXTRAS {
         results.items.insert(
             format!("extra:{extra}"),
@@ -136,9 +161,9 @@ fn progress(base: &Contract<Outcome>, now: &Contract<Outcome>) -> Result<()> {
 fn markdown(data: &Contract<Outcome>) -> Result<String> {
     let mut text = format!(
         "# Wayland parity\n\nBaseline: `{BASE}`. [All IDs, reasons and sources]({JSON}).\n\n\
-        A recording is not a pass. The widget and protocol suites are not built.\n\
-        Their counts are test candidates from `test/widgets/` and `test/backend/wayland/`,\n\
-        not verified widget outputs or protocol globals. Other collected tests are behavior candidates.\n\n\
+        A recording is not a pass. The widget suite is not built; its count is test candidates\n\
+        from `test/widgets/`. Protocol tracks `test/backend/wayland/` candidates alongside\n\
+        baseline globals from `contracts/protocols.json`. Other collected tests are behavior candidates.\n\n\
         | Suite | Total | Passed | Open | Deviation | Not covered |\n\
         | --- | ---: | ---: | ---: | ---: | ---: |\n"
     );

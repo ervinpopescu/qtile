@@ -22,6 +22,12 @@ fn fixture() -> Result<tempfile::TempDir> {
         })),
     )?;
     fs::write(
+        dir.join("protocols.json"),
+        contract(json!({
+            "protocol:wl_shm": {"source":"server.c:896", "version": 1}
+        })),
+    )?;
+    fs::write(
         dir.join("behavior/a.jsonl"),
         json!({"schema":1,"baseline":BASE,"node":"test/a"}).to_string(),
     )?;
@@ -49,6 +55,10 @@ fn recording_is_open_and_skips_have_evidence() -> Result<()> {
     let data: Value =
         serde_json::from_slice(&fs::read(tmp.path().join("contracts/results.json"))?)?;
     assert_eq!(data.pointer("/items/test~1a/status"), Some(&json!("open")));
+    assert_eq!(
+        data.pointer("/items/protocol:wl_shm/status"),
+        Some(&json!("open"))
+    );
     assert_eq!(
         data.pointer("/items/test~1b/status"),
         Some(&json!("not_covered"))
@@ -81,7 +91,8 @@ fn reject_silent_skips_and_missing_traces() -> Result<()> {
 #[test]
 fn reject_repeated_or_nonexistent_deviations() -> Result<()> {
     let tmp = fixture()?;
-    let rule = r#""test/b" = {kind="replaced",reason="direct port"}"#;
+    let rule = r#""test/b" = {kind="replaced",reason="direct port"}
+"protocol:wl_shm" = {kind="later_phase",reason="deferred"}"#;
     let path = tmp.path().join("contracts/deviations.toml");
     fs::write(&path, rule)?;
     assert!(cli(&tmp, &["report", "--write"])?.status.success());
