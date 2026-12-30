@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Run clients only on disposable child displays, never on the login session."""
+
+import os
+import re
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+from build_cli import build_cli
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def interrupt(signum, _frame):
+    raise RuntimeError(f"session interrupted by signal {signum}")
+
+
+@contextmanager
+def server(env, binary):
+    start = [binary, "start", "--backend", "headless", "--config", "fixtures/slice.toml"]
+    expected = [os.fsencode(arg) for arg in start]
+    process = subprocess.Popen(start, cwd=ROOT, env=env, stdout=subprocess.PIPE)
+    try:
+        require(selectors_readable(process.stdout, 5), "display startup timed out")
+        name = process.stdout.readline().decode().strip()
+        require(re.fullmatch(r"qtile-[0-9]+", name), f"invalid readiness message: {name!r}")
+        path = Path(env["XDG_RUNTIME_DIR"]) / name
+        require(path.is_socket() and process.poll() is None, "display not bound")
+        require(path.stat().st_mode & 0o777 == 0o600, "socket is not private")
+        yield name, path, process
+    finally:
+        try:
+            if process.poll() is None:
+                cmdline = Path(f"/proc/{process.pid}/cmdline").read_bytes()
+                if not cmdline:
+                    process.wait(timeout=4)
+                else:
+                    argv = cmdline.rstrip(b"\0").split(b"\0")
+                    require(argv[-len(expected) :] == expected, "unexpected child")
+                    process.terminate()
+                    try:
+                        process.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                        raise
+        finally:
+            process.stdout.close()
+    require(process.returncode == 0, f"display exited {process.returncode}")
+    require(not path.exists() and not path.with_suffix(".lock").exists(), "socket leaked")
+
+
+def inspect(env, name):
+    result = subprocess.run(
+        ["wayland-info"],
+        env=dict(env, WAYLAND_DISPLAY=name),
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    text = result.stdout
+    require(text.count("interface: 'wl_output'") == 1, text)
+    require(re.search(r"width: 800 px, height: 600 px", text), text)
+    require(f"name: {name}" in {line.strip() for line in text.splitlines()}, text)
+    require("flags: current" in text and "scale: 1," in text, text)
+    print(f"{name}: wl_output 800x600, current")
+
+
+def registry(directory, binary):
+    cache = directory / "c"
+    cache.mkdir(mode=0o700)
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(directory), XDG_CACHE_HOME=str(cache))
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+        env.pop(key, None)
+    with server(env, binary) as (first, path, process):
+        with server(env, binary) as (second, _, _):
+            require(first != second, "servers shared a display")
+            with socket.socket(socket.AF_UNIX) as early:
+                early.settimeout(2)
+                early.connect(str(path))
+            inspect(env, first)
+            inspect(env, second)
+
+        # An idle display must block, not consume a core between clients.
+        def ticks():
+            fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return int(fields[11]) + int(fields[12])
+
+        before = ticks()
+        require(not selectors_readable(process.stdout, 0.25), "unexpected display output or EOF")
+        require(ticks() - before < os.sysconf("SC_CLK_TCK") / 8, "idle loop is spinning")
+        inspect(env, first)
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    print("Concurrent servers, early disconnect, idle and cleanup passed")
+
+
+def selectors_readable(stream, timeout):
+    with selectors.DefaultSelector() as ready:
+        ready.register(stream, selectors.EVENT_READ)
+        return ready.select(timeout)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["headless", "registry"]:
+        sys.exit("usage: session headless registry")
+    binary = build_cli()
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
+        signal.signal(sig, interrupt)
+    signal.alarm(60)
+    # Keep the runtime directory short so Unix sockets fit sun_path.
+    with tempfile.TemporaryDirectory(prefix="qrs-") as work:
+        registry(Path(work), binary)

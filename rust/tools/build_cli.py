@@ -5,18 +5,21 @@ import subprocess
 from pathlib import Path
 
 
-def build_cli():
+def build_cli(*, portable=False):
+    command = [
+        "cargo",
+        "build",
+        "--locked",
+        "-p",
+        "qtile",
+        "--bin",
+        "qtile-rs",
+        "--message-format=json-render-diagnostics",
+    ]
+    if portable:
+        command.append("--no-default-features")
     output = subprocess.check_output(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "-p",
-            "qtile",
-            "--bin",
-            "qtile-rs",
-            "--message-format=json-render-diagnostics",
-        ],
+        command,
         cwd=Path(__file__).resolve().parent.parent,
         timeout=540,
     )

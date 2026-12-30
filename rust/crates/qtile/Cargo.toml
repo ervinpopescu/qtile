@@ -8,6 +8,13 @@ publish.workspace = true
 name = "qtile-rs"
 path = "src/main.rs"
 
+[features]
+default = ["wayland"]
+wayland = ["dep:qtile-wayland"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+qtile-wayland = { path = "../qtile-wayland", optional = true }
+
 [dependencies]
 qtile-config = { path = "../qtile-config" }
 qtile-ipc = { path = "../qtile-ipc" }

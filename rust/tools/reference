@@ -47,7 +47,7 @@ def run_container(command, mode, out):
         subprocess.run(command, check=True, timeout=540)
         return
     # The fixture announces its private socket only after the manager is ready.
-    binary = build_cli()
+    binary = build_cli(portable=True)
     cid = out / "container.id"
     command = [*command[:2], "--cidfile", str(cid), *command[2:]]
     with subprocess.Popen(command) as child:
