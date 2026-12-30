@@ -63,6 +63,9 @@ separately from `rust/`. See [rust/README.md](rust/README.md) for unsupported
 features and Phase 2 boundaries. Use temporary inputs under ignored
 `rust/tmp/`; acceptance failure traces go to `rust/tmp/acceptance/` and must
 stay untracked. Stop only processes and containers you started, by verified PID
-or name. Never change a live session. If a host is unavailable, run the
-nearest check. Record `GAP:` and what was simulated. A local completion note
-does not clear the publication gate.
+or name. Never change a live session. On host `D` (physical Linux TTY
+with DRM, KMS, GBM, `libseat`, `libinput`, and `udev`), test only on a
+spare TTY, never replace the active login session, and keep a second
+TTY open for recovery. If a host is unavailable, run the nearest check.
+Record `GAP:` and what was simulated. A local completion note does not
+clear the publication gate.

@@ -91,9 +91,14 @@ Commands below are acceptance targets, not tools available on the baseline.
 | S17 | `./tools/session headless reload` and `./tools/session nested reload`: retain clients and good bindings. |
 | S18 | `./tools/session headless events`: a stalled subscriber cannot block another. |
 | S19 | `./tools/session headless acceptance` (faults + 100 cycles, 540 s limit, not a 24-hour soak), separate `./tools/session headless pixels`, and `./tools/session nested acceptance` (S16, back to Max, reload with both terminals alive); repeat CI and workflow dry run. |
+| R02 | `./tools/ci portable && cargo tree --locked --no-default-features -p qtile-core` (excludes Smithay); `git diff --check origin/rust..HEAD`. |
 
-Use portable checks on Linux and macOS. Run reference checks in the pinned
-Linux container and nested checks on a Linux machine with a Wayland session.
+Use portable checks on Linux and macOS (host `P`). Run reference checks in
+the pinned Linux container (host `R`), headless checks on Linux (host `L`),
+and nested checks inside an existing Wayland session (host `N`). On host
+`D` (spare physical Linux TTY with DRM, KMS, GBM, `libseat`, `libinput`,
+and `udev`), never replace the active login session, and keep a second TTY
+open for recovery.
 If F04 stops, run the pilot and `cargo test --locked -p qtile-core --test max`
 or `--test columns` for manual ports. Keep missing coverage visible. Never hand-write a trace.
 
@@ -105,6 +110,21 @@ Phase 2 boundaries (no DRM, XWayland, widgets, `eval`, or 24-hour soak).
 Do not substitute unit tests for end-to-end evidence. Limit checks to ten
 minutes. Keep local notes specific to the card, SHA, host, commands, results
 and gaps. Confirm the note only after verifying the signed, clean tree.
+
+### Phase 2 review gates
+
+| Cards | Rounds | Required host / hold |
+| --- | --- | --- |
+| R01 | 3 | `R`, `L`, `P`. Owner hold: version rule (`>=`) and deviations. |
+| R02 | 3 | `P`, `L`. Hold on breaking `Backend` trait policy. |
+| R03-R04, R06 | 3 | `P`. Hold on `allow_when_locked` allowlist and config schema. |
+| R05 | 5 | `L`, `N`, `P`. Event-loop ownership and `Output` lifetime. |
+| R07 | 3 | `P`, `L`. Human review: workflow, lockfile, `deny.toml`, CI image. |
+| R08, R10-R12, R15-R18, R20, R23-R24 | 5 | `L` (`N` where UI applies; `D` for R15). Input, shell, lock, protocol safety. |
+| R09, R19, R25, R27-R28 | 5 | `L` (`N`/`D` as listed). Human review: trust boundaries, lock isolation. |
+| R13-R14, R21-R22, R26 | 5 | `L`, `D`. Hold until spare-TTY host `D` passes. |
+| R29-R31 | 3-5 | `L` (`D` for R29-R30; `P` for R31). Owner extension holds. |
+| R32 | 5 | `P`, `L`, `R`, `N`, `D`. Human review: workflow, desktop entry, exit gate. |
 
 ## Publication and holds
 
@@ -127,7 +147,7 @@ than two disputed fix cycles or a trade-off. Get independent review for
 sensitive work. Record each reason and retain the branch and worktree.
 Approval must cover the exact green SHA. Recheck after every rewrite.
 
-The active planning scope is phase 0, then phase 1. Verify the active release
+The active planning scope is phase 0, phase 1, then phase 2. Verify the active release
 milestone before landing. Hold backlog work. The owner must
 confirm the merge method and milestone. Serialize merges. Check no other
 merge is in progress and recheck base and head under that lock. Require
