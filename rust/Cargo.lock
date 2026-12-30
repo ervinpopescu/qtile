@@ -1098,6 +1098,7 @@ name = "qtile"
 version = "0.0.0"
 dependencies = [
  "qtile-config",
+ "qtile-core",
  "qtile-ipc",
  "qtile-wayland",
  "serde_json",

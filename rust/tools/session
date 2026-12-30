@@ -4,18 +4,20 @@
 import os
 import re
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from build_cli import build_cli
 
 ROOT = Path(__file__).resolve().parent.parent
-# Minimum global versions required by foot; xdg_wm_base lands in S10.
+# Minimum global versions required by foot (xdg_wm_base >= 2 for tiled states).
 REQUIRED_GLOBALS = {
     "wl_compositor": 4,
     "wl_subcompositor": 1,
@@ -23,8 +25,11 @@ REQUIRED_GLOBALS = {
     "wl_seat": 5,
     "wl_output": 2,
     "wl_data_device_manager": 3,
+    "xdg_wm_base": 2,
 }
 INTERFACE_RE = re.compile(r"^interface: '([^']+)',\s*version:\s*(\d+),", re.MULTILINE)
+LIFECYCLE_RE = re.compile(r"^qtile: (map|remove) ([0-9]+)\n", re.MULTILINE)
+MSG_RE = re.compile(r"(->\s+)?([a-z0-9_]+)[@#](\d+)\.([a-z0-9_]+)\((.*)\)\s*$")
 
 
 def require(ok, message):
@@ -36,39 +41,48 @@ def interrupt(signum, _frame):
     raise RuntimeError(f"session interrupted by signal {signum}")
 
 
+def stop_child(process, expected):
+    if process.poll() is not None:
+        return
+    cmdline = Path(f"/proc/{process.pid}/cmdline").read_bytes()
+    if not cmdline:
+        process.wait(timeout=4)
+        return
+    argv = cmdline.rstrip(b"\0").split(b"\0")
+    require(argv[-len(expected) :] == expected, "unexpected child")
+    process.terminate()
+    try:
+        process.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise
+
+
 @contextmanager
-def server(env, binary):
+def server(env, binary, stderr=None):
+    def check(ok, message):
+        if not ok:
+            raise RuntimeError(f"{message}{server_tail(stderr)}")
+
     start = [binary, "start", "--backend", "headless", "--config", "fixtures/slice.toml"]
     expected = [os.fsencode(arg) for arg in start]
-    process = subprocess.Popen(start, cwd=ROOT, env=env, stdout=subprocess.PIPE)
+    process = subprocess.Popen(start, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=stderr)
     try:
-        require(selectors_readable(process.stdout, 5), "display startup timed out")
+        check(selectors_readable(process.stdout, 5), "display startup timed out")
         name = process.stdout.readline().decode().strip()
-        require(re.fullmatch(r"qtile-[0-9]+", name), f"invalid readiness message: {name!r}")
+        check(re.fullmatch(r"qtile-[0-9]+", name), f"invalid readiness message: {name!r}")
         path = Path(env["XDG_RUNTIME_DIR"]) / name
-        require(path.is_socket() and process.poll() is None, "display not bound")
-        require(path.stat().st_mode & 0o777 == 0o600, "socket is not private")
+        check(path.is_socket() and process.poll() is None, "display not bound")
+        check(path.stat().st_mode & 0o777 == 0o600, "socket is not private")
         yield name, path, process
     finally:
         try:
-            if process.poll() is None:
-                cmdline = Path(f"/proc/{process.pid}/cmdline").read_bytes()
-                if not cmdline:
-                    process.wait(timeout=4)
-                else:
-                    argv = cmdline.rstrip(b"\0").split(b"\0")
-                    require(argv[-len(expected) :] == expected, "unexpected child")
-                    process.terminate()
-                    try:
-                        process.wait(timeout=4)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                        raise
+            stop_child(process, expected)
         finally:
             process.stdout.close()
-    require(process.returncode == 0, f"display exited {process.returncode}")
-    require(not path.exists() and not path.with_suffix(".lock").exists(), "socket leaked")
+    check(process.returncode == 0, f"display exited {process.returncode}")
+    check(not path.exists() and not path.with_suffix(".lock").exists(), "socket leaked")
 
 
 def inspect(env, name):
@@ -150,6 +164,166 @@ def globals_check(directory, binary):
     print(f"Terminal globals passed ({summary})")
 
 
+def parse_lifecycle(text):
+    return [(kind, int(wid)) for kind, wid in LIFECYCLE_RE.findall(text)]
+
+
+def parse_client_trace(text):
+    xdg_to_wl = {}
+    wl_id = xdg_id = top_id = None
+    toplevels = 0
+    title = None
+    pending_buf = False
+    initial_commit = False
+    seen_serials = set()
+    acked = None
+    committed = False
+    placed = False
+    enters = 0
+    errors = []
+    for line in text.splitlines():
+        match = MSG_RE.search(line)
+        if not match:
+            continue
+        out, iface, oid, op, args = match.groups()
+        if not out and iface == "wl_display" and op == "error":
+            errors.append(line)
+        elif out and iface == "xdg_wm_base" and op == "get_xdg_surface":
+            m = re.search(r"xdg_surface[@#](\d+),\s*wl_surface[@#](\d+)", args)
+            if m:
+                xdg_to_wl[m.group(1)] = m.group(2)
+        elif out and iface == "xdg_surface" and op == "get_toplevel":
+            toplevels += 1
+            m = re.search(r"xdg_toplevel[@#](\d+)", args)
+            if m and top_id is None:
+                xdg_id, top_id, wl_id = oid, m.group(1), xdg_to_wl.get(oid)
+        elif out and iface == "xdg_toplevel" and oid == top_id and op == "set_title":
+            title = args.removeprefix('"').removesuffix('"')
+        elif not out and iface == "xdg_toplevel" and oid == top_id and op == "configure":
+            if committed and args.startswith("800, 600,"):
+                placed = True
+        elif not out and iface == "xdg_surface" and oid == xdg_id and op == "configure":
+            if initial_commit and args.isdigit():
+                seen_serials.add(int(args))
+        elif out and iface == "xdg_surface" and oid == xdg_id and op == "ack_configure":
+            if args.isdigit() and int(args) in seen_serials and acked is None:
+                acked = int(args)
+        elif out and iface == "wl_surface" and oid == wl_id and op == "attach":
+            pending_buf = args.startswith("wl_buffer")
+        elif out and iface == "wl_surface" and oid == wl_id and op == "commit":
+            if pending_buf and acked is None:
+                errors.append(line)
+            elif not initial_commit and not pending_buf:
+                initial_commit = True
+            elif acked is not None and pending_buf:
+                committed = True
+            pending_buf = False
+        elif not out and iface == "wl_keyboard" and op == "enter":
+            if wl_id and re.search(rf"wl_surface[@#]{wl_id}\b", args):
+                enters += 1
+    return {
+        "toplevels": toplevels,
+        "title": title,
+        "initial_commit": initial_commit,
+        "acked": acked,
+        "committed": committed,
+        "placed": placed,
+        "enters": enters,
+        "errors": errors,
+    }
+
+
+def read_log(handle):
+    # Use pread so polling never moves the file offset shared with the child.
+    fd = handle.fileno()
+    chunks = []
+    offset = 0
+    while chunk := os.pread(fd, 65536, offset):
+        chunks.append(chunk)
+        offset += len(chunk)
+    return b"".join(chunks).decode(errors="replace")
+
+
+def log_tail(text, lines=20):
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def server_tail(handle):
+    tail = "" if handle is None else log_tail(read_log(handle))
+    return f"\nserver stderr:\n{tail}" if tail else ""
+
+
+def map_check(directory, binary):
+    cache, env = private_env(directory)
+    foot_bin = shutil.which("foot", path=env.get("PATH"))
+    require(foot_bin is not None, "foot not found on PATH")
+    foot_bin = os.path.abspath(foot_bin)
+    stop = cache / "stop"
+    # foot exits 230 (its failure code) on SIGTERM; let its shell exit cleanly for 0.
+    wait_sh = 'while [ ! -e "$1" ]; do sleep 0.05; done'
+    cmd = [foot_bin, "--config=/dev/null", "--title=one", "sh", "-c", wait_sh, "sh", str(stop)]
+    expected = [os.fsencode(arg) for arg in cmd]
+    with tempfile.TemporaryFile("a+b") as srv_log, tempfile.TemporaryFile("a+b") as cli_log:
+        with server(dict(env, WAYLAND_DEBUG="server"), binary, stderr=srv_log) as (name, _, _):
+            foot = subprocess.Popen(
+                cmd,
+                cwd=ROOT,
+                env=dict(env, WAYLAND_DISPLAY=name, WAYLAND_DEBUG="client"),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=cli_log,
+            )
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    cli_text = read_log(cli_log)
+                    trace = parse_client_trace(cli_text)
+                    events = parse_lifecycle(read_log(srv_log))
+                    rc = foot.poll()
+                    if rc is not None:
+                        tail = f"{log_tail(read_log(cli_log))}{server_tail(srv_log)}"
+                        raise RuntimeError(f"foot exited {rc} before shutdown: {trace}\n{tail}")
+                    if trace["committed"] and trace["placed"] and trace["enters"] >= 1 and events:
+                        break
+                    if time.monotonic() >= deadline:
+                        tail = f"{log_tail(cli_text)}{server_tail(srv_log)}"
+                        raise RuntimeError(
+                            f"timed out waiting for foot map: {trace} events={events}\n{tail}"
+                        )
+                    time.sleep(0.02)
+                stop.touch()
+                foot.wait(timeout=4)
+            finally:
+                stop_child(foot, expected)
+            if foot.returncode != 0:
+                tail = f"{log_tail(read_log(cli_log))}{server_tail(srv_log)}"
+                raise RuntimeError(f"foot exited unexpectedly: {foot.returncode}\n{tail}")
+            deadline = time.monotonic() + 5
+            while len(parse_lifecycle(read_log(srv_log))) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            inspect(env, name)
+        trace = parse_client_trace(read_log(cli_log))
+        events = parse_lifecycle(read_log(srv_log))
+        srv_tail = server_tail(srv_log)
+    require(not trace["errors"], f"client protocol error: {trace['errors']}{srv_tail}")
+    require(
+        trace["toplevels"] == 1
+        and trace["title"] == "one"
+        and trace["initial_commit"]
+        and trace["acked"] is not None
+        and trace["committed"]
+        and trace["placed"]
+        and trace["enters"] == 1,
+        f"unexpected client trace: {trace}{srv_tail}",
+    )
+    require(
+        events == [("map", 1), ("remove", 1)],
+        f"expected one map and one removal: {events}{srv_tail}",
+    )
+    require(list(directory.iterdir()) == [cache], "unexpected runtime files")
+    print(f"Toplevel map passed (id=1, ack={trace['acked']}, 1 map, 1 removal)")
+
+
 def selectors_readable(stream, timeout):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
@@ -157,9 +331,9 @@ def selectors_readable(stream, timeout):
 
 
 if __name__ == "__main__":
-    cases = {"registry": registry, "globals": globals_check}
+    cases = {"registry": registry, "globals": globals_check, "map": map_check}
     if len(sys.argv) != 3 or sys.argv[1] != "headless" or sys.argv[2] not in cases:
-        sys.exit("usage: session headless registry|globals")
+        sys.exit("usage: session headless registry|globals|map")
     binary = build_cli()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, interrupt)
