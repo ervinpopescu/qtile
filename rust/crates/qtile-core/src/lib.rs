@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod command;
+pub mod keys;
 pub mod layout;
 mod state;
 pub use state::{Core, Effect, Event, Group, GroupId, ScreenId, WindowId};
