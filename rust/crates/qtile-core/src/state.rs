@@ -212,6 +212,150 @@ impl Core {
         Ok(id)
     }
 
+    pub(crate) fn group_entries(&self) -> impl Iterator<Item = (GroupId, &Group)> + '_ {
+        self.groups.iter().map(|(&id, g)| (id, g))
+    }
+
+    pub(crate) fn group_id_by_name(&self, name: &str) -> Option<GroupId> {
+        self.groups
+            .iter()
+            .find(|(_, g)| g.name == name)
+            .map(|(&id, _)| id)
+    }
+
+    pub(crate) fn group_by_id(&self, id: GroupId) -> Option<&Group> {
+        self.groups.get(&id)
+    }
+
+    pub(crate) fn active_group_id(&self) -> Option<GroupId> {
+        Some(self.screens.get(&ScreenId(0))?.group)
+    }
+
+    pub(crate) fn screen_group(&self, index: usize) -> Option<(GroupId, OutputSize)> {
+        let id = ScreenId(u32::try_from(index).ok()?);
+        let screen = self.screens.get(&id)?;
+        Some((screen.group, screen.size))
+    }
+
+    pub(crate) fn screen_for_group(&self, id: GroupId) -> Option<usize> {
+        self.screens
+            .iter()
+            .find(|(_, screen)| screen.group == id)
+            .map(|(screen_id, _)| screen_id.0 as usize)
+    }
+
+    pub(crate) fn screen_count(&self) -> usize {
+        self.screens.len()
+    }
+
+    pub(crate) fn window_ids(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.windows.keys().copied()
+    }
+
+    pub(crate) fn window_group(&self, id: WindowId) -> Option<GroupId> {
+        Some(self.windows.get(&id)?.group)
+    }
+
+    pub(crate) fn window_info_data(
+        &self,
+        id: WindowId,
+    ) -> Option<(&str, &str, bool, Option<Placement>)> {
+        let win = self.windows.get(&id)?;
+        let group = self.groups.get(&win.group)?;
+        Some((&win.title, &group.name, win.visible, win.placement))
+    }
+
+    pub(crate) fn cycle_layout(&mut self, id: GroupId, back: bool) -> Vec<Effect> {
+        if self.active_group_id() == Some(id) {
+            let event = if back {
+                Event::PrevLayout
+            } else {
+                Event::NextLayout
+            };
+            return self.handle(event);
+        }
+        if let Some(group) = self.groups.get_mut(&id) {
+            group.layout_index =
+                crate::layout::cycle(group.layout_index, group.layouts.len(), back);
+        }
+        vec![]
+    }
+
+    pub(crate) fn move_to_group(
+        &mut self,
+        window: WindowId,
+        target: GroupId,
+        switch_group: bool,
+    ) -> Vec<Effect> {
+        let Some(active) = self.active_group_id() else {
+            return vec![];
+        };
+        let Some(origin) = self.window_group(window) else {
+            return vec![];
+        };
+        if origin == active {
+            return self.handle(Event::ToGroup {
+                window,
+                group: target,
+                switch_group,
+            });
+        }
+        if origin == target || !self.groups.contains_key(&target) {
+            return vec![];
+        }
+        let (old, previous_layout) = self.groups.get(&active).map_or((None, (active, 0)), |g| {
+            (g.focus_history.last().copied(), (active, g.layout_index))
+        });
+        if let Some(owner) = self.groups.get_mut(&origin) {
+            owner.remove(window);
+        }
+        if let Some(dest) = self.groups.get_mut(&target) {
+            dest.add(window);
+        }
+        if let Some(win) = self.windows.get_mut(&window) {
+            win.group = target;
+        }
+        if switch_group && let Some(screen) = self.screens.get_mut(&ScreenId(0)) {
+            screen.select(target);
+        }
+        if target == active || switch_group {
+            self.arrange(old, previous_layout)
+        } else {
+            vec![]
+        }
+    }
+
+    pub(crate) fn navigate_layout(
+        &mut self,
+        group_id: GroupId,
+        layout_idx: usize,
+        event: Event,
+    ) -> Vec<Effect> {
+        let active = self.active_group_id();
+        let Some(group) = self.groups.get_mut(&group_id) else {
+            return vec![];
+        };
+        if active == Some(group_id) && group.layout_index == layout_idx {
+            return self.handle(event);
+        }
+        let old = group.focus_history.last().copied();
+        let previous_layout = (group_id, group.layout_index);
+        if let Some(id) = group
+            .layouts
+            .get_mut(layout_idx)
+            .and_then(|l| l.navigate(old, event))
+            && Some(id) != old
+            && group.members.contains(&id)
+        {
+            group.focus(id);
+        }
+        if active == Some(group_id) {
+            self.arrange(old, previous_layout)
+        } else {
+            vec![]
+        }
+    }
+
     pub fn groups(&self) -> impl Iterator<Item = &Group> {
         self.groups.values()
     }
@@ -331,6 +475,13 @@ impl Core {
                 }
             }
         }
+        self.arrange(old, previous_layout)
+    }
+
+    fn arrange(&mut self, old: Option<WindowId>, previous_layout: (GroupId, usize)) -> Vec<Effect> {
+        let Some(screen) = self.screens.get(&ScreenId(0)) else {
+            return vec![];
+        };
         let Some(group) = self.groups.get(&screen.group) else {
             return vec![];
         };

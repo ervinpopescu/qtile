@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod selectors;
 pub mod server;
 mod wire;
 pub use wire::{call, read_request, send_reply};
