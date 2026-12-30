@@ -1,18 +1,35 @@
 #![forbid(unsafe_code)]
 
+mod keys;
+pub use keys::{KeyAction, KeyBinding, Modifier};
+
+use keys::KeyInput;
 use qtile_core::OutputSize;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs,
+    io::Read,
+    num::NonZeroU32,
+    path::{Component, Path, PathBuf},
+};
 use toml::{
     Spanned,
     de::{DeTable, DeValue, Deserializer},
 };
+
+const MAX_BYTES: usize = 1 << 20;
+const MAX_INCLUDE_DEPTH: usize = 8;
+const MAX_INCLUDE_FILES: usize = 64;
+const FUTURE_FIELDS: [&str; 6] = ["chord", "rule", "idle_timer", "on", "widget", "general"];
 
 #[derive(Debug)]
 pub struct Config {
     pub groups: Vec<Group>,
     pub layouts: Vec<Layout>,
     pub screens: Vec<OutputSize>,
+    pub keys: Vec<KeyBinding>,
 }
 
 #[derive(Debug)]
@@ -114,14 +131,6 @@ impl Default for Columns {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    group: Spanned<Vec<GroupInput>>,
-    #[serde(default)]
-    screen: Vec<Screen>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct GroupInput {
     name: Spanned<String>,
     layout_index: Option<Spanned<usize>>,
@@ -134,61 +143,383 @@ struct Screen {
     height: Spanned<i32>,
 }
 
-pub fn parse(text: &str) -> Result<Config, String> {
-    let at = |offset, message: &str| {
-        let line = 1 + text.bytes().take(offset).filter(|&b| b == b'\n').count();
-        format!("line {line}: {message}")
-    };
-    let diagnostic = |mut e: toml::de::Error| {
-        e.set_input(Some(text));
-        e.to_string()
-    };
-    // Dispatch before deserializing each layout. Serde's internal tags lose field spans.
-    let mut root = DeTable::parse(text).map_err(diagnostic)?;
-    let list = root
-        .get_mut()
-        .remove("layout")
-        .ok_or("line 1: missing layout")?;
-    let start = list.span().start;
-    let DeValue::Array(entries) = list.into_inner() else {
-        return Err(at(start, "layout must be an array"));
-    };
-    if entries.is_empty() {
-        return Err(at(start, "layout cannot be empty"));
+struct Source {
+    label: Option<String>,
+    text: String,
+}
+
+fn format_at(label: Option<&str>, text: &str, offset: usize, message: &str) -> String {
+    let line = 1 + text.bytes().take(offset).filter(|&b| b == b'\n').count();
+    match label {
+        Some(path) => format!("{path}: line {line}: {message}"),
+        None => format!("line {line}: {message}"),
     }
-    let mut layouts = Vec::new();
-    for entry in entries {
-        let span = entry.span();
-        let DeValue::Table(mut fields) = entry.into_inner() else {
-            return Err(at(span.start, "expected a layout table"));
-        };
-        let kind = fields
-            .remove("type")
-            .ok_or_else(|| at(span.start, "missing layout.type"))?;
-        let options = Deserializer::from(Spanned::new(span, fields));
-        layouts.push(match kind.get_ref().as_str() {
-            Some("max") => Layout::Max(Max::deserialize(options).map_err(diagnostic)?),
-            Some("columns") => Layout::Columns(Columns::deserialize(options).map_err(diagnostic)?),
-            _ => return Err(at(kind.span().start, "layout.type must be max or columns")),
-        });
+}
+
+fn format_toml_err(label: Option<&str>, text: &str, mut err: toml::de::Error) -> String {
+    err.set_input(Some(text));
+    match label {
+        Some(path) => format!("{path}: {err}"),
+        None => err.to_string(),
     }
-    // Serde also accepts positional arrays for structs. Require named fields.
-    for key in ["group", "screen"] {
-        if let Some(entries) = root.get_ref().get(key).and_then(|v| v.get_ref().as_array())
-            && let Some(bad) = entries.iter().find(|v| !v.get_ref().is_table())
-        {
-            return Err(at(bad.span().start, &format!("expected a {key} table")));
+}
+
+fn is_valid_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
+}
+
+pub fn default_config_path(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg_config_home.filter(|v| !v.is_empty() && Path::new(v).is_absolute()) {
+        return Some(PathBuf::from(dir).join("qtile").join("config.toml"));
+    }
+    let home = home.filter(|v| !v.is_empty() && Path::new(v).is_absolute())?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("qtile")
+            .join("config.toml"),
+    )
+}
+
+fn resolve_relative_include(rel_dir: &Path, raw: &str) -> Result<PathBuf, &'static str> {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return Err("include path must be relative");
+    }
+    let mut out = PathBuf::new();
+    for comp in rel_dir.components().chain(p.components()) {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return Err("include path escapes config directory");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("include path must be relative");
+            }
         }
     }
-    let input = Input::deserialize(Deserializer::from(root)).map_err(diagnostic)?;
-    if input.group.get_ref().is_empty() {
-        return Err(at(input.group.span().start, "group cannot be empty"));
+    if out.as_os_str().is_empty() {
+        return Err("include path cannot be empty");
+    }
+    Ok(out)
+}
+
+// Reject absolute paths and lexical `..` escapes; allow per-file symlinks (e.g. Nix store links).
+fn load_files(
+    path: &Path,
+    root_dir: &Path,
+    rel_dir: &Path,
+    depth: usize,
+    remaining: &mut usize,
+    stack: &mut Vec<PathBuf>,
+    out: &mut Vec<Source>,
+) -> Result<(), String> {
+    let label = path.display().to_string();
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(format!(
+            "{label}: include depth exceeds {MAX_INCLUDE_DEPTH}"
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|e| format!("{label}: {e}"))?;
+    if stack.contains(&canonical) {
+        return Err(format!("{label}: include cycle detected"));
+    }
+    if out.len() + stack.len() >= MAX_INCLUDE_FILES {
+        return Err(format!(
+            "{label}: total config files exceed {MAX_INCLUDE_FILES}"
+        ));
+    }
+    if !fs::metadata(&canonical)
+        .map_err(|e| format!("{label}: {e}"))?
+        .is_file()
+    {
+        return Err(format!("{label}: include path is not a regular file"));
+    }
+    let file = fs::File::open(&canonical).map_err(|e| format!("{label}: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("{label}: {e}"))?
+        .is_file()
+    {
+        return Err(format!("{label}: include path is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    let limit = (*remaining).saturating_add(1) as u64;
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{label}: {e}"))?;
+    if bytes.len() > *remaining {
+        return Err(format!(
+            "{label}: total config size exceeds {MAX_BYTES} bytes"
+        ));
+    }
+    *remaining -= bytes.len();
+    let text = String::from_utf8(bytes).map_err(|_| format!("{label}: invalid UTF-8"))?;
+    let mut table = DeTable::parse(&text).map_err(|e| format_toml_err(Some(&label), &text, e))?;
+    let includes = if let Some(val) = table.get_mut().remove("include") {
+        let start = val.span().start;
+        let DeValue::Array(entries) = val.into_inner() else {
+            return Err(format_at(
+                Some(&label),
+                &text,
+                start,
+                "include must be an array of paths",
+            ));
+        };
+        let mut list = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let e_start = entry.span().start;
+            let DeValue::String(rel) = entry.into_inner() else {
+                return Err(format_at(
+                    Some(&label),
+                    &text,
+                    e_start,
+                    "include entries must be strings",
+                ));
+            };
+            if rel.trim().is_empty() {
+                return Err(format_at(
+                    Some(&label),
+                    &text,
+                    e_start,
+                    "include path cannot be empty",
+                ));
+            }
+            list.push((e_start, rel.into_owned()));
+        }
+        list
+    } else {
+        Vec::new()
+    };
+    stack.push(canonical);
+    for (offset, rel) in includes {
+        let child_rel = resolve_relative_include(rel_dir, &rel)
+            .map_err(|msg| format_at(Some(&label), &text, offset, msg))?;
+        let child_rel_dir = child_rel.parent().unwrap_or_else(|| Path::new(""));
+        let child = root_dir.join(&child_rel);
+        load_files(
+            &child,
+            root_dir,
+            child_rel_dir,
+            depth + 1,
+            remaining,
+            stack,
+            out,
+        )
+        .map_err(|err| {
+            if err.starts_with(&format!("{}:", child.display())) {
+                format_at(Some(&label), &text, offset, &err)
+            } else {
+                err
+            }
+        })?;
+    }
+    stack.pop();
+    out.push(Source {
+        label: Some(label),
+        text,
+    });
+    Ok(())
+}
+
+pub fn parse_file(path: &Path) -> Result<Config, String> {
+    let root_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut remaining = MAX_BYTES;
+    let mut stack = Vec::new();
+    let mut sources = Vec::new();
+    load_files(
+        path,
+        root_dir,
+        Path::new(""),
+        0,
+        &mut remaining,
+        &mut stack,
+        &mut sources,
+    )?;
+    parse_sources(&sources, true)
+}
+
+pub fn parse(text: &str) -> Result<Config, String> {
+    if text.len() > MAX_BYTES {
+        return Err(format!(
+            "line 1: total config size exceeds {MAX_BYTES} bytes"
+        ));
+    }
+    let sources = [Source {
+        label: None,
+        text: text.to_owned(),
+    }];
+    parse_sources(&sources, false)
+}
+
+fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> {
+    let mut vars = BTreeMap::new();
+    let mut raw_layouts = Vec::new();
+    let mut raw_groups = Vec::new();
+    let mut screens = Vec::new();
+    let mut raw_keys = Vec::new();
+
+    for src in sources {
+        let label = src.label.as_deref();
+        let text = src.text.as_str();
+        let at = |offset, message: &str| format_at(label, text, offset, message);
+        let diagnostic = |e: toml::de::Error| format_toml_err(label, text, e);
+        let mut root = DeTable::parse(text).map_err(diagnostic)?;
+        let fields = root.get_mut();
+        if from_file {
+            fields.remove("include");
+        } else if let Some(inc) = fields.remove("include") {
+            return Err(at(inc.span().start, "include requires a file path"));
+        }
+        if let Some(var_entry) = fields.remove("vars") {
+            let v_start = var_entry.span().start;
+            let DeValue::Table(entries) = var_entry.into_inner() else {
+                return Err(at(v_start, "vars must be a table"));
+            };
+            for (k, v) in entries {
+                let k_start = k.span().start;
+                let name = k.into_inner().into_owned();
+                if !is_valid_var_name(&name) {
+                    return Err(at(k_start, &format!("invalid variable name `{name}`")));
+                }
+                let DeValue::String(val) = v.into_inner() else {
+                    return Err(at(k_start, &format!("variable `{name}` must be a string")));
+                };
+                if vars.insert(name.clone(), val.into_owned()).is_some() {
+                    return Err(at(k_start, &format!("duplicate variable `{name}`")));
+                }
+            }
+        }
+        // Defer layout type expansion until all [vars] are collected; serde tags lose spans.
+        if let Some(list) = fields.remove("layout") {
+            let start = list.span().start;
+            let DeValue::Array(entries) = list.into_inner() else {
+                return Err(at(start, "layout must be an array"));
+            };
+            for entry in entries {
+                let span = entry.span();
+                let DeValue::Table(mut lfields) = entry.into_inner() else {
+                    return Err(at(span.start, "expected a layout table"));
+                };
+                let kind = lfields
+                    .remove("type")
+                    .ok_or_else(|| at(span.start, "missing layout.type"))?;
+                let kind_offset = kind.span().start;
+                let DeValue::String(kind_raw) = kind.into_inner() else {
+                    return Err(at(kind_offset, "layout.type must be max or columns"));
+                };
+                raw_layouts.push((src, span, kind_offset, kind_raw.into_owned(), lfields));
+            }
+        }
+        if let Some(list) = fields.remove("group") {
+            let start = list.span().start;
+            let DeValue::Array(entries) = list.into_inner() else {
+                return Err(at(start, "group must be an array"));
+            };
+            for entry in entries {
+                let span = entry.span();
+                let DeValue::Table(gfields) = entry.into_inner() else {
+                    return Err(at(span.start, "expected a group table"));
+                };
+                let g = GroupInput::deserialize(Deserializer::from(Spanned::new(span, gfields)))
+                    .map_err(diagnostic)?;
+                raw_groups.push((src, g));
+            }
+        }
+        if let Some(list) = fields.remove("screen") {
+            let start = list.span().start;
+            let DeValue::Array(entries) = list.into_inner() else {
+                return Err(at(start, "screen must be an array"));
+            };
+            for entry in entries {
+                let span = entry.span();
+                let DeValue::Table(sfields) = entry.into_inner() else {
+                    return Err(at(span.start, "expected a screen table"));
+                };
+                let screen = Screen::deserialize(Deserializer::from(Spanned::new(span, sfields)))
+                    .map_err(diagnostic)?;
+                let (w, h) = (screen.width, screen.height);
+                let size = OutputSize::new(*w.get_ref(), *h.get_ref()).ok_or_else(|| {
+                    if *w.get_ref() <= 0 {
+                        at(w.span().start, "invalid screen.width")
+                    } else {
+                        at(h.span().start, "invalid screen.height or buffer size")
+                    }
+                })?;
+                screens.push(size);
+            }
+        }
+        if let Some(list) = fields.remove("key") {
+            let start = list.span().start;
+            let DeValue::Array(entries) = list.into_inner() else {
+                return Err(at(start, "key must be an array"));
+            };
+            keys::check_key_shapes(&entries, at)?;
+            for entry in entries {
+                let span = entry.span();
+                let DeValue::Table(kfields) = entry.into_inner() else {
+                    return Err(at(span.start, "expected a key table"));
+                };
+                let input = KeyInput::deserialize(Deserializer::from(Spanned::new(span, kfields)))
+                    .map_err(diagnostic)?;
+                raw_keys.push((src, input));
+            }
+        }
+        if let Some((unknown, _)) = fields.iter().next() {
+            let key = unknown.get_ref();
+            let msg = if FUTURE_FIELDS.contains(&key.as_ref()) {
+                format!("{key} is not supported yet")
+            } else {
+                format!("unknown field `{key}`")
+            };
+            return Err(at(unknown.span().start, &msg));
+        }
+    }
+
+    let root_err = |msg: &str| match sources.last() {
+        Some(last) => format_at(last.label.as_deref(), &last.text, 0, msg),
+        None => format!("line 1: {msg}"),
+    };
+    if raw_layouts.is_empty() {
+        return Err(root_err("missing or empty layout"));
+    }
+    if raw_groups.is_empty() {
+        return Err(root_err("missing or empty group"));
+    }
+    let mut expand_budget = MAX_BYTES;
+    let mut layouts = Vec::with_capacity(raw_layouts.len());
+    for (src, span, kind_offset, kind_raw, lfields) in raw_layouts {
+        let at = |offset, msg: &str| format_at(src.label.as_deref(), &src.text, offset, msg);
+        let diagnostic = |e: toml::de::Error| format_toml_err(src.label.as_deref(), &src.text, e);
+        let kind = keys::expand_vars(&vars, &kind_raw, &mut expand_budget)
+            .map_err(|e| at(kind_offset, &e))?;
+        let options = Deserializer::from(Spanned::new(span, lfields));
+        layouts.push(match kind.as_str() {
+            "max" => Layout::Max(Max::deserialize(options).map_err(diagnostic)?),
+            "columns" => Layout::Columns(Columns::deserialize(options).map_err(diagnostic)?),
+            _ => return Err(at(kind_offset, "layout.type must be max or columns")),
+        });
     }
     let mut names = BTreeSet::new();
-    let mut groups = Vec::new();
-    for group in input.group.get_ref() {
-        let name = group.name.get_ref();
-        if name.trim().is_empty() || !names.insert(name) {
+    let mut groups = Vec::with_capacity(raw_groups.len());
+    for (src, group) in raw_groups {
+        let at = |offset, msg: &str| format_at(src.label.as_deref(), &src.text, offset, msg);
+        let name = keys::expand_vars(&vars, group.name.get_ref(), &mut expand_budget)
+            .map_err(|e| at(group.name.span().start, &e))?;
+        if name.trim().is_empty() || !names.insert(name.clone()) {
             return Err(at(group.name.span().start, "empty or duplicate group.name"));
         }
         if let Some(i) = &group.layout_index
@@ -197,27 +528,36 @@ pub fn parse(text: &str) -> Result<Config, String> {
             return Err(at(i.span().start, "group.layout_index out of range"));
         }
         let layout_index = group.layout_index.as_ref().map_or(0, |i| *i.get_ref());
-        groups.push(Group {
-            name: name.clone(),
-            layout_index,
-        });
+        groups.push(Group { name, layout_index });
     }
-    let mut screens = Vec::new();
-    for screen in input.screen {
-        let (w, h) = (screen.width, screen.height);
-        let size = OutputSize::new(*w.get_ref(), *h.get_ref()).ok_or_else(|| {
-            if *w.get_ref() <= 0 {
-                at(w.span().start, "invalid screen.width")
-            } else {
-                at(h.span().start, "invalid screen.height or buffer size")
-            }
-        })?;
-        screens.push(size);
+    let mut configured_layouts: Vec<&str> = layouts
+        .iter()
+        .map(|l| match l {
+            Layout::Max(_) => "max",
+            Layout::Columns(_) => "columns",
+        })
+        .collect();
+    configured_layouts.sort_unstable();
+    configured_layouts.dedup();
+    let mut seen_binds = BTreeSet::new();
+    let mut keys = Vec::with_capacity(raw_keys.len());
+    for (src, input) in raw_keys {
+        let at = |offset, msg: &str| format_at(src.label.as_deref(), &src.text, offset, msg);
+        keys.push(keys::build_key(
+            input,
+            &vars,
+            &configured_layouts,
+            &names,
+            &mut seen_binds,
+            &mut expand_budget,
+            at,
+        )?);
     }
     Ok(Config {
         groups,
         layouts,
         screens,
+        keys,
     })
 }
 
@@ -225,6 +565,48 @@ pub fn parse(text: &str) -> Result<Config, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("qtile-cfg-{pid}-{id}"));
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                let res = builder.create(&path);
+                if matches!(&res, Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists) {
+                    continue;
+                }
+                res.unwrap();
+                return Self(path);
+            }
+        }
+
+        fn write(&self, rel: &str, contents: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, contents).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn keeps_order_and_distinct_settings_for_repeated_layouts() -> Result<(), String> {
@@ -276,10 +658,436 @@ mod tests {
             "group=[{name='a'}]\nlayout=[{type='max',num_columns=1}]",
             "group=[{name='a'}]\nlayout=[{type='max'}]\nscreen=[{width=0,height=1}]",
             "group=[{name='a'}]\nlayout=[{type='max'}]\nunknown=true",
+            "group=[{name='a'}]\nlayout=[{type='max'}]\ninclude=['keys.toml']",
+            "group=[{name='a'}]\nlayout=[{type='max'}]\n[[chord]]\nbind='mod4+s'",
+            "group=[{name='a'}]\nlayout=[{type='max'}]\n[[rule]]\nfloating=true",
             "group=[['a',0]]\nlayout=[{type='max'}]",
             "group=[{name='a'}]\nlayout=[{type='max'}]\nscreen=[[800,600]]",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn resolves_includes_in_order_and_expands_vars_once() -> Result<(), String> {
+        let dir = TempDir::new();
+        dir.write(
+            "sub/keys.toml",
+            b"[vars]\nterm = 'foot'\nloop = '$term'\n\
+            [[group]]\nname = 'g1'\n\
+            [[layout]]\ntype = 'columns'\n\
+            [[key]]\nbind = '$mod+Return'\nrun = [{ spawn = ['$term', '$loop'] }]\n",
+        );
+        let main = dir.write(
+            "main.toml",
+            b"include = ['sub/keys.toml']\n[vars]\nmod = 'ctrl+alt'\n\
+            [[group]]\nname = 'g2'\n\
+            [[layout]]\ntype = 'max'\n\
+            [[key]]\nbind = 'mod1+control+space'\nrun = [{ cmd = 'root.next_layout' }]\n",
+        );
+        let cfg = parse_file(&main)?;
+        assert_eq!(
+            cfg.groups
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>(),
+            ["g1", "g2"]
+        );
+        assert!(matches!(
+            &cfg.layouts[..],
+            [Layout::Columns(_), Layout::Max(_)]
+        ));
+        assert_eq!(cfg.keys.len(), 2);
+        assert_eq!(cfg.keys[0].modifiers, [Modifier::Control, Modifier::Mod1]);
+        assert_eq!(
+            cfg.keys[0].actions,
+            [KeyAction::Spawn {
+                argv: vec!["foot".into(), "$term".into()],
+                when_layouts: vec![],
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reports_include_errors_with_file_and_line() {
+        let dir = TempDir::new();
+        dir.write(
+            "keys.toml",
+            b"[[key]]\nbind = '$missing+h'\nrun = [{ cmd = 'root.next_layout' }]\n",
+        );
+        let main = dir.write(
+            "main.toml",
+            b"include = ['keys.toml']\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n",
+        );
+        let err = parse_file(&main).unwrap_err();
+        assert!(
+            err.contains("keys.toml") && err.contains("line 2") && err.contains("$missing"),
+            "{err}"
+        );
+
+        dir.write(
+            "typo_keys.toml",
+            b"[[key]]\nbind = 'mod4+Returrn'\nrun = [{ cmd = 'root.next_layout' }]\n",
+        );
+        let typo_main = dir.write(
+            "typo_main.toml",
+            b"include = ['typo_keys.toml']\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n",
+        );
+        let typo_err = parse_file(&typo_main).unwrap_err();
+        assert!(
+            typo_err.contains("typo_keys.toml")
+                && typo_err.contains("line 2")
+                && typo_err.contains("Returrn"),
+            "{typo_err}"
+        );
+
+        dir.write("cycle_a.toml", b"include = ['cycle_b.toml']\n");
+        let cycle_b = dir.write("cycle_b.toml", b"include = ['cycle_a.toml']\n");
+        assert!(parse_file(&cycle_b).unwrap_err().contains("cycle"));
+
+        let utf8 = dir.write("bad.toml", &[0xff, 0xfe]);
+        assert!(parse_file(&utf8).unwrap_err().contains("invalid UTF-8"));
+
+        let dup_var = dir.write(
+            "dup.toml",
+            b"include = ['v.toml']\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n[vars]\nmod = 'mod4'\n",
+        );
+        dir.write("v.toml", b"[vars]\nmod = 'mod1'\n");
+        let dup_err = parse_file(&dup_var).unwrap_err();
+        assert!(
+            dup_err.contains("dup.toml")
+                && dup_err.contains("line 5")
+                && dup_err.contains("duplicate variable"),
+            "{dup_err}"
+        );
+
+        dir.write("half.toml", &vec![b' '; MAX_BYTES / 2 + 1]);
+        let split_huge = dir.write(
+            "split_huge.toml",
+            &[
+                b"include = ['half.toml']\n".as_slice(),
+                &vec![b' '; MAX_BYTES / 2],
+            ]
+            .concat(),
+        );
+        assert!(parse_file(&split_huge).unwrap_err().contains("exceeds"));
+
+        for i in 0..=MAX_INCLUDE_DEPTH {
+            let body = format!("include = ['d{}.toml']\n", i + 1);
+            dir.write(&format!("d{i}.toml"), body.as_bytes());
+        }
+        dir.write(
+            &format!("d{}.toml", MAX_INCLUDE_DEPTH + 1),
+            b"group=[{name='a'}]\nlayout=[{type='max'}]\n",
+        );
+        assert!(
+            parse_file(&dir.0.join("d0.toml"))
+                .unwrap_err()
+                .contains("depth")
+        );
+
+        let abs = dir.write("abs.toml", b"include = ['/etc/passwd']\n");
+        assert!(parse_file(&abs).unwrap_err().contains("relative"));
+        let esc = dir.write("sub/esc.toml", b"include = ['../../escape.toml']\n");
+        assert!(parse_file(&esc).unwrap_err().contains("escapes"));
+
+        dir.write("empty.toml", b"");
+        let many_list = vec!["'empty.toml'"; MAX_INCLUDE_FILES].join(",");
+        let many = dir.write(
+            "many.toml",
+            format!("include = [{many_list}]\ngroup=[{{name='a'}}]\nlayout=[{{type='max'}}]\n")
+                .as_bytes(),
+        );
+        assert!(parse_file(&many).unwrap_err().contains("exceed"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_a = dir.0.join("sym_a.toml");
+            let sym_b = dir.0.join("sym_b.toml");
+            dir.write("real.toml", b"include = ['sym_b.toml']\n");
+            symlink(dir.0.join("real.toml"), &sym_a).unwrap();
+            symlink(&sym_a, &sym_b).unwrap();
+            assert!(parse_file(&sym_a).unwrap_err().contains("cycle"));
+
+            let devnull = dir.write("devnull.toml", b"include = ['null.toml']\n");
+            symlink("/dev/null", dir.0.join("null.toml")).unwrap();
+            assert!(parse_file(&devnull).unwrap_err().contains("regular file"));
+
+            let fifo_path = dir.0.join("pipe.toml");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let fifo_inc = dir.write("fifo_inc.toml", b"include = ['pipe.toml']\n");
+            assert!(parse_file(&fifo_inc).unwrap_err().contains("regular file"));
+        }
+    }
+
+    #[test]
+    fn validates_keybindings_commands_and_conflicts() {
+        let base = "group=[{name='a'},{name='b'}]\nlayout=[{type='max'},{type='columns'}]\n";
+        let ok = "\
+            group=[{name='a'},{name='b'},{name='$g'},{name='1.web'}]\n\
+            layout=[{type='max'},{type='$lay'}]\n\
+            [vars]\nlay='columns'\ng='web'\n\
+            [[key]]\nbind='mod4+h'\nrun=[{cmd='layout.left',when.layout=['$lay']}]\n\
+            [[key]]\nbind='mod4+w'\nrun=[{cmd='group[$g].toscreen',args=[0]}]\n\
+            [[key]]\nbind='mod4+1'\nrun=[{cmd='group[1.web].toscreen'}]\n\
+            [[key]]\nbind='mod4+b'\nrun=[{cmd='group[b].toscreen'}]\n\
+            [[key]]\nbind='mod4+shift+b'\nrun=[{cmd='window.togroup',args=['b',true]}]\n\
+            [[key]]\nbind='mod4+ctrl+r'\nrun=[{cmd='root.reload_config'}]\n\
+            [[key]]\nbind='mod4+e'\nrun=[{spawn=['sh','-c','echo $$HOME']}]\n\
+            [[key]]\nbind='mod4+F24'\nrun=[{cmd='root.next_layout'}]\n\
+            [[key]]\nbind='mod4+KP_Enter'\nrun=[{cmd='root.prev_layout'}]\n\
+            [[key]]\nbind='XF86AudioRaiseVolume'\nrun=[{cmd='root.next_layout'}]\n\
+            [[key]]\nbind='mod4+Page_Up'\nrun=[{cmd='root.next_layout'}]\n\
+            [[key]]\nbind='mod4+quoteright'\nrun=[{cmd='root.next_layout'}]\n\
+            [[key]]\nbind='mod4+KP_BackTab'\nrun=[{cmd='root.next_layout'}]\n";
+        let parsed = parse(ok).unwrap();
+        assert!(matches!(parsed.layouts[1], Layout::Columns(_)));
+        assert_eq!(parsed.groups[2].name, "web");
+        assert_eq!(parsed.keys[10].key, "Prior");
+        assert_eq!(parsed.keys[11].key, "apostrophe");
+        assert_eq!(parsed.keys[12].key, "hpKP_BackTab");
+        assert_eq!(
+            parsed.keys[6].actions,
+            [KeyAction::Spawn {
+                argv: vec!["sh".into(), "-c".into(), "echo $HOME".into()],
+                when_layouts: vec![],
+            }]
+        );
+
+        let var_layout = parse(
+            "group=[{name='a'}]\n\
+            [vars]\nlayout='columns'\n\
+            [[layout]]\ntype='$layout'\nnum_columns=3\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            &var_layout.layouts[..],
+            [Layout::Columns(cols)] if cols.num_columns.get() == 3
+        ));
+        assert!(
+            parse(
+                "group=[{name='a'}]\n\
+                [vars]\nouter='$inner'\ninner='columns'\n\
+                [[layout]]\ntype='$outer'\n"
+            )
+            .is_err()
+        );
+
+        let huge_var = "x".repeat(MAX_BYTES / 2);
+        let bomb = format!(
+            "{base}[vars]\na='{huge_var}'\n\
+            [[key]]\nbind='mod4+h'\ndesc='$a$a$a'\nrun=[{{cmd='root.next_layout'}}]\n"
+        );
+        let bomb_err = parse(&bomb).unwrap_err();
+        assert!(bomb_err.contains("exceeds"), "{bomb_err}");
+        assert!(
+            parse(&" ".repeat(MAX_BYTES + 1))
+                .unwrap_err()
+                .contains("exceeds")
+        );
+
+        let max_only = "group=[{name='a'}]\nlayout=[{type='max'}]\n";
+        assert!(
+            parse(&format!(
+                "{max_only}[[key]]\nbind='mod4+h'\nrun=[{{cmd='layout.left'}}]"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&format!(
+                "{max_only}[[key]]\nbind='mod4+h'\nrun=[{{cmd='layout.info'}}]"
+            ))
+            .is_ok()
+        );
+        assert!(
+            parse(&format!(
+                "{max_only}[[key]]\nbind='mod4+h'\nrun=[{{cmd='layout.left',when.layout=['columns']}}]"
+            ))
+            .is_ok()
+        );
+
+        for bad in [
+            "[[key]]\nbind='ctrl+control+h'\nrun=[{cmd='root.next_layout'}]",
+            "[[key]]\nbind='ctrl+alt+h'\nrun=[{cmd='root.next_layout'}]\n[[key]]\nbind='alt+control+h'\nrun=[{cmd='root.prev_layout'}]",
+            "[[key]]\nbind='mod4+Prior'\nrun=[{cmd='root.next_layout'}]\n[[key]]\nbind='mod4+Page_Up'\nrun=[{cmd='root.prev_layout'}]",
+            "[[key]]\nbind='mod4+Next'\nrun=[{cmd='root.next_layout'}]\n[[key]]\nbind='mod4+Page_Down'\nrun=[{cmd='root.prev_layout'}]",
+            "[[key]]\nbind='mod4+grave'\nrun=[{cmd='root.next_layout'}]\n[[key]]\nbind='mod4+quoteleft'\nrun=[{cmd='root.prev_layout'}]",
+            "[[key]]\nbind='mod4+apostrophe'\nrun=[{cmd='root.next_layout'}]\n[[key]]\nbind='mod4+quoteright'\nrun=[{cmd='root.prev_layout'}]",
+            "[[key]]\nbind='mod4+KP_Prior'\nrun=[{cmd='root.next_layout'}]\n[[key]]\nbind='mod4+KP_Page_Up'\nrun=[{cmd='root.prev_layout'}]",
+            "[[key]]\nbind='mod4+KP_Next'\nrun=[{cmd='root.next_layout'}]\n[[key]]\nbind='mod4+KP_Page_Down'\nrun=[{cmd='root.prev_layout'}]",
+            "[[key]]\nbind='mod4+KP_BackTab'\nrun=[{cmd='root.next_layout'}]\n[[key]]\nbind='mod4+hpKP_BackTab'\nrun=[{cmd='root.prev_layout'}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='layout.left',when.layout=['max']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='layout.left',when.layout=['max','columns']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='layout.left',when.layout=['$missing']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='group[missing].toscreen'}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='group[b].toscreen',args=[-1]}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='group[b].toscreen',args=[1]}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='group[b].toscreen',args=[4294967296]}]",
+            "[[key]]\nbind='mod4+Returrn'\nrun=[{cmd='root.next_layout'}]",
+            "[[key]]\nbind='mod4+return'\nrun=[{cmd='root.next_layout'}]",
+            "[[key]]\nbind='mod4+F0'\nrun=[{cmd='root.next_layout'}]",
+            "[[key]]\nbind='mod4+F36'\nrun=[{cmd='root.next_layout'}]",
+            "[[key]]\nbind='mod4+,'\nrun=[{cmd='root.next_layout'}]",
+            "[[key]]\nbind='mod4+XF86NotAKey'\nrun=[{cmd='root.next_layout'}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='window.togroup',args=['missing']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='window.togroup',args=['b','yes']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='window.togroup',args=[nan]}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='root.next_layout',args=['missing']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='root.reload_config',args=['x']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='root.next_layout',when.func='nope'}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{cmd='root.next_layout',spawn=['foot']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{spawn=['foot'],args=['x']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{spawn=['']}]",
+            "[[key]]\nbind='mod4+h'\nrun=[{spawn=[\"foot\\u0000\"]}]",
+            "[[key]]\nbind='$+h'\nrun=[{cmd='root.next_layout'}]",
+        ] {
+            let text = format!("{base}{bad}");
+            assert!(parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn slice_fixture_builds_key_matcher_and_dispatches_commands() -> Result<(), String> {
+        use qtile_core::command::{Map, Target};
+        use qtile_core::keys::{KeyCombo, KeyDecision, KeyMatcher, Modifiers};
+        use qtile_core::{Core, Event};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/slice.toml");
+        let cfg = parse_file(&path)?;
+        let groups = cfg.groups.iter().map(|g| {
+            (
+                g.name.clone(),
+                cfg.layouts.iter().map(Layout::build).collect(),
+                g.layout_index,
+            )
+        });
+        let mut core = Core::with_groups(cfg.screens[0], groups).ok_or("failed to build core")?;
+        core.handle(Event::Map("win".into()));
+
+        let mut matcher = KeyMatcher::new(cfg.keys.iter().map(|b| {
+            (
+                KeyCombo::new(
+                    Modifiers::from_modifiers(b.modifiers.iter().copied()),
+                    b.key.clone(),
+                ),
+                b.actions.clone(),
+            )
+        }));
+        let base = Modifiers::CONTROL | Modifiers::MOD1;
+        let dispatch_key = |m: &mut KeyMatcher<KeyAction>,
+                            core: &mut Core,
+                            code,
+                            mods,
+                            sym|
+         -> Result<usize, String> {
+            let layout_name = core
+                .dispatch(
+                    &Target::Layout {
+                        group: None,
+                        layout: None,
+                    },
+                    "info",
+                    &[],
+                    &Map::new(),
+                    false,
+                )
+                .map_err(|e| format!("layout.info: {e}"))?
+                .value
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| "layout.info missing name".to_owned())?;
+            let KeyDecision::Consume(actions) = m.on_press(code, mods, sym, false) else {
+                return Err(format!("expected {sym} to be consumed"));
+            };
+            let mut dispatched = 0;
+            for action in actions {
+                if let KeyAction::Command {
+                    target,
+                    name,
+                    args,
+                    when_layouts,
+                } = action
+                {
+                    if !when_layouts.is_empty() && !when_layouts.iter().any(|l| l == &layout_name) {
+                        continue;
+                    }
+                    let parsed = match target.as_str() {
+                        "root" => Target::Root,
+                        "layout" => Target::Layout {
+                            group: None,
+                            layout: None,
+                        },
+                        "window" => Target::Window(None),
+                        _ => {
+                            let group = target
+                                .strip_prefix("group[")
+                                .and_then(|s| s.strip_suffix(']'))
+                                .ok_or_else(|| format!("unexpected target `{target}`"))?;
+                            Target::Group(Some(group.to_owned()))
+                        }
+                    };
+                    let json_args = keys::to_json_args(args)?;
+                    core.dispatch(&parsed, name, &json_args, &Map::new(), false)
+                        .map_err(|e| format!("{target}.{name}: {e}"))?;
+                    dispatched += 1;
+                }
+            }
+            Ok(dispatched)
+        };
+
+        assert!(matches!(
+            &cfg.keys[2].actions[..],
+            [KeyAction::Command { when_layouts, .. }] if when_layouts == &["columns"]
+        ));
+        let KeyDecision::Consume(spawned) = matcher.on_press(1, base, "Return", false) else {
+            return Err("expected Return to be consumed".into());
+        };
+        assert_eq!(
+            spawned,
+            vec![&KeyAction::Spawn {
+                argv: vec!["foot".into()],
+                when_layouts: vec![],
+            }]
+        );
+        assert_eq!(dispatch_key(&mut matcher, &mut core, 2, base, "space")?, 1);
+        assert_eq!(core.layout_index(), 1);
+        assert_eq!(dispatch_key(&mut matcher, &mut core, 3, base, "h")?, 1);
+        assert_eq!(dispatch_key(&mut matcher, &mut core, 2, base, "space")?, 1);
+        assert_eq!(core.layout_index(), 0);
+        assert_eq!(dispatch_key(&mut matcher, &mut core, 3, base, "h")?, 0);
+        assert_eq!(
+            dispatch_key(&mut matcher, &mut core, 4, base | Modifiers::SHIFT, "b")?,
+            1
+        );
+        assert!(core.members().is_empty());
+        assert_eq!(dispatch_key(&mut matcher, &mut core, 5, base, "b")?, 1);
+        assert_eq!(core.active_group().map(|g| g.name.as_str()), Some("b"));
+        assert_eq!(core.members().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_default_config_path_from_xdg_or_home() {
+        let xdg = default_config_path(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u")));
+        assert_eq!(xdg, Some(PathBuf::from("/xdg/qtile/config.toml")));
+        let fallback = default_config_path(Some(OsStr::new("")), Some(OsStr::new("/home/u")));
+        assert_eq!(
+            fallback,
+            Some(PathBuf::from("/home/u/.config/qtile/config.toml"))
+        );
+        let rel_xdg = default_config_path(Some(OsStr::new("rel")), Some(OsStr::new("/home/u")));
+        assert_eq!(
+            rel_xdg,
+            Some(PathBuf::from("/home/u/.config/qtile/config.toml"))
+        );
+        assert_eq!(default_config_path(None, Some(OsStr::new("rel"))), None);
+        assert_eq!(default_config_path(None, None), None);
     }
 }

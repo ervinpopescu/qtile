@@ -1,7 +1,8 @@
 use crate::layout::Layout;
 use crate::{Core, Effect, Event, Group, GroupId, WindowId};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::json;
+pub use serde_json::{Map, Value};
 use std::fmt;
 
 #[derive(Default, Deserialize)]
@@ -343,6 +344,15 @@ fn bind_args(
         .collect()
 }
 
+pub fn to_json_value<T: serde::Serialize>(value: &T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+// shortcut: Phase 1 supports only screen index 0; derive from configured screens in Phase 2.
+pub fn is_supported_screen(index: u32) -> bool {
+    index == 0
+}
+
 pub fn validate_command_call(
     target_kind: ObjectKind,
     name: &str,
@@ -370,7 +380,7 @@ type Resolved = (
 
 impl Core {
     pub fn toscreen(&self, name: &str, args: ToScreen) -> Result<Event, &'static str> {
-        if args.screen.unwrap_or(0) != 0 {
+        if !is_supported_screen(args.screen.unwrap_or(0)) {
             return Err("unknown screen");
         }
         Ok(Event::ToScreen(self.target(Some(name), args.toggle)?))

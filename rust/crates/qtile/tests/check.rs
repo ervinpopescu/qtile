@@ -24,6 +24,63 @@ fn check_offline() -> Result<(), Box<dyn std::error::Error>> {
     assert!(run(&["check", "--config"], 2)?.contains("usage:"));
 
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let xdg_dir = dir.path().join("xdg").join("qtile");
+    fs::create_dir_all(&xdg_dir)?;
+    fs::write(
+        xdg_dir.join("config.toml"),
+        "[[group]]\nname = 'a'\n[[layout]]\ntype = 'max'\n",
+    )?;
+    let default_out = Command::new(env!("CARGO_BIN_EXE_qtile-rs"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .arg("check")
+        .output()?;
+    assert_eq!(default_out.status.code(), Some(0));
+    let rel_out = Command::new(env!("CARGO_BIN_EXE_qtile-rs"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_CONFIG_HOME", "relative")
+        .env("HOME", dir.path())
+        .arg("check")
+        .output()?;
+    assert_eq!(rel_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rel_out.stderr).contains(".config/qtile/config.toml"));
+
+    let inc_keys = dir.path().join("keys.toml");
+    fs::write(
+        &inc_keys,
+        "[[key]]\nbind = 'mod4+h'\nrun = [{ cmd = 'group[missing].toscreen' }]\n",
+    )?;
+    let inc_main = dir.path().join("main.toml");
+    fs::write(
+        &inc_main,
+        "include = ['keys.toml']\n[[group]]\nname = 'a'\n[[layout]]\ntype = 'max'\n",
+    )?;
+    let inc_path = inc_main.to_str().ok_or("invalid test path")?;
+    let inc_err = check(inc_path, 2)?;
+    assert!(
+        inc_err.contains("keys.toml") && inc_err.contains("line 3") && inc_err.contains("missing"),
+        "{inc_err}"
+    );
+    let typo_keys = dir.path().join("typo_keys.toml");
+    fs::write(
+        &typo_keys,
+        "[[key]]\nbind = 'mod4+Returrn'\nrun = [{ cmd = 'root.next_layout' }]\n",
+    )?;
+    let typo_main = dir.path().join("typo_main.toml");
+    fs::write(
+        &typo_main,
+        "include = ['typo_keys.toml']\n[[group]]\nname = 'a'\n[[layout]]\ntype = 'max'\n",
+    )?;
+    let typo_path = typo_main.to_str().ok_or("invalid test path")?;
+    let typo_err = check(typo_path, 2)?;
+    assert!(
+        typo_err.contains("typo_keys.toml")
+            && typo_err.contains("line 2")
+            && typo_err.contains("Returrn"),
+        "{typo_err}"
+    );
     let file = dir.path().join("pilot.toml");
     let path = file.to_str().ok_or("invalid test path")?;
     check(path, 2)?;
