@@ -57,7 +57,12 @@ risk and remove temporary checks. Mark deliberate limits with a `shortcut:`
 comment that states the limit and when to replace it.
 
 Run every matching row in the [verification matrix](SHIPPING.md#verification).
-Use temporary inputs under ignored `rust/tmp/`. Stop only processes and
-containers you started, by verified PID or name. Never change a live session.
-If a host is unavailable, run the nearest check. Record `GAP:` and what was
-simulated. A local completion note does not clear the publication gate.
+For Phase 1 session changes, run `./tools/session headless acceptance`,
+`./tools/session nested acceptance`, and `./tools/session headless pixels`
+separately from `rust/`. See [rust/README.md](rust/README.md) for unsupported
+features and Phase 2 boundaries. Use temporary inputs under ignored
+`rust/tmp/`; acceptance failure traces go to `rust/tmp/acceptance/` and must
+stay untracked. Stop only processes and containers you started, by verified PID
+or name. Never change a live session. If a host is unavailable, run the
+nearest check. Record `GAP:` and what was simulated. A local completion note
+does not clear the publication gate.
