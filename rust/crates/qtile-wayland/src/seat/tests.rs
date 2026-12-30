@@ -132,7 +132,8 @@ fn slice_setup(keys: KeyMatcher<KeyAction>) -> Result<(Display<State>, State), B
             rules: "evdev",
             model: "pc105",
             layout: "us",
-            ..Default::default()
+            variant: "",
+            options: Some(String::new()),
         },
     )?;
     state.configure_input(
@@ -403,7 +404,8 @@ fn focus_lost_preserves_active_xkb_layout_with_locked_modifiers() -> TestResult 
             rules: "evdev",
             model: "pc105",
             layout: "us,ro",
-            ..Default::default()
+            variant: "",
+            options: Some(String::new()),
         },
     )?;
     let mut c = Client::map(&mut display, &mut state, "one")?;
