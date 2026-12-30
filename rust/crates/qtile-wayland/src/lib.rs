@@ -4,6 +4,8 @@
 compile_error!("qtile-wayland requires Linux");
 
 pub mod display;
+mod seat;
+mod shm;
 
 use qtile_core::OutputSize;
 use smithay::backend::{

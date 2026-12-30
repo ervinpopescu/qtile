@@ -1,0 +1,736 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::{Peer, State, insert_peer, step};
+use qtile_core::OutputSize;
+use rustix::fs::{MemfdFlags, memfd_create};
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            Bind, ExportMem, Frame, ImportMemWl, Offscreen, Renderer, pixman::PixmanRenderer,
+            utils::with_renderer_surface_state,
+        },
+    },
+    reexports::wayland_server::{
+        Client, Display, Resource,
+        protocol::{
+            wl_buffer::WlBuffer as ServerBuffer, wl_data_device::WlDataDevice as ServerDataDevice,
+            wl_data_source::WlDataSource as ServerDataSource, wl_seat::WlSeat as ServerSeat,
+            wl_surface::WlSurface as ServerSurface,
+        },
+    },
+    utils::{Rectangle, SERIAL_COUNTER, Transform},
+};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    error::Error,
+    fs::File,
+    io::{self, Write},
+    os::{
+        fd::AsFd,
+        unix::{fs::FileExt, net::UnixStream},
+    },
+    sync::{Arc, Weak},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    backend::WaylandError,
+    delegate_noop, event_created_child,
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+        wl_data_offer, wl_data_source, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_subcompositor, wl_subsurface, wl_surface,
+    },
+};
+
+#[derive(Default)]
+struct Probe {
+    globals: HashMap<String, u32>,
+    compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    shm: Option<wl_shm::WlShm>,
+    seat: Option<wl_seat::WlSeat>,
+    ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
+    formats: HashSet<wl_shm::Format>,
+    seat_name: Option<String>,
+    caps: Option<wl_seat::Capability>,
+    keymap: Option<(wl_keyboard::KeymapFormat, u32, bool)>,
+    repeat: Option<(i32, i32)>,
+    released: Vec<u32>,
+    selections: Vec<bool>,
+    syncs: usize,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        state.globals.insert(interface.clone(), version);
+        match interface.as_str() {
+            "wl_compositor" => state.compositor = Some(reg.bind(name, 4, qh, ())),
+            "wl_subcompositor" => state.subcompositor = Some(reg.bind(name, 1, qh, ())),
+            "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
+            "wl_seat" => state.seat = Some(reg.bind(name, 5, qh, ())),
+            "wl_data_device_manager" => state.ddm = Some(reg.bind(name, 3, qh, ())),
+            _ => {}
+        }
+    }
+}
+
+macro_rules! on_event {
+    ($iface:ty, $data:ty, |$s:ident, $ev:ident, $d:ident| $body:expr $(; $($extra:tt)*)?) => {
+        impl Dispatch<$iface, $data> for Probe {
+            fn event(
+                $s: &mut Self,
+                _: &$iface,
+                $ev: <$iface as Proxy>::Event,
+                $d: &$data,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                $body
+            }
+            $($($extra)*)?
+        }
+    };
+}
+
+on_event!(wl_shm::WlShm, (), |s, ev, _d| {
+    if let wl_shm::Event::Format {
+        format: WEnum::Value(fmt),
+    } = ev
+    {
+        s.formats.insert(fmt);
+    }
+});
+on_event!(wl_buffer::WlBuffer, u32, |s, ev, id| {
+    if matches!(ev, wl_buffer::Event::Release) {
+        s.released.push(*id);
+    }
+});
+on_event!(wl_seat::WlSeat, (), |s, ev, _d| match ev {
+    wl_seat::Event::Name { name } => s.seat_name = Some(name),
+    wl_seat::Event::Capabilities {
+        capabilities: WEnum::Value(caps),
+    } => s.caps = Some(caps),
+    _ => {}
+});
+on_event!(wl_keyboard::WlKeyboard, (), |s, ev, _d| match ev {
+    wl_keyboard::Event::Keymap {
+        format: WEnum::Value(fmt),
+        fd,
+        size,
+    } => {
+        let mut head = [0u8; 10];
+        let ok = File::from(fd).read_exact_at(&mut head, 0).is_ok() && &head == b"xkb_keymap";
+        s.keymap = Some((fmt, size, ok));
+    }
+    wl_keyboard::Event::RepeatInfo { rate, delay } => s.repeat = Some((rate, delay)),
+    _ => {}
+});
+on_event!(wl_callback::WlCallback, (), |s, ev, _d| {
+    if matches!(ev, wl_callback::Event::Done { .. }) {
+        s.syncs += 1;
+    }
+});
+on_event!(wl_data_device::WlDataDevice, (), |s, ev, _d| {
+    if let wl_data_device::Event::Selection { id } = ev {
+        s.selections.push(id.is_some());
+    }
+}; event_created_child!(Self, wl_data_device::WlDataDevice, [
+    wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+]););
+
+delegate_noop!(Probe: ignore wl_compositor::WlCompositor);
+delegate_noop!(Probe: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Probe: ignore wl_surface::WlSurface);
+delegate_noop!(Probe: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(Probe: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(Probe: ignore wl_data_source::WlDataSource);
+delegate_noop!(Probe: ignore wl_data_offer::WlDataOffer);
+
+struct Harness {
+    client: Client,
+    peer: Weak<Peer>,
+    conn: Connection,
+    queue: EventQueue<Probe>,
+    qh: QueueHandle<Probe>,
+    probe: Probe,
+}
+
+impl Harness {
+    fn connect(display: &mut Display<State>, state: &mut State) -> Result<Self, Box<dyn Error>> {
+        let (server_fd, client_fd) = UnixStream::pair()?;
+        let peer = Arc::new(Peer::default());
+        let weak = Arc::downgrade(&peer);
+        let client = display.handle().insert_client(server_fd, peer)?;
+        let conn = Connection::from_socket(client_fd)?;
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut h = Self {
+            client,
+            peer: weak,
+            conn,
+            queue,
+            qh,
+            probe: Probe::default(),
+        };
+        h.sync(display, state)?;
+        h.sync(display, state)?;
+        Ok(h)
+    }
+
+    fn sync(
+        &mut self,
+        display: &mut Display<State>,
+        state: &mut State,
+    ) -> Result<(), WaylandError> {
+        let before = self.probe.syncs;
+        self.conn.display().sync(&self.qh, ());
+        self.queue.flush()?;
+        step(display, state).map_err(WaylandError::Io)?;
+        self.queue
+            .dispatch_pending(&mut self.probe)
+            .map_err(|e| match e {
+                wayland_client::DispatchError::Backend(err) => err,
+                other => WaylandError::Io(io::Error::other(other)),
+            })?;
+        if let Some(guard) = self.queue.prepare_read() {
+            guard.read()?;
+        }
+        self.queue
+            .dispatch_pending(&mut self.probe)
+            .map_err(|e| match e {
+                wayland_client::DispatchError::Backend(err) => err,
+                other => WaylandError::Io(io::Error::other(other)),
+            })?;
+        assert_eq!(self.probe.syncs, before + 1);
+        Ok(())
+    }
+
+    fn pool(&self, size: i32) -> wl_shm_pool::WlShmPool {
+        self.pool_with(&vec![0; usize::try_from(size).unwrap()])
+    }
+
+    fn pool_with(&self, bytes: &[u8]) -> wl_shm_pool::WlShmPool {
+        let file = File::from(memfd_create(c"qtile-test-shm", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(u64::try_from(bytes.len()).unwrap()).unwrap();
+        file.write_all_at(bytes, 0).unwrap();
+        let size = i32::try_from(bytes.len()).unwrap();
+        self.probe
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(file.as_fd(), size, &self.qh, ())
+    }
+
+    fn applied_pixel(&self, display: &Display<State>, surf: &wl_surface::WlSurface) -> Option<u32> {
+        let srv = self
+            .client
+            .object_from_protocol_id::<ServerSurface>(&display.handle(), surf.id().protocol_id())
+            .unwrap();
+        let buf = with_renderer_surface_state(&srv, |s| s.buffer().cloned())??;
+        let mut renderer = PixmanRenderer::new().unwrap();
+        let tex = renderer.import_shm_buffer(&buf, None, &[]).unwrap();
+        let format = Fourcc::Argb8888;
+        let mut image = renderer.create_buffer(format, (1, 1).into()).unwrap();
+        let mut target = renderer.bind(&mut image).unwrap();
+        let rect = Rectangle::from_size((1, 1).into());
+        let mut frame = renderer
+            .render(&mut target, (1, 1).into(), Transform::Normal)
+            .unwrap();
+        frame.clear([0.0, 0.0, 0.0, 0.0].into(), &[rect]).unwrap();
+        frame
+            .render_texture_at(
+                &tex,
+                (0, 0).into(),
+                1,
+                1.0,
+                Transform::Normal,
+                &[rect],
+                &[],
+                1.0,
+            )
+            .unwrap();
+        let _sync = frame.finish().unwrap();
+        let mapping = renderer
+            .copy_framebuffer(&target, Rectangle::from_size((1, 1).into()), format)
+            .unwrap();
+        let bytes = renderer.map_texture(&mapping).unwrap();
+        Some(u32::from_ne_bytes(bytes.try_into().unwrap()))
+    }
+
+    fn focus(&self, display: &Display<State>, state: &mut State, surf: &wl_surface::WlSurface) {
+        let srv = self
+            .client
+            .object_from_protocol_id::<ServerSurface>(&display.handle(), surf.id().protocol_id())
+            .unwrap();
+        let kb = state.seat.seat.get_keyboard().unwrap();
+        kb.set_focus(state, Some(srv), SERIAL_COUNTER.next_serial());
+    }
+
+    fn object_weak<R: Resource + 'static>(
+        &self,
+        display: &Display<State>,
+        proxy: &impl Proxy,
+    ) -> Weak<dyn Any + Send + Sync> {
+        let srv = self
+            .client
+            .object_from_protocol_id::<R>(&display.handle(), proxy.id().protocol_id())
+            .unwrap();
+        Arc::downgrade(srv.object_data().unwrap())
+    }
+}
+
+fn setup() -> (Display<State>, State) {
+    let display = Display::<State>::new().unwrap();
+    let size = OutputSize::new(800, 600).unwrap();
+    let state = State::new(&display.handle(), "qtile-1".into(), size).unwrap();
+    (display, state)
+}
+
+#[test]
+fn globals_formats_keymap_and_subsurface() -> Result<(), Box<dyn Error>> {
+    let (mut display, mut state) = setup();
+    let mut a = Harness::connect(&mut display, &mut state)?;
+    for (iface, min) in [
+        ("wl_compositor", 4),
+        ("wl_subcompositor", 1),
+        ("wl_shm", 1),
+        ("wl_seat", 5),
+        ("wl_output", 2),
+        ("wl_data_device_manager", 3),
+    ] {
+        assert!(
+            a.probe.globals.get(iface).is_some_and(|&v| v >= min),
+            "{iface}"
+        );
+    }
+    assert!(!a.probe.globals.contains_key("xdg_wm_base"));
+    let expected = HashSet::from([
+        wl_shm::Format::Argb8888,
+        wl_shm::Format::Xrgb8888,
+        wl_shm::Format::Abgr8888,
+        wl_shm::Format::Xbgr8888,
+    ]);
+    assert_eq!(a.probe.formats, expected);
+    assert_eq!(a.probe.seat_name.as_deref(), Some("seat0"));
+    assert_eq!(a.probe.caps, Some(wl_seat::Capability::Keyboard));
+
+    let _kb = a.probe.seat.as_ref().unwrap().get_keyboard(&a.qh, ());
+    let comp = a.probe.compositor.as_ref().unwrap();
+    let parent = comp.create_surface(&a.qh, ());
+    let child = comp.create_surface(&a.qh, ());
+    let _sub = a
+        .probe
+        .subcompositor
+        .as_ref()
+        .unwrap()
+        .get_subsurface(&child, &parent, &a.qh, ());
+    child.commit();
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert!(matches!(a.probe.keymap, Some((wl_keyboard::KeymapFormat::XkbV1, n, true)) if n > 0));
+    assert_eq!(a.probe.repeat, Some((25, 600)));
+    Ok(())
+}
+
+#[test]
+fn shm_buffers_release_on_replace_detach_and_destroy() -> Result<(), Box<dyn Error>> {
+    let (mut display, mut state) = setup();
+    let mut a = Harness::connect(&mut display, &mut state)?;
+    let pool = a.pool(64);
+    let buf = |id| pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &a.qh, id);
+    let [b1, b2, b3, b4, b5, b6, b7, b8] = [1, 2, 3, 4, 5, 6, 7, 8].map(buf);
+    let surf = a
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&a.qh, ());
+    let steps: [(Option<&wl_buffer::WlBuffer>, &[u32]); 4] = [
+        (Some(&b1), &[]),
+        (Some(&b2), &[1]),
+        (None, &[1, 2]),
+        (Some(&b3), &[1, 2]),
+    ];
+    for (next, want) in steps {
+        surf.attach(next, 0, 0);
+        surf.commit();
+        a.sync(&mut display, &mut state)?;
+        assert_eq!(a.probe.released, want);
+    }
+    surf.destroy();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3]);
+
+    // Sync subsurface destroyed before parent commit must release cached buffers once.
+    let comp = a.probe.compositor.as_ref().unwrap().clone();
+    let subcomp = a.probe.subcompositor.as_ref().unwrap().clone();
+    let parent = comp.create_surface(&a.qh, ());
+    let child = comp.create_surface(&a.qh, ());
+    let sub = subcomp.get_subsurface(&child, &parent, &a.qh, ());
+    for b in [&b4, &b5, &b4] {
+        child.attach(Some(b), 0, 0);
+        child.commit();
+    }
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3]);
+    child.destroy();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3, 4, 5]);
+    sub.destroy();
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3, 4, 5]);
+
+    // Re-committing an already-applied buffer on a sync subsurface must not double-release.
+    let child2 = comp.create_surface(&a.qh, ());
+    let sub2 = subcomp.get_subsurface(&child2, &parent, &a.qh, ());
+    child2.attach(Some(&b6), 0, 0);
+    child2.commit();
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    child2.attach(Some(&b6), 0, 0);
+    child2.commit();
+    sub2.destroy();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3, 4, 5]);
+    child2.destroy();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3, 4, 5, 6]);
+
+    // Destroying only wl_subsurface must discard and release cached buffers once,
+    // even if the live child is later re-attached, committed, and destroyed.
+    let child3 = comp.create_surface(&a.qh, ());
+    let sub3 = subcomp.get_subsurface(&child3, &parent, &a.qh, ());
+    for b in [&b7, &b8] {
+        child3.attach(Some(b), 0, 0);
+        child3.commit();
+    }
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3, 4, 5, 6]);
+    sub3.destroy();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let sub3_re = subcomp.get_subsurface(&child3, &parent, &a.qh, ());
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3, 4, 5, 6, 7, 8]);
+    sub3_re.destroy();
+    child3.destroy();
+    parent.destroy();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    for b in [b1, b2, b3, b4, b5, b6, b7, b8] {
+        b.destroy();
+    }
+    pool.destroy();
+    a.sync(&mut display, &mut state)?;
+    Ok(())
+}
+
+#[test]
+fn sync_subsurface_keeps_destroyed_committed_buffer() -> Result<(), Box<dyn Error>> {
+    let (mut display, mut state) = setup();
+    let mut a = Harness::connect(&mut display, &mut state)?;
+    let comp = a.probe.compositor.as_ref().unwrap().clone();
+    let subcomp = a.probe.subcompositor.as_ref().unwrap().clone();
+    let parent = comp.create_surface(&a.qh, ());
+    let child = comp.create_surface(&a.qh, ());
+    let sub = subcomp.get_subsurface(&child, &parent, &a.qh, ());
+
+    let pool1 = a.pool_with(&0xff123456_u32.to_ne_bytes());
+    let b1 = pool1.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &a.qh, 1);
+    child.attach(Some(&b1), 0, 0);
+    child.commit();
+    a.sync(&mut display, &mut state)?;
+    let b1_weak = a.object_weak::<ServerBuffer>(&display, &b1);
+
+    // Destroy the committed wl_buffer and its pool before the parent commits.
+    b1.destroy();
+    pool1.destroy();
+    a.sync(&mut display, &mut state)?;
+    let pool2 = a.pool_with(&0xff654321_u32.to_ne_bytes());
+    let b2 = pool2.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &a.qh, 2);
+
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), Some(0xff123456));
+    assert!(a.probe.released.is_empty());
+
+    // Explicit null attach still clears the surface and frees the destroyed buffer.
+    child.attach(None, 0, 0);
+    child.commit();
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), None);
+    assert_eq!(b1_weak.strong_count(), 0);
+    assert!(a.probe.released.is_empty());
+
+    // Role-only teardown drops a destroyed cached buffer without releasing or leaking.
+    let b3 = pool2.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &a.qh, 3);
+    child.attach(Some(&b3), 0, 0);
+    child.commit();
+    a.sync(&mut display, &mut state)?;
+    let b3_weak = a.object_weak::<ServerBuffer>(&display, &b3);
+    b3.destroy();
+    a.sync(&mut display, &mut state)?;
+    sub.destroy();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(b3_weak.strong_count(), 0);
+    assert!(a.probe.released.is_empty());
+
+    let sub_re = subcomp.get_subsurface(&child, &parent, &a.qh, ());
+    child.attach(Some(&b2), 0, 0);
+    child.commit();
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), Some(0xff654321));
+    sub_re.destroy();
+    child.destroy();
+    parent.destroy();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.released, [2]);
+    b2.destroy();
+    pool2.destroy();
+    a.sync(&mut display, &mut state)?;
+    Ok(())
+}
+
+#[test]
+fn sync_subsurface_defers_uncommitted_attach_across_parent_commit() -> Result<(), Box<dyn Error>> {
+    let (mut display, mut state) = setup();
+    let mut a = Harness::connect(&mut display, &mut state)?;
+    let comp = a.probe.compositor.as_ref().unwrap().clone();
+    let subcomp = a.probe.subcompositor.as_ref().unwrap().clone();
+    let parent = comp.create_surface(&a.qh, ());
+    let child = comp.create_surface(&a.qh, ());
+    let sub = subcomp.get_subsurface(&child, &parent, &a.qh, ());
+
+    let mut pixels = Vec::new();
+    pixels.extend_from_slice(&0xff112233_u32.to_ne_bytes());
+    pixels.extend_from_slice(&0xffaabbcc_u32.to_ne_bytes());
+    let pool = a.pool_with(&pixels);
+    let ba = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &a.qh, 1);
+    let bb = pool.create_buffer(4, 1, 1, 4, wl_shm::Format::Argb8888, &a.qh, 2);
+
+    child.attach(Some(&ba), 0, 0);
+    child.commit();
+    child.attach(Some(&bb), 0, 0);
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), Some(0xff112233));
+    assert!(a.probe.released.is_empty());
+
+    // A second parent commit with no cached child commit still keeps B pending.
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), Some(0xff112233));
+    assert!(a.probe.released.is_empty());
+
+    child.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), Some(0xff112233));
+    assert!(a.probe.released.is_empty());
+
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), Some(0xffaabbcc));
+    assert_eq!(a.probe.released, [1]);
+
+    // An uncommitted null attach also waits for child and parent commits.
+    child.attach(None, 0, 0);
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), Some(0xffaabbcc));
+    assert_eq!(a.probe.released, [1]);
+
+    child.commit();
+    parent.commit();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.applied_pixel(&display, &child), None);
+    assert_eq!(a.probe.released, [1, 2]);
+
+    sub.destroy();
+    child.destroy();
+    parent.destroy();
+    ba.destroy();
+    bb.destroy();
+    pool.destroy();
+    a.sync(&mut display, &mut state)?;
+    Ok(())
+}
+
+#[test]
+fn empty_selection_and_unfocused_denial() -> Result<(), Box<dyn Error>> {
+    let (mut display, mut state) = setup();
+    let mut a = Harness::connect(&mut display, &mut state)?;
+    let ddm = a.probe.ddm.as_ref().unwrap();
+    let dd = ddm.get_data_device(a.probe.seat.as_ref().unwrap(), &a.qh, ());
+    let src = ddm.create_data_source(&a.qh, ());
+    src.offer("text/plain".into());
+    let surf = a
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&a.qh, ());
+    dd.set_selection(None, 0);
+    dd.set_selection(Some(&src), 0);
+    a.sync(&mut display, &mut state)?;
+    assert!(a.probe.selections.is_empty());
+
+    a.focus(&display, &mut state, &surf);
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.selections, [false]);
+    dd.set_selection(None, 1);
+    dd.start_drag(None, &surf, None, 1);
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.selections, [false, false]);
+    let dd_weak = a.object_weak::<ServerDataDevice>(&display, &dd);
+    dd.set_selection(Some(&src), 2);
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.selections, [false, false, true]);
+    dd.set_selection(None, 3);
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(a.probe.selections, [false, false, true, false]);
+    dd.release();
+    a.sync(&mut display, &mut state)?;
+    assert_eq!(dd_weak.strong_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn destroyed_and_faulting_clients_leave_peer_healthy() -> Result<(), Box<dyn Error>> {
+    let (mut display, mut state) = setup();
+    let mut healthy = Harness::connect(&mut display, &mut state)?;
+    let h_surf = healthy
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&healthy.qh, ());
+    let h_dd = healthy.probe.ddm.as_ref().unwrap().get_data_device(
+        healthy.probe.seat.as_ref().unwrap(),
+        &healthy.qh,
+        (),
+    );
+    healthy.sync(&mut display, &mut state)?;
+
+    // Focused client commits a buffer, queues more requests, and drops before dispatch.
+    let doomed = Harness::connect(&mut display, &mut state)?;
+    let doomed_peer = doomed.peer.clone();
+    let d_surf = doomed
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&doomed.qh, ());
+    let d_pool = doomed.pool(16);
+    let d_buf = d_pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &doomed.qh, 1);
+    let d_kb = doomed
+        .probe
+        .seat
+        .as_ref()
+        .unwrap()
+        .get_keyboard(&doomed.qh, ());
+    let d_dd = doomed.probe.ddm.as_ref().unwrap().get_data_device(
+        doomed.probe.seat.as_ref().unwrap(),
+        &doomed.qh,
+        (),
+    );
+    let d_src = doomed
+        .probe
+        .ddm
+        .as_ref()
+        .unwrap()
+        .create_data_source(&doomed.qh, ());
+    d_src.offer("text/plain".into());
+    d_surf.attach(Some(&d_buf), 0, 0);
+    d_surf.commit();
+    let mut doomed = doomed;
+    doomed.sync(&mut display, &mut state)?;
+    let doomed_dd = doomed.object_weak::<ServerDataDevice>(&display, &d_dd);
+    let doomed_src = doomed.object_weak::<ServerDataSource>(&display, &d_src);
+    let doomed_seat =
+        doomed.object_weak::<ServerSeat>(&display, doomed.probe.seat.as_ref().unwrap());
+    let weak_seat = state.seat.seat.downgrade();
+    doomed.focus(&display, &mut state, &d_surf);
+    doomed.sync(&mut display, &mut state)?;
+    d_dd.set_selection(Some(&d_src), 1);
+    d_surf.commit();
+    doomed.conn.display().sync(&doomed.qh, ());
+    doomed.queue.flush()?;
+    drop((d_buf, d_pool, d_surf, d_kb, d_dd, d_src, doomed));
+
+    // Abrupt disconnect must free data-device, source, and seat refs before any reconnect.
+    healthy.sync(&mut display, &mut state)?;
+    assert_eq!(doomed_peer.strong_count(), 0);
+    assert_eq!(doomed_dd.strong_count(), 0);
+    assert_eq!(doomed_src.strong_count(), 0);
+    assert_eq!(doomed_seat.strong_count(), 0);
+
+    // Truncated wire frame dropped before dispatch, using the production insert_peer helper.
+    let (raw_srv, mut raw_cli) = UnixStream::pair()?;
+    let _ = insert_peer(&mut display.handle(), raw_srv)?;
+    raw_cli.write_all(&[1, 0, 0, 0])?;
+    drop(raw_cli);
+
+    // Unadvertised format and zero-size pool resize must kill only the offending client.
+    let mut bad_fmt = Harness::connect(&mut display, &mut state)?;
+    let _ = bad_fmt
+        .pool(16)
+        .create_buffer(0, 2, 2, 4, wl_shm::Format::Rgb565, &bad_fmt.qh, 1);
+    assert!(matches!(
+        bad_fmt.sync(&mut display, &mut state),
+        Err(WaylandError::Protocol(_))
+    ));
+
+    let mut bad_resize = Harness::connect(&mut display, &mut state)?;
+    bad_resize.pool(16).resize(0);
+    assert!(matches!(
+        bad_resize.sync(&mut display, &mut state),
+        Err(WaylandError::Protocol(_))
+    ));
+
+    healthy.sync(&mut display, &mut state)?;
+    assert!(
+        state
+            .seat
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .current_focus()
+            .is_none()
+    );
+    assert_eq!(doomed_peer.strong_count(), 0);
+    healthy.focus(&display, &mut state, &h_surf);
+    healthy.sync(&mut display, &mut state)?;
+    assert_eq!(healthy.probe.selections, [false]);
+
+    let mut fresh = Harness::connect(&mut display, &mut state)?;
+    fresh.sync(&mut display, &mut state)?;
+    drop((
+        h_surf, h_dd, healthy, bad_fmt, bad_resize, fresh, state, display,
+    ));
+    assert!(weak_seat.upgrade().is_none());
+    Ok(())
+}

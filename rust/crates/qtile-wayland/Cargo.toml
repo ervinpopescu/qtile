@@ -14,3 +14,6 @@ qtile-core = { path = "../qtile-core" }
 smithay = { version = "=0.7.1", default-features = false, features = [
     "wayland_frontend", "desktop", "renderer_pixman", "backend_winit",
 ] }
+
+[dev-dependencies]
+wayland-client = "0.31"

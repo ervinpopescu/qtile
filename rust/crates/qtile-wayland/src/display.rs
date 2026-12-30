@@ -1,4 +1,5 @@
-//! Headless Wayland registry. No renderer or input devices are required.
+//! Headless Wayland display and core terminal globals. No physical input is required.
+use crate::{seat, shm};
 use calloop::{
     EventLoop, Interest, Mode, PostAction,
     generic::Generic,
@@ -6,10 +7,30 @@ use calloop::{
 };
 use qtile_core::OutputSize;
 use rustix::fs::{FlockOperation, flock};
-use smithay::reexports::wayland_server::{
-    Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
-    backend::ClientData,
-    protocol::wl_output::{self, WlOutput},
+use smithay::{
+    backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
+    reexports::wayland_server::{
+        Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
+        backend::{ClientData, ClientId},
+        delegate_dispatch, delegate_global_dispatch,
+        protocol::{
+            wl_callback::WlCallback,
+            wl_compositor::WlCompositor,
+            wl_output::{self, WlOutput},
+            wl_region::WlRegion,
+            wl_subcompositor::WlSubcompositor,
+            wl_subsurface::{self, WlSubsurface},
+            wl_surface::{self, WlSurface},
+        },
+    },
+    wayland::{
+        compositor::{
+            BufferAssignment, Cacheable, CompositorClientState, CompositorHandler, CompositorState,
+            RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceUserData, get_children,
+            is_sync_subsurface, with_states,
+        },
+        shm::ShmState,
+    },
 };
 use std::{
     env,
@@ -19,15 +40,319 @@ use std::{
     os::fd::{AsFd, BorrowedFd},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
-        net::{SocketAddr, UnixListener},
+        net::{SocketAddr, UnixListener, UnixStream},
     },
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
-struct State;
-struct Peer;
+pub(crate) struct State {
+    pub(crate) display: DisplayHandle,
+    compositor: CompositorState,
+    pub(crate) shm: ShmState,
+    pub(crate) seat: seat::SeatGlobals,
+}
+
+impl State {
+    fn new(
+        display: &DisplayHandle,
+        name: String,
+        size: OutputSize,
+    ) -> Result<Self, Box<dyn Error>> {
+        display.create_global::<Self, WlOutput, _>(4, Output { name, size });
+        Ok(Self {
+            display: display.clone(),
+            compositor: CompositorState::new::<Self>(display),
+            shm: shm::init(display)?,
+            seat: seat::SeatGlobals::new(display)?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Peer {
+    compositor: CompositorClientState,
+}
+
 impl ClientData for Peer {}
+
+#[derive(Default)]
+struct CommitSeq(u64);
+
+impl Cacheable for CommitSeq {
+    fn commit(&mut self, _: &DisplayHandle) -> Self {
+        Self(self.0)
+    }
+
+    fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
+        into.0 = into.0.max(self.0);
+    }
+}
+
+// Keep sync-subsurface buffer commits out of Smithay 0.7.1's private cache so
+// role or surface teardown can discard and release them without later replay.
+// Strong WlBuffer handles keep SHM backing data alive after wl_buffer.destroy.
+#[derive(Default)]
+struct SyncBuffers {
+    committed: Vec<(u64, BufferAssignment)>,
+    parked: Option<BufferAssignment>,
+}
+
+type CachedBuffers = Mutex<SyncBuffers>;
+
+fn stash_pending_buffer(surface: &WlSurface, force: bool) {
+    with_states(surface, |states| {
+        let Some(cache) = states.data_map.get::<CachedBuffers>() else {
+            return;
+        };
+        let Ok(mut cache) = cache.lock() else {
+            return;
+        };
+        if !force && cache.committed.is_empty() {
+            return;
+        }
+        let Some(assignment) = states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .pending()
+            .buffer
+            .take()
+        else {
+            return;
+        };
+        let seq = {
+            let mut guard = states.cached_state.get::<CommitSeq>();
+            let pending = guard.pending();
+            pending.0 = pending.0.saturating_add(1);
+            pending.0
+        };
+        cache.committed.push((seq, assignment));
+    });
+}
+
+// Smithay 0.7.1 commits each sync descendant's pending cache on parent commit.
+// shortcut: parks only pending buffer across parent commit, isolate remaining sync-child SurfaceAttributes in Phase 2 protocol parity.
+fn park_sync_children(surface: &WlSurface, parked: &mut Vec<WlSurface>) {
+    for child in get_children(surface) {
+        if !is_sync_subsurface(&child) {
+            continue;
+        }
+        let did_park = with_states(&child, |states| {
+            if let Some(cache) = states.data_map.get::<CachedBuffers>()
+                && let Ok(mut cache) = cache.lock()
+                && let Some(pending) = states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .pending()
+                    .buffer
+                    .take()
+            {
+                cache.parked = Some(pending);
+                true
+            } else {
+                false
+            }
+        });
+        if did_park {
+            parked.push(child.clone());
+        }
+        park_sync_children(&child, parked);
+    }
+}
+
+fn restore_parked(surface: &WlSurface) {
+    with_states(surface, |states| {
+        if let Some(cache) = states.data_map.get::<CachedBuffers>()
+            && let Ok(mut cache) = cache.lock()
+            && let Some(pending) = cache.parked.take()
+        {
+            states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .pending()
+                .buffer
+                .get_or_insert(pending);
+        }
+    });
+}
+
+fn drain_cached_buffers(surface: &WlSurface, apply: bool) {
+    restore_parked(surface);
+    let to_release = with_states(surface, |states| {
+        let Some(cache) = states.data_map.get::<CachedBuffers>() else {
+            return Vec::new();
+        };
+        let Ok(mut cache) = cache.lock() else {
+            return Vec::new();
+        };
+        if cache.committed.is_empty() {
+            return Vec::new();
+        }
+        let split = if apply {
+            let applied = states.cached_state.get::<CommitSeq>().current().0;
+            cache.committed.partition_point(|(seq, _)| *seq <= applied)
+        } else {
+            cache.committed.len()
+        };
+        if split == 0 {
+            return Vec::new();
+        }
+        let mut drained: Vec<_> = cache.committed.drain(..split).collect();
+        let mut held: Vec<_> = cache
+            .committed
+            .iter()
+            .filter_map(|(_, entry)| match entry {
+                BufferAssignment::NewBuffer(buf) => Some(buf.id()),
+                BufferAssignment::Removed => None,
+            })
+            .collect();
+        drop(cache);
+
+        let mut candidates = Vec::new();
+        {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            if apply
+                && let Some((_, last)) = drained.pop()
+                && let Some(BufferAssignment::NewBuffer(prev)) =
+                    attrs.current().buffer.replace(last)
+            {
+                candidates.push(prev);
+            }
+            if let Some(BufferAssignment::NewBuffer(buf)) = attrs.current().buffer.as_ref() {
+                held.push(buf.id());
+            }
+            if let Some(BufferAssignment::NewBuffer(buf)) = attrs.pending().buffer.as_ref() {
+                held.push(buf.id());
+            }
+        }
+        if let Some(renderer) = states.data_map.get::<RendererSurfaceStateUserData>()
+            && let Ok(renderer) = renderer.lock()
+            && let Some(buf) = renderer.buffer()
+        {
+            held.push(buf.id());
+        }
+        candidates.extend(drained.into_iter().filter_map(|(_, entry)| match entry {
+            BufferAssignment::NewBuffer(buf) => Some(buf),
+            BufferAssignment::Removed => None,
+        }));
+        candidates
+            .into_iter()
+            .filter(|buf| {
+                let id = buf.id();
+                !held.contains(&id) && {
+                    held.push(id);
+                    true
+                }
+            })
+            .collect()
+    });
+    for buf in to_release {
+        if buf.is_alive() {
+            buf.release();
+        }
+    }
+}
+
+impl CompositorHandler for State {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        static FALLBACK: OnceLock<CompositorClientState> = OnceLock::new();
+        match client.get_data::<Peer>() {
+            Some(peer) => &peer.compositor,
+            // Every client enters with Peer data; avoid panicking if a caller omits it.
+            None => FALLBACK.get_or_init(CompositorClientState::default),
+        }
+    }
+
+    fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
+        with_states(surface, |states| {
+            states
+                .data_map
+                .insert_if_missing_threadsafe(CachedBuffers::default);
+        });
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        drain_cached_buffers(surface, true);
+        on_commit_buffer_handler::<Self>(surface);
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        drain_cached_buffers(surface, false);
+    }
+}
+
+impl Dispatch<WlSurface, SurfaceUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlSurface,
+        request: wl_surface::Request,
+        data: &SurfaceUserData,
+        dh: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let mut parked = Vec::new();
+        if matches!(request, wl_surface::Request::Commit) {
+            let sync = is_sync_subsurface(resource);
+            // Keep a desync commit ordered after any still-cached sync entries.
+            stash_pending_buffer(resource, sync);
+            if !sync {
+                park_sync_children(resource, &mut parked);
+            }
+        }
+        <CompositorState as Dispatch<WlSurface, SurfaceUserData, Self>>::request(
+            state, client, resource, request, data, dh, init,
+        );
+        for child in &parked {
+            restore_parked(child);
+        }
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, resource: &WlSurface, data: &SurfaceUserData) {
+        <CompositorState as Dispatch<WlSurface, SurfaceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlSubsurface,
+        request: wl_subsurface::Request,
+        data: &SubsurfaceUserData,
+        dh: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        <CompositorState as Dispatch<WlSubsurface, SubsurfaceUserData, Self>>::request(
+            state, client, resource, request, data, dh, init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: ClientId,
+        resource: &WlSubsurface,
+        data: &SubsurfaceUserData,
+    ) {
+        <CompositorState as Dispatch<WlSubsurface, SubsurfaceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+        drain_cached_buffers(data.surface(), false);
+    }
+}
+
+delegate_global_dispatch!(State: [WlCompositor: ()] => CompositorState);
+delegate_global_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
+delegate_dispatch!(State: [WlCompositor: ()] => CompositorState);
+delegate_dispatch!(State: [WlRegion: RegionUserData] => CompositorState);
+delegate_dispatch!(State: [WlCallback: ()] => CompositorState);
+delegate_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
 
 struct Output {
     name: String,
@@ -194,6 +519,16 @@ fn listen() -> Result<BoundSocket, Box<dyn Error>> {
     Err("no free display socket".into())
 }
 
+fn insert_peer(display: &mut DisplayHandle, stream: UnixStream) -> io::Result<Client> {
+    display.insert_client(stream, Arc::new(Peer::default()))
+}
+
+fn step(display: &mut Display<State>, state: &mut State) -> io::Result<()> {
+    display.dispatch_clients(state)?;
+    seat::clear_dead_focus(state);
+    display.flush_clients()
+}
+
 /// Announce the bound socket to the launcher on its dedicated pipe.
 pub fn run(size: OutputSize, mut ready: impl Write) -> Result<(), Box<dyn Error>> {
     let signals = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?;
@@ -204,20 +539,14 @@ pub fn run(size: OutputSize, mut ready: impl Write) -> Result<(), Box<dyn Error>
     let mut clients = display.handle();
     let listener = listen()?;
     let name = listener.name.clone();
-    clients.create_global::<State, WlOutput, _>(
-        4,
-        Output {
-            name: name.clone(),
-            size,
-        },
-    );
+    let mut state = State::new(&clients, name.clone(), size)?;
     handle.insert_source(
         Generic::new(listener, Interest::READ, Mode::Level),
         move |_, socket, _| {
             loop {
                 match socket.listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = clients.insert_client(stream, Arc::new(Peer));
+                        let _ = insert_peer(&mut clients, stream);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -234,12 +563,13 @@ pub fn run(size: OutputSize, mut ready: impl Write) -> Result<(), Box<dyn Error>
     })?;
     writeln!(ready, "{name}")?;
     ready.flush()?;
-    let mut state = State;
     let mut stop = false;
     while !stop {
         events.dispatch(None, &mut stop)?;
-        display.dispatch_clients(&mut state)?;
-        display.flush_clients()?;
+        step(&mut display, &mut state)?;
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
