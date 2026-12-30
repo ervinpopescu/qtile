@@ -1,5 +1,6 @@
 //! XDG toplevel lifecycle, bounded configure serials and surface-to-ID ownership.
-use qtile_core::{Effect, WindowId};
+use crate::display::Peer;
+use qtile_core::{Effect, WindowId, layout::Placement};
 use smithay::{
     reexports::{
         wayland_protocols::xdg::shell::server::{
@@ -9,7 +10,10 @@ use smithay::{
         wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
     },
     utils::Serial,
-    wayland::shell::xdg::{ToplevelState, ToplevelSurface},
+    wayland::{
+        compositor,
+        shell::xdg::{ToplevelState, ToplevelSurface},
+    },
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -40,6 +44,14 @@ pub(crate) enum Ack {
     Unknown,
 }
 
+pub(crate) struct SceneWindow<'a> {
+    pub(crate) id: WindowId,
+    pub(crate) surface: &'a WlSurface,
+    pub(crate) placement: Placement,
+    pub(crate) origin: Option<(i32, i32)>,
+    pub(crate) focused: bool,
+}
+
 struct Entry {
     toplevel: ToplevelSurface,
     xdg_surface: XdgSurface,
@@ -48,15 +60,21 @@ struct Entry {
     pending: VecDeque<Serial>,
     deferred_force: bool,
     title: String,
-    #[cfg_attr(not(test), allow(dead_code))] // Read by S11 rendering.
-    visible: bool,
+    placement: Option<Placement>,
+    pending_geometry: bool,
+    origin: Option<(i32, i32)>,
 }
 
 impl Entry {
     fn is_alive(&self) -> bool {
+        let surface = self.toplevel.wl_surface();
         self.toplevel.alive()
-            && self.toplevel.wl_surface().is_alive()
+            && surface.is_alive()
             && self.xdg_surface.is_alive()
+            && !surface
+                .client()
+                .and_then(|c| c.get_data::<Peer>().map(Peer::is_dead))
+                .unwrap_or(false)
     }
 
     /// Send at most one configure while keeping both our queue and Smithay's bounded.
@@ -116,6 +134,38 @@ impl Windows {
         self.by_id.contains_key(&id)
     }
 
+    /// Yield visible, live mapped windows in front-to-back stacking order.
+    pub(crate) fn visible_top_down(&self) -> impl Iterator<Item = SceneWindow<'_>> {
+        self.order.iter().rev().filter_map(|&id| {
+            let entry = self.entries.get(self.by_id.get(&id)?)?;
+            let placement = entry.placement?;
+            entry.is_alive().then(|| SceneWindow {
+                id,
+                surface: entry.toplevel.wl_surface(),
+                placement,
+                origin: entry.origin,
+                focused: self.focused == Some(id),
+            })
+        })
+    }
+
+    pub(crate) fn has_visible(&self) -> bool {
+        self.visible_top_down().next().is_some()
+    }
+
+    pub(crate) fn is_visible_tree(&self, surface: &WlSurface) -> bool {
+        if !surface.is_alive() {
+            return false;
+        }
+        let mut root = surface.clone();
+        while let Some(parent) = compositor::get_parent(&root) {
+            root = parent;
+        }
+        self.entries
+            .get(&root.id())
+            .is_some_and(|entry| entry.is_alive() && entry.placement.is_some())
+    }
+
     pub(crate) fn check_ack(&mut self, xdg: &XdgSurface, serial: Serial) -> Ack {
         let key = self.by_xdg.get(&xdg.id());
         let Some(entry) = key.and_then(|k| self.entries.get_mut(k)) else {
@@ -149,9 +199,18 @@ impl Windows {
                 pending: VecDeque::new(),
                 deferred_force: false,
                 title,
-                visible: false,
+                placement: None,
+                pending_geometry: false,
+                origin: None,
             },
         );
+    }
+
+    pub(crate) fn mark_geometry(&mut self, xdg: &XdgSurface) {
+        let key = self.by_xdg.get(&xdg.id());
+        if let Some(entry) = key.and_then(|k| self.entries.get_mut(k)) {
+            entry.pending_geometry = true;
+        }
     }
 
     pub(crate) fn set_title(&mut self, surface: &WlSurface, title: String) {
@@ -188,6 +247,10 @@ impl Windows {
         if !entry.is_alive() {
             return Commit::None;
         }
+        let active = matches!(entry.phase, Phase::Configured | Phase::Mapped(_));
+        if has_buffer && active && mem::take(&mut entry.pending_geometry) {
+            entry.origin = crate::render::clamp_geometry_origin(surface);
+        }
         match (entry.phase, has_buffer) {
             (Phase::Initial | Phase::Configuring, true) => {
                 entry.xdg_surface.post_error(
@@ -211,7 +274,9 @@ impl Windows {
                 entry.stale = mem::take(&mut entry.pending);
                 entry.deferred_force = false;
                 entry.title.clear();
-                entry.visible = false;
+                entry.placement = None;
+                entry.pending_geometry = false;
+                entry.origin = None;
                 self.detach(id);
                 Commit::Unmap(id)
             }
@@ -258,13 +323,13 @@ impl Windows {
             match *effect {
                 Effect::Hide(id) => {
                     if let Some(entry) = self.entry_mut(id) {
-                        entry.visible = false;
+                        entry.placement = None;
                     }
                 }
                 Effect::Show(id, placement) | Effect::Place(id, placement) => {
                     let active = self.focused == Some(id);
                     if let Some(entry) = self.entry_mut(id) {
-                        entry.visible = true;
+                        entry.placement = Some(placement);
                         if entry.is_alive() {
                             let size = placement.size.dimensions().into();
                             entry.toplevel.with_pending_state(|state| {
@@ -343,7 +408,7 @@ impl Windows {
     }
 
     pub(crate) fn is_visible(&self, id: WindowId) -> Option<bool> {
-        Some(self.entries.get(self.by_id.get(&id)?)?.visible)
+        Some(self.entries.get(self.by_id.get(&id)?)?.placement.is_some())
     }
 
     pub(crate) fn order(&self) -> &[WindowId] {

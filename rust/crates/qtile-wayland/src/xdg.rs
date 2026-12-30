@@ -68,6 +68,9 @@ pub(crate) fn reap_dead(state: &mut State) {
 }
 
 pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
+    if !effects.is_empty() {
+        state.dirty = true;
+    }
     let Some(target) = state.windows.apply(effects) else {
         return;
     };
@@ -82,6 +85,7 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
 }
 
 fn retire(state: &mut State, id: WindowId) {
+    state.dirty = true;
     let effects = state.core.handle(Event::Remove(id));
     log_event(state, "remove", id);
     apply(state, &effects);
@@ -321,6 +325,7 @@ impl Dispatch<XdgSurface, XdgSurfaceUserData> for State {
             Request::SetWindowGeometry { width, height, .. } if width <= 0 || height <= 0 => {
                 return xdg.post_error(Error::InvalidSize, "window geometry must be positive");
             }
+            Request::SetWindowGeometry { .. } => state.windows.mark_geometry(xdg),
             Request::AckConfigure { serial } => {
                 match state.windows.check_ack(xdg, Serial::from(serial)) {
                     Ack::Forward => {}

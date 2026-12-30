@@ -1,5 +1,5 @@
 //! Headless Wayland display and core terminal globals. No physical input is required.
-use crate::{seat, shm, windows::Windows, xdg};
+use crate::{headless::Headless, seat, shm, windows::Windows, xdg};
 use calloop::{
     EventLoop, Interest, Mode, PostAction,
     generic::Generic,
@@ -11,7 +11,7 @@ use smithay::{
     backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
     reexports::wayland_server::{
         Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
-        backend::{ClientData, ClientId},
+        backend::{ClientData, ClientId, DisconnectReason},
         delegate_dispatch, delegate_global_dispatch,
         protocol::{
             wl_callback::WlCallback,
@@ -26,8 +26,8 @@ use smithay::{
     wayland::{
         compositor::{
             BufferAssignment, Cacheable, CompositorClientState, CompositorHandler, CompositorState,
-            RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceUserData, get_children,
-            is_sync_subsurface, with_states,
+            Damage, RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceUserData,
+            get_children, is_sync_subsurface, with_states,
         },
         shell::xdg::XdgShellState,
         shm::ShmState,
@@ -38,14 +38,20 @@ use std::{
     error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    mem,
     os::fd::{AsFd, BorrowedFd},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
         net::{SocketAddr, UnixListener, UnixStream},
     },
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+type DeadClients = Arc<Mutex<Vec<ClientId>>>;
 
 pub(crate) struct State {
     pub(crate) display: DisplayHandle,
@@ -55,11 +61,13 @@ pub(crate) struct State {
     pub(crate) xdg: XdgShellState,
     pub(crate) core: Core,
     pub(crate) windows: Windows,
+    pub(crate) dirty: bool,
+    dead_clients: DeadClients,
     pub(crate) log: Option<Box<dyn Write>>,
 }
 
 impl State {
-    fn new(
+    pub(crate) fn new(
         display: &DisplayHandle,
         name: String,
         size: OutputSize,
@@ -75,17 +83,42 @@ impl State {
             xdg: XdgShellState::new_with_capabilities::<Self>(display, []),
             core,
             windows: Windows::default(),
+            dirty: true,
+            dead_clients: Arc::default(),
             log,
         })
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Peer {
     compositor: CompositorClientState,
+    dead: AtomicBool,
+    dead_clients: DeadClients,
 }
 
-impl ClientData for Peer {}
+impl Peer {
+    fn new(dead_clients: &DeadClients) -> Self {
+        Self {
+            compositor: CompositorClientState::default(),
+            dead: AtomicBool::new(false),
+            dead_clients: Arc::clone(dead_clients),
+        }
+    }
+
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Relaxed)
+    }
+}
+
+impl ClientData for Peer {
+    fn disconnected(&self, id: ClientId, _: DisconnectReason) {
+        if !self.dead.swap(true, Ordering::Relaxed)
+            && let Ok(mut dead) = self.dead_clients.lock()
+        {
+            dead.push(id);
+        }
+    }
+}
 
 #[derive(Default)]
 struct CommitSeq(u64);
@@ -107,6 +140,8 @@ impl Cacheable for CommitSeq {
 struct SyncBuffers {
     committed: Vec<(u64, BufferAssignment)>,
     parked: Option<BufferAssignment>,
+    parked_damage: Vec<Damage>,
+    parked_frames: Vec<WlCallback>,
 }
 
 type CachedBuffers = Mutex<SyncBuffers>;
@@ -142,7 +177,7 @@ fn stash_pending_buffer(surface: &WlSurface, force: bool) {
 }
 
 // Smithay 0.7.1 commits each sync descendant's pending cache on parent commit.
-// shortcut: parks only pending buffer across parent commit, isolate remaining sync-child SurfaceAttributes in Phase 2 protocol parity.
+// shortcut: parks only pending buffer, damage and frame callbacks across parent commit, isolate remaining sync-child SurfaceAttributes in Phase 2 protocol parity.
 fn park_sync_children(surface: &WlSurface, parked: &mut Vec<WlSurface>) {
     for child in get_children(surface) {
         if !is_sync_subsurface(&child) {
@@ -151,15 +186,14 @@ fn park_sync_children(surface: &WlSurface, parked: &mut Vec<WlSurface>) {
         let did_park = with_states(&child, |states| {
             if let Some(cache) = states.data_map.get::<CachedBuffers>()
                 && let Ok(mut cache) = cache.lock()
-                && let Some(pending) = states
-                    .cached_state
-                    .get::<SurfaceAttributes>()
-                    .pending()
-                    .buffer
-                    .take()
             {
-                cache.parked = Some(pending);
-                true
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                let p = attrs.pending();
+                cache.parked = p.buffer.take();
+                cache.parked_damage = mem::take(&mut p.damage);
+                cache.parked_frames = mem::take(&mut p.frame_callbacks);
+                let (d, f) = (&cache.parked_damage, &cache.parked_frames);
+                cache.parked.is_some() || !d.is_empty() || !f.is_empty()
             } else {
                 false
             }
@@ -175,14 +209,14 @@ fn restore_parked(surface: &WlSurface) {
     with_states(surface, |states| {
         if let Some(cache) = states.data_map.get::<CachedBuffers>()
             && let Ok(mut cache) = cache.lock()
-            && let Some(pending) = cache.parked.take()
         {
-            states
-                .cached_state
-                .get::<SurfaceAttributes>()
-                .pending()
-                .buffer
-                .get_or_insert(pending);
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            let p = attrs.pending();
+            let buf = cache.parked.take();
+            p.buffer = p.buffer.take().or(buf);
+            let frames = mem::take(&mut cache.parked_frames);
+            p.damage.splice(0..0, mem::take(&mut cache.parked_damage));
+            p.frame_callbacks.splice(0..0, frames);
         }
     });
 }
@@ -290,10 +324,16 @@ impl CompositorHandler for State {
         drain_cached_buffers(surface, true);
         on_commit_buffer_handler::<Self>(surface);
         xdg::commit(self, surface);
+        if !is_sync_subsurface(surface) && self.windows.is_visible_tree(surface) {
+            self.dirty = true;
+        }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
         drain_cached_buffers(surface, false);
+        if self.windows.has_visible() {
+            self.dirty = true;
+        }
     }
 }
 
@@ -352,10 +392,12 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
         resource: &WlSubsurface,
         data: &SubsurfaceUserData,
     ) {
+        let was_visible = state.windows.is_visible_tree(data.surface());
         <CompositorState as Dispatch<WlSubsurface, SubsurfaceUserData, Self>>::destroyed(
             state, client, resource, data,
         );
         drain_cached_buffers(data.surface(), false);
+        state.dirty |= was_visible;
     }
 }
 
@@ -531,38 +573,66 @@ fn listen() -> Result<BoundSocket, Box<dyn Error>> {
     Err("no free display socket".into())
 }
 
-fn insert_peer(display: &mut DisplayHandle, stream: UnixStream) -> io::Result<Client> {
-    display.insert_client(stream, Arc::new(Peer::default()))
+fn insert_peer(dh: &mut DisplayHandle, s: UnixStream, dead: &DeadClients) -> io::Result<Client> {
+    dh.insert_client(s, Arc::new(Peer::new(dead)))
+}
+
+fn drain_dead_clients(display: &mut Display<State>, state: &mut State) -> bool {
+    let mut drained = false;
+    loop {
+        let ids = match state.dead_clients.lock() {
+            Ok(mut dead) if !dead.is_empty() => mem::take(&mut *dead),
+            _ => return drained,
+        };
+        drained = true;
+        for id in ids {
+            let _ = display.backend().dispatch_single_client(state, id);
+        }
+    }
 }
 
 pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Result<()> {
     display.dispatch_clients(state)?;
-    xdg::reap_dead(state);
-    seat::clear_dead_focus(state);
-    display.flush_clients()
+    drain_dead_clients(display, state);
+    loop {
+        xdg::reap_dead(state);
+        seat::clear_dead_focus(state);
+        display.flush_clients()?;
+        if !drain_dead_clients(display, state) {
+            return Ok(());
+        }
+    }
+}
+
+#[derive(Default)]
+struct LoopFlags {
+    stop: bool,
+    tick: bool,
 }
 
 /// Announce the bound socket to the launcher on its dedicated pipe.
 pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Box<dyn Error>> {
     let signals = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?;
-    let mut events = EventLoop::<bool>::try_new()?;
+    let mut events = EventLoop::<LoopFlags>::try_new()?;
     let handle = events.handle();
-    handle.insert_source(signals, |_, _, stop| *stop = true)?;
+    handle.insert_source(signals, |_, _, flags| flags.stop = true)?;
     let mut display = Display::<State>::new()?;
     let mut clients = display.handle();
     let listener = listen()?;
     let name = listener.name.clone();
-    // shortcut: emit map/remove IDs on stderr under WAYLAND_DEBUG=server|1, replace with IPC in S13/S18.
+    // shortcut: emit map/remove IDs and frame samples on stderr under WAYLAND_DEBUG=server|1, replace with IPC in S13/S18.
     let log = matches!(env::var_os("WAYLAND_DEBUG"), Some(v) if v == "1" || v == "server")
         .then(|| Box::new(io::stderr()) as Box<dyn Write>);
     let mut state = State::new(&clients, name.clone(), size, core, log)?;
+    let dead_clients = Arc::clone(&state.dead_clients);
+    let mut backend = Headless::new(size)?;
     handle.insert_source(
         Generic::new(listener, Interest::READ, Mode::Level),
         move |_, socket, _| {
             loop {
                 match socket.listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = insert_peer(&mut clients, stream);
+                        let _ = insert_peer(&mut clients, stream, &dead_clients);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -577,12 +647,20 @@ pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Bo
     handle.insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, _, _| {
         Ok(PostAction::Continue)
     })?;
+    // Clear and sample the initial frame before readiness so it precedes any client map.
+    backend.present(&mut state)?;
     writeln!(ready, "{name}")?;
     ready.flush()?;
-    let mut stop = false;
-    while !stop {
-        events.dispatch(None, &mut stop)?;
+    let mut flags = LoopFlags::default();
+    while !flags.stop {
+        backend.schedule(&handle, state.dirty, |flags| flags.tick = true)?;
+        events.dispatch(None, &mut flags)?;
         step(&mut display, &mut state)?;
+        if !flags.stop && mem::take(&mut flags.tick) {
+            backend.on_tick(&mut state)?;
+            // Flush frame callbacks and reap any client killed by a bad SHM map during render.
+            step(&mut display, &mut state)?;
+        }
     }
     Ok(())
 }

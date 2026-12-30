@@ -37,7 +37,7 @@ use std::{
         fd::AsFd,
         unix::{fs::FileExt, net::UnixStream},
     },
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
@@ -50,12 +50,31 @@ use wayland_client::{
     },
 };
 
+#[derive(Clone, Default)]
+pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Probe {
     globals: HashMap<String, u32>,
     pub(crate) compositor: Option<wl_compositor::WlCompositor>,
-    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
-    shm: Option<wl_shm::WlShm>,
+    pub(crate) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    pub(crate) shm: Option<wl_shm::WlShm>,
     pub(crate) seat: Option<wl_seat::WlSeat>,
     pub(crate) ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub(crate) wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -64,7 +83,8 @@ pub(crate) struct Probe {
     caps: Option<wl_seat::Capability>,
     keymap: Option<(wl_keyboard::KeymapFormat, u32, bool)>,
     repeat: Option<(i32, i32)>,
-    released: Vec<u32>,
+    pub(crate) released: Vec<u32>,
+    pub(crate) frames: Vec<u32>,
     pub(crate) selections: Vec<bool>,
     pub(crate) serials: Vec<u32>,
     pub(crate) trace: Vec<String>,
@@ -160,6 +180,11 @@ on_event!(wl_callback::WlCallback, (), |s, ev, _d| {
         s.syncs += 1;
     }
 });
+on_event!(wl_callback::WlCallback, u32, |s, ev, id| {
+    if matches!(ev, wl_callback::Event::Done { .. }) {
+        s.frames.push(*id);
+    }
+});
 on_event!(wl_data_device::WlDataDevice, (), |s, ev, _d| {
     if let wl_data_device::Event::Selection { id } = ev {
         s.selections.push(id.is_some());
@@ -211,7 +236,7 @@ pub(crate) struct Harness {
     client: Client,
     pub(crate) peer: Weak<Peer>,
     conn: Connection,
-    queue: EventQueue<Probe>,
+    pub(crate) queue: EventQueue<Probe>,
     pub(crate) qh: QueueHandle<Probe>,
     pub(crate) probe: Probe,
 }
@@ -222,7 +247,7 @@ impl Harness {
         state: &mut State,
     ) -> Result<Self, Box<dyn Error>> {
         let (server_fd, client_fd) = UnixStream::pair()?;
-        let peer = Arc::new(Peer::default());
+        let peer = Arc::new(Peer::new(&state.dead_clients));
         let weak = Arc::downgrade(&peer);
         let client = display.handle().insert_client(server_fd, peer)?;
         let conn = Connection::from_socket(client_fd)?;
@@ -274,7 +299,7 @@ impl Harness {
         self.pool_with(&vec![0; usize::try_from(size).unwrap()])
     }
 
-    fn pool_with(&self, bytes: &[u8]) -> wl_shm_pool::WlShmPool {
+    pub(crate) fn pool_with(&self, bytes: &[u8]) -> wl_shm_pool::WlShmPool {
         let file = File::from(memfd_create(c"qtile-test-shm", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(u64::try_from(bytes.len()).unwrap()).unwrap();
         file.write_all_at(bytes, 0).unwrap();
@@ -747,7 +772,7 @@ fn destroyed_and_faulting_clients_leave_peer_healthy() -> Result<(), Box<dyn Err
 
     // Truncated wire frame dropped before dispatch, using the production insert_peer helper.
     let (raw_srv, mut raw_cli) = UnixStream::pair()?;
-    let _ = insert_peer(&mut display.handle(), raw_srv)?;
+    let _ = insert_peer(&mut display.handle(), raw_srv, &state.dead_clients)?;
     raw_cli.write_all(&[1, 0, 0, 0])?;
     drop(raw_cli);
 
@@ -767,6 +792,17 @@ fn destroyed_and_faulting_clients_leave_peer_healthy() -> Result<(), Box<dyn Err
         bad_resize.sync(&mut display, &mut state),
         Err(WaylandError::Protocol(_))
     ));
+
+    for (offset, stride) in [(1, 4), (0, 5)] {
+        let mut bad = Harness::connect(&mut display, &mut state)?;
+        let _ =
+            bad.pool(16)
+                .create_buffer(offset, 1, 1, stride, wl_shm::Format::Argb8888, &bad.qh, 1);
+        assert!(matches!(
+            bad.sync(&mut display, &mut state),
+            Err(WaylandError::Protocol(err)) if err.code == u32::from(wl_shm::Error::InvalidStride)
+        ));
+    }
 
     healthy.sync(&mut display, &mut state)?;
     assert!(

@@ -60,6 +60,12 @@ impl Dispatch<WlShmPool, ShmPoolUserData> for State {
             pool.post_error(wl_shm::Error::InvalidFd, "invalid wl_shm_pool size");
             return;
         }
+        // shortcut: require 4-byte alignment for 32-bit-only SHM buffers, copy or check per format when adding other formats.
+        if let wl_shm_pool::Request::CreateBuffer { offset, stride, .. } = request
+            && (offset % 4 != 0 || stride % 4 != 0)
+        {
+            return pool.post_error(wl_shm::Error::InvalidStride, "unaligned offset or stride");
+        }
         <ShmState as Dispatch<WlShmPool, ShmPoolUserData, Self>>::request(
             state, client, pool, request, data, dh, init,
         );
