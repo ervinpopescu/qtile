@@ -2,7 +2,9 @@
 
 use crate::{
     Reply, Request, Status,
+    envelope::{FramedMessage, decode_framed_message, encode_framed_reply},
     events::SubscribeRequest,
+    frame::{self, FrameRead, FrameReader, Framing},
     wire::{LIMIT, TOO_LARGE},
 };
 use rustix::{
@@ -246,10 +248,21 @@ pub enum PeerOutcome {
 }
 
 enum PeerState {
-    Reading(Vec<u8>),
-    PendingDecode(Vec<u8>),
-    Waiting,
-    Writing { buf: Vec<u8>, pos: usize },
+    Detecting,
+    ReadingLegacy(Vec<u8>),
+    ReadingFramed(FrameReader),
+    PendingDecode {
+        framing: Framing,
+        buf: Vec<u8>,
+    },
+    Waiting {
+        framing: Framing,
+    },
+    Writing {
+        buf: Vec<u8>,
+        pos: usize,
+        keep_open: bool,
+    },
 }
 
 struct Peer {
@@ -292,6 +305,13 @@ fn encode_reply(reply: &Reply) -> Vec<u8> {
     }
 }
 
+fn encode_reply_for(framing: Framing, reply: &Reply) -> Vec<u8> {
+    match framing {
+        Framing::Legacy => encode_reply(reply),
+        Framing::Framed => encode_framed_reply(reply),
+    }
+}
+
 fn decode_and_handle(
     bytes: &[u8],
     handle: &mut impl FnMut(Request) -> RequestAction,
@@ -302,6 +322,28 @@ fn decode_and_handle(
             Err(_) => RequestAction::Reply(error_reply("invalid JSON IPC request")),
             Ok(request) => handle(request),
         },
+    }
+}
+
+fn decode_and_handle_framed(
+    bytes: &[u8],
+    subscriber_room: bool,
+    handle: &mut impl FnMut(Request) -> RequestAction,
+) -> RequestAction {
+    match decode_framed_message(bytes) {
+        Ok(FramedMessage::Command(req)) => handle(req),
+        Ok(FramedMessage::EventsSubscribe(events)) if subscriber_room => {
+            RequestAction::Subscribe(SubscribeRequest::framed(events))
+        }
+        Ok(FramedMessage::EventsSubscribe(_)) => RequestAction::Reply(Reply(
+            Status::CommandError,
+            Value::String("subscriber limit reached".into()),
+        )),
+        Ok(FramedMessage::EventsUnsubscribe(_)) => RequestAction::Reply(Reply(
+            Status::CommandError,
+            Value::String("not subscribed to events".into()),
+        )),
+        Err(reply) => RequestAction::Reply(reply),
     }
 }
 
@@ -405,8 +447,13 @@ impl IpcServer {
 
     pub fn peer_interest(&self, id: PeerId) -> PeerInterest {
         match self.peers.get(&id).map(|p| &p.state) {
-            Some(PeerState::Reading(_) | PeerState::PendingDecode(_)) => PeerInterest::Read,
-            Some(PeerState::Waiting) => PeerInterest::Wait,
+            Some(
+                PeerState::Detecting
+                | PeerState::ReadingLegacy(_)
+                | PeerState::ReadingFramed(_)
+                | PeerState::PendingDecode { .. },
+            ) => PeerInterest::Read,
+            Some(PeerState::Waiting { .. }) => PeerInterest::Wait,
             Some(PeerState::Writing { .. }) => PeerInterest::Write,
             None => PeerInterest::Closed,
         }
@@ -416,7 +463,7 @@ impl IpcServer {
     pub fn is_pending_decode(&self, id: PeerId) -> bool {
         matches!(
             self.peers.get(&id).map(|p| &p.state),
-            Some(PeerState::PendingDecode(_))
+            Some(PeerState::PendingDecode { .. })
         )
     }
 
@@ -461,7 +508,7 @@ impl IpcServer {
                         id,
                         Peer {
                             stream,
-                            state: PeerState::Reading(Vec::new()),
+                            state: PeerState::Detecting,
                             last_activity: now,
                         },
                     );
@@ -526,7 +573,7 @@ impl IpcServer {
     }
 
     /// Like [`Self::service_peer_budgeted`], allowing deferred replies and
-    /// `subscribe` stream handoff on EOF.
+    /// `subscribe` stream handoff on EOF or framed `events_subscribe`.
     pub fn service_peer_budgeted_with(
         &mut self,
         id: PeerId,
@@ -534,12 +581,63 @@ impl IpcServer {
         budget: &mut usize,
         handle: &mut impl FnMut(Request) -> RequestAction,
     ) -> PeerOutcome {
+        self.service_peer_budgeted_with_capacity(id, now, budget, true, handle)
+    }
+
+    /// Like [`Self::service_peer_budgeted_with`], checking subscriber capacity before handoff.
+    pub fn service_peer_budgeted_with_capacity(
+        &mut self,
+        id: PeerId,
+        now: Instant,
+        budget: &mut usize,
+        subscriber_room: bool,
+        handle: &mut impl FnMut(Request) -> RequestAction,
+    ) -> PeerOutcome {
         let Some(peer) = self.peers.get_mut(&id) else {
             return PeerOutcome::Interest(PeerInterest::Closed);
         };
         let mut close_peer = false;
 
-        if let PeerState::Reading(buf) = &mut peer.state {
+        if matches!(peer.state, PeerState::Detecting) && *budget > 0 {
+            let mut first = [0u8; 1];
+            loop {
+                match net::recv(&peer.stream, &mut first, RecvFlags::DONTWAIT) {
+                    Ok((_, 0)) => {
+                        close_peer = true;
+                        break;
+                    }
+                    Ok((_, _)) => {
+                        let [byte] = first;
+                        peer.last_activity = now;
+                        *budget = budget.saturating_sub(1);
+                        peer.state = match frame::detect_framing(byte) {
+                            Some(Framing::Legacy) => PeerState::ReadingLegacy(vec![byte]),
+                            Some(Framing::Framed) => {
+                                PeerState::ReadingFramed(FrameReader::with_first_byte(byte))
+                            }
+                            None => PeerState::Writing {
+                                buf: encode_reply(&error_reply("invalid IPC frame prefix")),
+                                pos: 0,
+                                keep_open: false,
+                            },
+                        };
+                        break;
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(Errno::AGAIN) => return PeerOutcome::Interest(PeerInterest::Read),
+                    Err(_) => {
+                        close_peer = true;
+                        break;
+                    }
+                }
+            }
+            if close_peer {
+                self.peers.remove(&id);
+                return PeerOutcome::Interest(PeerInterest::Closed);
+            }
+        }
+
+        if let PeerState::ReadingLegacy(buf) = &mut peer.state {
             let mut chunk = [0u8; 8192];
             let mut transition = None;
             while *budget > 0 {
@@ -552,7 +650,10 @@ impl IpcServer {
                 match net::recv(&peer.stream, &mut *slot, RecvFlags::DONTWAIT) {
                     Ok((_, 0)) => {
                         peer.last_activity = now;
-                        transition = Some(PeerState::PendingDecode(mem::take(buf)));
+                        transition = Some(PeerState::PendingDecode {
+                            framing: Framing::Legacy,
+                            buf: mem::take(buf),
+                        });
                         break;
                     }
                     Ok((_, n)) => {
@@ -562,6 +663,7 @@ impl IpcServer {
                             transition = Some(PeerState::Writing {
                                 buf: encode_reply(&error_reply(TOO_LARGE)),
                                 pos: 0,
+                                keep_open: false,
                             });
                             break;
                         }
@@ -587,19 +689,57 @@ impl IpcServer {
             peer.state = next;
         }
 
-        if let PeerState::PendingDecode(buf) = &peer.state {
+        if let PeerState::ReadingFramed(reader) = &mut peer.state {
+            let before = *budget;
+            match reader.read_nonblocking(&peer.stream, budget) {
+                FrameRead::Pending => {
+                    if *budget < before {
+                        peer.last_activity = now;
+                    }
+                    return PeerOutcome::Interest(PeerInterest::Read);
+                }
+                FrameRead::Eof => {
+                    self.peers.remove(&id);
+                    return PeerOutcome::Interest(PeerInterest::Closed);
+                }
+                FrameRead::Error(err) => {
+                    peer.last_activity = now;
+                    peer.state = PeerState::Writing {
+                        buf: encode_framed_reply(&error_reply(&err.to_string())),
+                        pos: 0,
+                        keep_open: false,
+                    };
+                }
+                FrameRead::Complete(buf) => {
+                    peer.last_activity = now;
+                    peer.state = PeerState::PendingDecode {
+                        framing: Framing::Framed,
+                        buf,
+                    };
+                }
+            }
+        }
+
+        if let PeerState::PendingDecode { framing, buf } = &peer.state {
+            let framing = *framing;
             let cost = buf.len().max(1);
-            // Defer until budget covers the frame, or is a full tick so frames > budget progress.
-            if *budget < cost.min(self.config.max_io_bytes_per_tick) {
+            // Defer legacy EOF frames until budget covers them (or a full tick).
+            // Framed peers lack EOF so waiting in Reading would stall level-triggered epoll.
+            if framing == Framing::Legacy && *budget < cost.min(self.config.max_io_bytes_per_tick) {
                 return PeerOutcome::Interest(PeerInterest::Read);
             }
             *budget = budget.saturating_sub(cost);
             peer.last_activity = now;
-            match decode_and_handle(buf, handle) {
+            let action = match framing {
+                Framing::Legacy => decode_and_handle(buf, handle),
+                Framing::Framed => decode_and_handle_framed(buf, subscriber_room, handle),
+            };
+            match action {
                 RequestAction::Reply(reply) => {
                     peer.state = PeerState::Writing {
-                        buf: encode_reply(&reply),
+                        buf: encode_reply_for(framing, &reply),
                         pos: 0,
+                        keep_open: framing == Framing::Framed,
                     };
                 }
                 RequestAction::Subscribe(sub) => {
@@ -609,13 +749,13 @@ impl IpcServer {
                     };
                 }
                 RequestAction::Defer => {
-                    peer.state = PeerState::Waiting;
+                    peer.state = PeerState::Waiting { framing };
                     return PeerOutcome::Interest(PeerInterest::Wait);
                 }
             }
         }
 
-        if matches!(peer.state, PeerState::Waiting) {
+        if matches!(peer.state, PeerState::Waiting { .. }) {
             return PeerOutcome::Interest(PeerInterest::Wait);
         }
         PeerOutcome::Interest(self.flush_peer(id, now, budget))
@@ -626,12 +766,13 @@ impl IpcServer {
         let Some(peer) = self.peers.get_mut(&id) else {
             return PeerInterest::Closed;
         };
-        if !matches!(peer.state, PeerState::Waiting) {
+        let PeerState::Waiting { framing } = peer.state else {
             return self.peer_interest(id);
-        }
+        };
         peer.state = PeerState::Writing {
-            buf: encode_reply(reply),
+            buf: encode_reply_for(framing, reply),
             pos: 0,
+            keep_open: framing == Framing::Framed,
         };
         peer.last_activity = now;
         let mut budget = self.config.max_io_bytes_per_tick;
@@ -648,7 +789,14 @@ impl IpcServer {
             return PeerInterest::Closed;
         };
         let mut close_peer = false;
-        if let PeerState::Writing { buf, pos } = &mut peer.state {
+        let mut next_read = false;
+        if let PeerState::Writing {
+            buf,
+            pos,
+            keep_open,
+            ..
+        } = &mut peer.state
+        {
             let flags = SendFlags::DONTWAIT;
             #[cfg(target_os = "linux")]
             let flags = flags | SendFlags::NOSIGNAL;
@@ -677,12 +825,19 @@ impl IpcServer {
                 }
             }
             if !close_peer && *pos >= buf.len() {
-                let _ = peer.stream.shutdown(Shutdown::Write);
-                close_peer = true;
+                if *keep_open {
+                    next_read = true;
+                } else {
+                    let _ = peer.stream.shutdown(Shutdown::Write);
+                    close_peer = true;
+                }
             }
         }
 
-        if close_peer {
+        if next_read {
+            peer.state = PeerState::ReadingFramed(FrameReader::new());
+            PeerInterest::Read
+        } else if close_peer {
             self.peers.remove(&id);
             PeerInterest::Closed
         } else {

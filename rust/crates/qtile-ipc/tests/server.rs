@@ -352,13 +352,7 @@ fn invalid_frames_oversized_and_broken_pipe() -> io::Result<()> {
         "[".repeat(140),
         "]".repeat(140)
     );
-    let cases: [&[u8]; 5] = [
-        b"[",
-        b"\xff",
-        b"\0\0\0\x01N",
-        deep.as_bytes(),
-        oversized.as_slice(),
-    ];
+    let cases: [&[u8]; 4] = [b"[", b"\xff", deep.as_bytes(), oversized.as_slice()];
     for payload in cases {
         let mut client = connect(&path)?;
         let ids = server.accept_pending(now)?;
@@ -391,6 +385,21 @@ fn invalid_frames_oversized_and_broken_pipe() -> io::Result<()> {
         assert_eq!(status, Status::Exception);
         assert!(value.is_string());
     }
+
+    // 0x00 prefix selects #6080 framing, so invalid JSON inside a 1-byte frame gets a framed error.
+    let mut framed_bad = connect(&path)?;
+    framed_bad.write_all(b"\0\0\0\x01N")?;
+    framed_bad.shutdown(Shutdown::Write)?;
+    let id = *server
+        .accept_pending(now)?
+        .first()
+        .ok_or_else(|| io::Error::other("missing framed peer"))?;
+    drain_peer(&mut server, id, now, &mut echo);
+    let raw = qtile_ipc::frame::read_frame(&framed_bad, Some(Instant::now() + WAIT))?
+        .ok_or_else(|| io::Error::other("missing framed error reply"))?;
+    let env = qtile_ipc::envelope::RawEnvelope::decode_frame(&raw).map_err(io::Error::other)?;
+    assert_eq!(env.message_type, "reply");
+    assert_eq!(env.content.get("status"), Some(&json!(2)));
 
     let mut big_reply_client = connect(&path)?;
     big_reply_client.write_all(REQ.as_bytes())?;
