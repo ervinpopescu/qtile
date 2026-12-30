@@ -7,6 +7,7 @@ pub mod display;
 mod headless;
 mod ipc;
 pub mod nested;
+pub mod reload;
 mod render;
 mod seat;
 mod shm;

@@ -70,10 +70,11 @@ fn root_queries_numeric_groups_and_command_metadata() -> Result {
         json!([{"index": 0, "group": "a", "x": 0, "y": 0, "width": 800, "height": 600}])
     );
     let cmds = call(&mut core, &Target::Root, "commands", &[])?;
-    assert!(
-        cmds.as_array()
-            .is_some_and(|l| l.contains(&json!("status")) && !l.contains(&json!("eval")))
-    );
+    assert!(cmds.as_array().is_some_and(|l| {
+        l.contains(&json!("status"))
+            && l.contains(&json!("reload_config"))
+            && !l.contains(&json!("eval"))
+    }));
     for s in registry() {
         assert!(s.name != "eval" && matches!(s.layout, None | Some("Max" | "Columns")));
     }
@@ -271,6 +272,10 @@ fn dispatches_group_layout_window_screen_and_chains() -> Result {
 fn rejects_restart_eval_bad_args_missing_focus_and_invalid_chains() -> Result {
     let mut core = setup()?;
     let before = call(&mut core, &Target::Root, "get_groups", &[])?;
+    let reload = core.dispatch(&Target::Root, "reload_config", &[], &Map::new(), false)?;
+    assert_eq!(reload.value, Value::Null);
+    assert_eq!(reload.effects, [Effect::ReloadConfig]);
+    assert_eq!(call(&mut core, &Target::Root, "get_groups", &[])?, before);
     let restart = core
         .dispatch(&Target::Root, "restart", &[], &Map::new(), false)
         .err()
@@ -345,6 +350,20 @@ fn rejects_restart_eval_bad_args_missing_focus_and_invalid_chains() -> Result {
             Map::from_iter([("bogus".into(), json!(true))]),
             true,
         ),
+        (
+            Target::Root,
+            "reload_config",
+            vec![json!("x")],
+            Map::new(),
+            false,
+        ),
+        (
+            Target::Root,
+            "reload_config",
+            vec![],
+            Map::from_iter([("force".into(), json!(true))]),
+            false,
+        ),
     ] {
         let err = core
             .dispatch(&target, cmd, &args, &kwargs, lifted)
@@ -396,6 +415,8 @@ fn rejects_restart_eval_bad_args_missing_focus_and_invalid_chains() -> Result {
     assert!(validate_command_call(ObjectKind::Layout, "up", &[], Some(&["max"])).is_ok());
     assert!(validate_command_call(ObjectKind::Layout, "left", &[], Some(&["max"])).is_err());
     assert!(validate_command_call(ObjectKind::Layout, "left", &[], Some(&["columns"])).is_ok());
+    assert!(validate_command_call(ObjectKind::Root, "reload_config", &[], None).is_ok());
+    assert!(validate_command_call(ObjectKind::Root, "reload_config", &[json!(1)], None).is_err());
     assert!(validate_command_call(ObjectKind::Root, "eval", &[json!("1+1")], None).is_err());
     assert!(validate_command_call(ObjectKind::Window, "togroup", &[json!(1)], None).is_err());
     Ok(())

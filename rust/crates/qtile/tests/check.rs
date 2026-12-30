@@ -28,7 +28,7 @@ fn check_offline() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&xdg_dir)?;
     fs::write(
         xdg_dir.join("config.toml"),
-        "[[group]]\nname = 'a'\n[[layout]]\ntype = 'max'\n",
+        "[[screen]]\nwidth = 800\nheight = 600\n[[group]]\nname = 'a'\n[[layout]]\ntype = 'max'\n",
     )?;
     let default_out = Command::new(env!("CARGO_BIN_EXE_qtile-rs"))
         .env_remove("DISPLAY")
@@ -81,6 +81,42 @@ fn check_offline() -> Result<(), Box<dyn std::error::Error>> {
             && typo_err.contains("Returrn"),
         "{typo_err}"
     );
+    let session_cfg = dir.path().join("session.toml");
+    let session_path = session_cfg.to_str().ok_or("invalid test path")?;
+    for body in [
+        "group=[{name='a'}]\nlayout=[{type='max'}]\n",
+        "screen=[{width=800,height=600},{width=800,height=600}]\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n",
+    ] {
+        fs::write(&session_cfg, body)?;
+        let err = check(session_path, 2)?;
+        assert!(err.contains("expected one configured screen"), "{err}");
+    }
+    let groups: String = (0..257).map(|i| format!("{{name='g{i}'}},")).collect();
+    let layouts = "{type='max'},".repeat(256);
+    fs::write(
+        &session_cfg,
+        format!("screen=[{{width=800,height=600}}]\ngroup=[{groups}]\nlayout=[{layouts}]\n"),
+    )?;
+    assert!(check(session_path, 2)?.contains("layout instances exceed"));
+    fs::write(
+        &inc_main,
+        "include=['keys.toml']\nscreen=[{width=800,height=600}]\ngroup=[{name='a'}]\nlayout=[{type='max'}]\n",
+    )?;
+    for (body, needle) in [
+        (
+            "[[key]]\nbind='mod4+NotARealKey'\nrun=[{cmd='root.next_layout'}]\n",
+            "keys.toml: line 2: unknown key name `NotARealKey`",
+        ),
+        (
+            "[[key]]\nbind='mod4+Page_Up'\nrun=[{cmd='root.next_layout'}]\n\
+            [[key]]\nbind='mod4+Prior'\nrun=[{cmd='root.prev_layout'}]\n",
+            "keys.toml: line 5: duplicate key binding `mod4+Prior`",
+        ),
+    ] {
+        fs::write(&inc_keys, body)?;
+        let err = check(inc_path, 2)?;
+        assert!(err.contains(needle) && !err.contains("main.toml"), "{err}");
+    }
     let file = dir.path().join("pilot.toml");
     let path = file.to_str().ok_or("invalid test path")?;
     check(path, 2)?;

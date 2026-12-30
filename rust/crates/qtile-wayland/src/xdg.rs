@@ -72,9 +72,10 @@ pub(crate) fn reap_dead(state: &mut State) {
 }
 
 pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
-    if !effects.is_empty() {
-        state.dirty = true;
+    if effects.iter().all(|e| matches!(e, Effect::ReloadConfig)) {
+        return;
     }
+    state.dirty = true;
     for effect in effects {
         if let Effect::Focus(target) = *effect {
             state.emit(EventKind::ClientFocus, target.map(|id| id.0), None, None);

@@ -7,8 +7,26 @@ mod subscribe;
 
 use std::{env, path::Path, process::ExitCode};
 
-fn config(path: &Path) -> Result<qtile_config::Config, String> {
-    qtile_config::parse_file(path)
+/// Validate a config file offline using the portable checks shared with `start` and `reload`.
+///
+/// `qtile_config::parse_file` checks the portable keysym subset and rejects
+/// duplicate aliases on all targets. Linux builds with the `wayland` feature
+/// also verify and canonicalize keysyms against `libxkbcommon` via
+/// `qtile_wayland::reload::validate_keys`; portable builds skip that pass so
+/// `qtile-config` stays free of Smithay and `libxkbcommon`.
+fn check_config(path: &Path) -> Result<(), String> {
+    let cfg = qtile_config::parse_file(path)?;
+    cfg.validate_session()
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    qtile_wayland::reload::validate_keys(&cfg.keys, Some(path))?;
+    #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+    for binding in &cfg.keys {
+        binding
+            .build()
+            .map_err(|err| binding.format_error(&err, Some(path)))?;
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -19,7 +37,7 @@ fn main() -> ExitCode {
                 env::var_os("XDG_CONFIG_HOME").as_deref(),
                 env::var_os("HOME").as_deref(),
             ) {
-                Some(path) => match config(&path) {
+                Some(path) => match check_config(&path) {
                     Ok(_) => return ExitCode::SUCCESS,
                     Err(error) => eprintln!("{error}"),
                 },
@@ -28,7 +46,7 @@ fn main() -> ExitCode {
         }
         [cmd, flag, file] if cmd == "check" && flag == "--config" => {
             let path = Path::new(file);
-            match config(path) {
+            match check_config(path) {
                 Ok(_) => return ExitCode::SUCCESS,
                 Err(error) => eprintln!("{error}"),
             }

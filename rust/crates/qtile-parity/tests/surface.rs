@@ -53,7 +53,7 @@ fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> 
         .get("items")
         .and_then(Value::as_object)
         .ok_or("missing defaults")?;
-    assert_eq!(defaults.len(), 48);
+    assert_eq!(defaults.len(), 49);
     for cmd in [
         "root.status",
         "root.windows",
@@ -61,6 +61,7 @@ fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> 
         "root.get_screens",
         "root.next_layout",
         "root.prev_layout",
+        "root.reload_config",
         "root.restart",
         "root.commands",
         "root.items",

@@ -632,3 +632,212 @@ fn parses_test_input_events_strictly() {
         assert!(parse_test_event(bad, 0).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn reload_keeps_last_good_state_and_swaps_atomically_on_retry() -> TestResult {
+    const KEY_R: u32 = 19;
+    let base = Modifiers::CONTROL | Modifiers::MOD1;
+    let keys = KeyMatcher::new([
+        (
+            KeyCombo::new(base, "r"),
+            vec![cmd(Target::Root, "reload_config", vec![], &[])],
+        ),
+        (
+            KeyCombo::new(base, "space"),
+            vec![cmd(Target::Root, "next_layout", vec![], &[])],
+        ),
+        (
+            KeyCombo::new(base, "h"),
+            vec![cmd(
+                Target::Layout {
+                    group: None,
+                    layout: None,
+                },
+                "left",
+                vec![],
+                &["columns"],
+            )],
+        ),
+    ]);
+    let (mut display, mut state) = slice_setup(keys)?;
+    assert_eq!(
+        state.request_reload(),
+        Err("reload unavailable: no config path".into())
+    );
+
+    let dir = crate::reload::tests::TempDir::new()?;
+    let cfg_path = dir.write("config.toml", b"")?;
+    let mut events = calloop::EventLoop::<bool>::try_new()?;
+    state.attach_reload(&events.handle(), cfg_path, |ready| *ready = true)?;
+
+    let mut c1 = Client::map(&mut display, &mut state, "one")?;
+    let mut c2 = Client::map(&mut display, &mut state, "two")?;
+    let mut t = 1;
+    let combo = |state: &mut State, key: u32, t: &mut u32| {
+        for (code, pressed) in [
+            (KEY_CTRL, true),
+            (KEY_ALT, true),
+            (key, true),
+            (key, false),
+            (KEY_ALT, false),
+            (KEY_CTRL, false),
+        ] {
+            send(state, code, pressed, *t);
+            *t += 1;
+        }
+    };
+    let wait_reload = |events: &mut calloop::EventLoop<'static, bool>,
+                       state: &mut State|
+     -> Result<Result<(), String>, Box<dyn Error>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut ready = false;
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("timed out waiting for reload")?;
+            events.dispatch(Some(left), &mut ready)?;
+            if ready && let Some(res) = state.poll_reload() {
+                return Ok(res);
+            }
+        }
+    };
+
+    combo(&mut state, KEY_SPACE, &mut t);
+    combo(&mut state, KEY_H, &mut t);
+    c1.h.sync(&mut display, &mut state)?;
+    c2.h.sync(&mut display, &mut state)?;
+    let ids = [WindowId(1), WindowId(2)];
+    assert_eq!(state.core.members(), ids);
+    assert_eq!(state.core.focus(), Some(WindowId(1)));
+    assert_eq!(state.core.layout_index(), 1);
+
+    let main_ab = b"include=['keys.toml']\nscreen=[{width=800,height=600}]\n\
+        group=[{name='a'},{name='b'}]\nlayout=[{type='max'},{type='columns'}]\n";
+    let main_b_only = b"include=['keys.toml']\nscreen=[{width=800,height=600}]\n\
+        group=[{name='b'}]\nlayout=[{type='max'},{type='columns'}]\n";
+    let new_a = "[[key]]\nbind='control+mod1+a'\nrun=[{cmd='root.next_layout'}]\n";
+    let cases: [(&[u8], String, &[&str]); 4] = [
+        (
+            main_ab,
+            format!("{new_a}[[key]]\nbind='$missing+x'\nrun=[{{cmd='root.prev_layout'}}]\n"),
+            &["keys.toml", "line 5", "$missing"],
+        ),
+        (
+            main_ab,
+            format!("{new_a}[[key]]\nbind='bogus+x'\nrun=[{{cmd='root.prev_layout'}}]\n"),
+            &["keys.toml", "line 5", "bogus"],
+        ),
+        (
+            main_ab,
+            format!(
+                "{new_a}[[key]]\nbind='control+mod1+NotARealKey'\nrun=[{{cmd='root.prev_layout'}}]\n"
+            ),
+            &["keys.toml", "line 5", "unknown key name", "NotARealKey"],
+        ),
+        (
+            main_b_only,
+            new_a.to_owned(),
+            &["config.toml", "cannot remove occupied group"],
+        ),
+    ];
+    for (main_body, keys_body, needles) in cases {
+        dir.write("keys.toml", keys_body.as_bytes())?;
+        dir.write("config.toml", main_body)?;
+        state.dirty = false;
+        state.events.clear();
+        let layout_before = state.core.layout_index();
+        combo(&mut state, KEY_R, &mut t);
+        assert!(!state.dirty && state.events.is_empty());
+        assert_eq!(
+            state.request_reload(),
+            Err("reload already in progress".into())
+        );
+        let err = wait_reload(&mut events, &mut state)?
+            .err()
+            .ok_or("expected reload error")?;
+        for needle in needles {
+            assert!(err.contains(needle), "missing {needle:?} in {err}");
+        }
+        assert!(!state.dirty && state.events.is_empty());
+        assert_eq!(state.core.members(), ids);
+        assert_eq!(state.core.focus(), Some(WindowId(1)));
+        assert_eq!(state.core.layout_index(), layout_before);
+
+        c1.h.sync(&mut display, &mut state)?;
+        c1.h.probe.keys.clear();
+        combo(&mut state, KEY_A, &mut t);
+        c1.h.sync(&mut display, &mut state)?;
+        assert_eq!(state.core.layout_index(), layout_before);
+        assert!(c1.h.probe.keys.contains(&(KEY_A, true)));
+        assert!(c1.h.probe.keys.contains(&(KEY_A, false)));
+
+        c1.h.probe.keys.clear();
+        combo(&mut state, KEY_SPACE, &mut t);
+        c1.h.sync(&mut display, &mut state)?;
+        assert_eq!(state.core.layout_index(), 1 - layout_before);
+        assert!(c1.h.probe.keys.iter().all(|&(k, _)| k != KEY_SPACE));
+    }
+
+    // Valid retry while holding Ctrl+Alt+r must not leak r's release even after unbinding r.
+    let valid_keys =
+        format!("{new_a}[[key]]\nbind='control+mod1+Page_Up'\nrun=[{{cmd='root.prev_layout'}}]\n");
+    dir.write("keys.toml", valid_keys.as_bytes())?;
+    dir.write(
+        "config.toml",
+        b"include=['keys.toml']\nscreen=[{width=800,height=600}]\n\
+        group=[{name='a',layout_index=0},{name='b'},{name='c'}]\n\
+        layout=[{type='max'},{type='columns'}]\n",
+    )?;
+    state.dirty = false;
+    state.events.clear();
+    c1.h.probe.keys.clear();
+    for code in [KEY_CTRL, KEY_ALT, KEY_R] {
+        send(&mut state, code, true, t);
+        t += 1;
+    }
+    wait_reload(&mut events, &mut state)??;
+    assert!(state.dirty);
+    let emitted: Vec<_> = state
+        .events
+        .iter()
+        .map(|e| (e.kind, e.window_id, e.group.as_deref(), e.layout.as_deref()))
+        .collect();
+    assert_eq!(
+        emitted,
+        [(EventKind::LayoutChange, None, Some("a"), Some("max"))]
+    );
+    for code in [KEY_R, KEY_ALT, KEY_CTRL] {
+        send(&mut state, code, false, t);
+        t += 1;
+    }
+    c1.h.sync(&mut display, &mut state)?;
+    assert!(c1.h.probe.keys.iter().all(|&(k, _)| k != KEY_R));
+    assert_eq!(state.core.members(), ids);
+    assert_eq!(state.core.focus(), Some(WindowId(1)));
+    assert_eq!(state.core.layout_index(), 0);
+    assert_eq!(state.windows.is_visible(WindowId(1)), Some(true));
+    assert_eq!(state.windows.is_visible(WindowId(2)), Some(false));
+    let names: Vec<_> = state.core.groups().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c"]);
+
+    c1.h.probe.keys.clear();
+    combo(&mut state, KEY_SPACE, &mut t);
+    c1.h.sync(&mut display, &mut state)?;
+    assert_eq!(state.core.layout_index(), 0);
+    assert!(c1.h.probe.keys.contains(&(KEY_SPACE, true)));
+
+    c1.h.probe.keys.clear();
+    combo(&mut state, KEY_A, &mut t);
+    c1.h.sync(&mut display, &mut state)?;
+    assert_eq!(state.core.layout_index(), 1);
+    assert!(c1.h.probe.keys.iter().all(|&(k, _)| k != KEY_A));
+    assert_eq!(state.windows.is_visible(WindowId(2)), Some(true));
+
+    // Evdev 104 (Page_Up) emits XKB keysym Prior and matches the canonicalized binding.
+    c1.h.probe.keys.clear();
+    combo(&mut state, 104, &mut t);
+    c1.h.sync(&mut display, &mut state)?;
+    assert_eq!(state.core.layout_index(), 0);
+    assert!(c1.h.probe.keys.iter().all(|&(k, _)| k != 104));
+    Ok(())
+}

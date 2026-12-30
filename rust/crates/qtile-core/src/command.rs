@@ -192,6 +192,7 @@ const COMMANDS: &[CommandSpec] = &[
     cmd(R, None, "get_screens", &[], Some("list[dict[str, Any]]")),
     cmd(R, None, "next_layout", OPT_GROUP, Some("None")),
     cmd(R, None, "prev_layout", OPT_GROUP, Some("None")),
+    cmd(R, None, "reload_config", &[], Some("None")),
     cmd(R, None, "restart", &[], Some("None")),
     cmd(R, None, "commands", &[], CMDS_RET),
     cmd(R, None, "items", ITEMS_ARGS, ITEMS_RET),
@@ -526,6 +527,7 @@ impl Core {
                 let g = self.resolve_group_id(bound.first().and_then(Value::as_str))?;
                 out(Value::Null, self.cycle_layout(g, name == "prev_layout"))
             }
+            (R, "reload_config") => out(Value::Null, vec![Effect::ReloadConfig]),
             (R, "restart") => Err(CommandError::command(
                 "Backend does not support restarting: wayland",
             )),

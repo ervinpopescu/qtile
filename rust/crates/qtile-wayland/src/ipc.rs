@@ -115,6 +115,7 @@ pub(crate) struct IpcRuntime<'l, D> {
     pending: Rc<RefCell<Pending>>,
     listener: RegistrationToken,
     peers: BTreeMap<PeerId, Watch<'l, D, PeerInterest>>,
+    reload_waiter: Option<PeerId>,
     subscribers: BTreeMap<SubscriberId, Watch<'l, D, bool>>,
     turn_budgets: BTreeMap<SubscriberId, usize>,
     timer: Option<(RegistrationToken, Instant)>,
@@ -179,6 +180,7 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             pending,
             listener,
             peers: BTreeMap::new(),
+            reload_waiter: None,
             subscribers: BTreeMap::new(),
             turn_budgets: BTreeMap::new(),
             timer: None,
@@ -205,7 +207,7 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
     #[cfg(test)]
     fn poll(
         &mut self,
-        on_request: impl FnMut(Request, &mut Vec<LiveEvent>) -> Reply,
+        on_request: impl FnMut(Request, &mut Vec<LiveEvent>) -> RequestAction,
     ) -> Result<(), Box<dyn Error>> {
         self.turn_budgets.clear();
         self.poll_turn(on_request)
@@ -214,7 +216,7 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
     /// Service IPC readiness within the current turn. Call outside dispatch callbacks.
     fn poll_turn(
         &mut self,
-        mut on_request: impl FnMut(Request, &mut Vec<LiveEvent>) -> Reply,
+        mut on_request: impl FnMut(Request, &mut Vec<LiveEvent>) -> RequestAction,
     ) -> Result<(), Box<dyn Error>> {
         let pending = mem::take(&mut *self.pending.borrow_mut());
         if !pending.accept
@@ -239,6 +241,12 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
         }
         // Unserviced peers stay registered in Mode::Level and wake the next dispatch.
         for id in order {
+            if self.server.peer_interest(id) == PeerInterest::Wait {
+                // Wait peers use Interest::EMPTY, so Linux epoll wakes only on HUP or ERR.
+                self.server.close_peer(id);
+                self.remove_peer(id);
+                continue;
+            }
             if budget == 0 || peers_left == 0 {
                 break;
             }
@@ -270,6 +278,27 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             }
         }
         self.sync_timer()?;
+        Ok(())
+    }
+
+    /// Deliver a finished background reload outcome to the waiting IPC peer, if any.
+    pub(crate) fn finish_reload(
+        &mut self,
+        outcome: Result<(), String>,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(id) = self.reload_waiter.take() else {
+            return Ok(());
+        };
+        let reply = match outcome {
+            Ok(()) => Reply(Status::Success, Value::Null),
+            Err(err) => Reply(Status::CommandError, Value::String(err)),
+        };
+        let next = self.server.complete_peer(id, &reply, Instant::now());
+        self.sync_peer(id, next)?;
+        // Leave timer cleanup to poll_turn() when the current timer just fired and dropped itself.
+        if !self.pending.borrow().sweep {
+            self.sync_timer()?;
+        }
         Ok(())
     }
 
@@ -310,7 +339,7 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
         id: PeerId,
         now: Instant,
         budget: &mut usize,
-        on_request: &mut impl FnMut(Request, &mut Vec<LiveEvent>) -> Reply,
+        on_request: &mut impl FnMut(Request, &mut Vec<LiveEvent>) -> RequestAction,
     ) -> Result<(), Box<dyn Error>> {
         let mut emitted = Vec::new();
         let has_room = self.hub.has_capacity();
@@ -324,11 +353,24 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
                         Value::String("subscriber limit reached".into()),
                     )),
                     Err(msg) => RequestAction::Reply(error_reply(CommandError::command(msg))),
-                    Ok(None) => RequestAction::Reply(on_request(req, &mut emitted)),
+                    Ok(None) => on_request(req, &mut emitted),
                 }
             });
         match outcome {
-            PeerOutcome::Interest(next) => self.sync_peer(id, next)?,
+            PeerOutcome::Interest(mut next) => {
+                if next == PeerInterest::Wait {
+                    if self.reload_waiter.is_some_and(|cur| cur != id) {
+                        let busy = Reply(
+                            Status::CommandError,
+                            Value::String("reload already in progress".into()),
+                        );
+                        next = self.server.complete_peer(id, &busy, now);
+                    } else {
+                        self.reload_waiter = Some(id);
+                    }
+                }
+                self.sync_peer(id, next)?;
+            }
             PeerOutcome::Subscribe(stream, sub) => {
                 self.remove_peer(id);
                 if let Ok(sub_id) = self.hub.add_subscriber(stream, sub.events) {
@@ -371,6 +413,8 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
         let interest = match next {
             PeerInterest::Read => Interest::READ,
             PeerInterest::Write => Interest::WRITE,
+            // Suppress EPOLLIN/EPOLLOUT so a half-closed peer never spins, while keeping EPOLLHUP.
+            PeerInterest::Wait => Interest::EMPTY,
             PeerInterest::Closed => {
                 self.remove_peer(id);
                 return Ok(());
@@ -427,6 +471,9 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
     }
 
     fn remove_peer(&mut self, id: PeerId) {
+        if self.reload_waiter == Some(id) {
+            self.reload_waiter = None;
+        }
         if let Some(watch) = self.peers.remove(&id) {
             self.handle.remove(watch.token);
         }
@@ -492,11 +539,11 @@ fn error_reply(err: CommandError) -> Reply {
 }
 
 /// Route one IPC request through `State::dispatch_command` outside the reducer.
-pub(crate) fn dispatch(state: &mut State, request: Request) -> Reply {
+pub(crate) fn dispatch(state: &mut State, request: Request) -> RequestAction {
     let Request(selectors, name, args, kwargs, lifted) = request;
     let parsed = match parse_selectors(&selectors) {
         Ok(parsed) => parsed,
-        Err(message) => return error_reply(CommandError::command(message)),
+        Err(message) => return RequestAction::Reply(error_reply(CommandError::command(message))),
     };
     let steps: Vec<TargetStep> = parsed.into_iter().map(to_target_step).collect();
     match state
@@ -504,8 +551,15 @@ pub(crate) fn dispatch(state: &mut State, request: Request) -> Reply {
         .resolve_target(&steps)
         .and_then(|target| state.dispatch_command(&target, &name, &args, &kwargs, lifted))
     {
-        Ok(value) => Reply(Status::Success, value),
-        Err(err) => error_reply(err),
+        Ok((_, true)) => match state.request_reload() {
+            Ok(()) => RequestAction::Defer,
+            Err(err) => {
+                state.log_reload_error(&err);
+                RequestAction::Reply(Reply(Status::CommandError, Value::String(err)))
+            }
+        },
+        Ok((value, false)) => RequestAction::Reply(Reply(Status::Success, value)),
+        Err(err) => RequestAction::Reply(error_reply(err)),
     }
 }
 
@@ -796,17 +850,17 @@ mod tests {
         // A peer that closes before the timeout must disarm the timer right away.
         let quick = UnixStream::connect(&path)?;
         events.dispatch(Some(WAIT), &mut ())?;
-        ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+        ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
         assert!(ipc.timer.is_some());
         drop(quick);
         events.dispatch(Some(WAIT), &mut ())?;
-        ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+        ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
         assert!(ipc.peers.is_empty() && ipc.timer.is_none());
 
         let mut stalled = UnixStream::connect(&path)?;
         stalled.write_all(b"[")?;
         events.dispatch(Some(WAIT), &mut ())?;
-        ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+        ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
         assert_eq!(ipc.peers.len(), 1);
         assert!(ipc.timer.is_some());
 
@@ -814,7 +868,7 @@ mod tests {
         while !ipc.peers.is_empty() {
             assert!(Instant::now() < deadline, "idle sweep did not fire");
             events.dispatch(Some(Duration::from_millis(200)), &mut ())?;
-            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
         }
         assert_eq!(ipc.server.peer_count(), 0);
         assert!(ipc.timer.is_none());
@@ -839,7 +893,7 @@ mod tests {
             let stream = UnixStream::connect(&path)?;
             stream.set_read_timeout(Some(WAIT))?;
             events.dispatch(Some(WAIT), &mut ())?;
-            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
             clients.push(stream);
         }
         let send_cmd = |stream: &mut UnixStream, name: &str| -> io::Result<()> {
@@ -871,7 +925,7 @@ mod tests {
             events.dispatch(Some(WAIT), &mut ())?;
             ipc.poll(|req, _| {
                 seen.push(req.1);
-                Reply(Status::Success, payload.clone())
+                RequestAction::Reply(Reply(Status::Success, payload.clone()))
             })?;
             assert_eq!(seen, expected, "tick {step}");
             if step == 0 {
@@ -887,7 +941,7 @@ mod tests {
                 "timed out draining budgeted peers"
             );
             events.dispatch(Some(WAIT), &mut ())?;
-            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
         }
         for mut stream in clients {
             let mut raw = Vec::new();
@@ -912,7 +966,7 @@ mod tests {
             let stream = UnixStream::connect(&path)?;
             stream.set_read_timeout(Some(WAIT))?;
             events.dispatch(Some(WAIT), &mut ())?;
-            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
             Ok(stream)
         };
         let mut large = [open()?, open()?, open()?];
@@ -938,7 +992,7 @@ mod tests {
             let mut tick_seen = Vec::new();
             ipc.poll(|req, _| {
                 tick_seen.push(req.1);
-                Reply(Status::Success, json!("ok"))
+                RequestAction::Reply(Reply(Status::Success, json!("ok")))
             })?;
             assert!(
                 tick_seen.len() <= 1,
@@ -1816,14 +1870,14 @@ mod tests {
         while ipc.subscribers.is_empty() || ipc.subscribers.values().any(|w| w.interest) {
             assert!(Instant::now() < deadline, "subscribe timed out");
             events.dispatch(Some(WAIT), &mut ())?;
-            ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+            ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
         }
         assert_eq!(
             read_line_raw(&mut client)?,
             r#"{"ok":true,"events":["client_focus"]}"#
         );
         // Start a fresh turn so the ack bytes do not reduce the burst budget below.
-        ipc.poll(|_, _| Reply(Status::Success, Value::Null))?;
+        ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
 
         // Each focus line is 47 bytes (< 60), so two lines must stop at 60 bytes and arm WRITE.
         ipc.publish([1, 2].map(|id| LiveEvent {
@@ -1945,6 +1999,558 @@ mod tests {
             .map(|line| serde_json::from_str::<EventMessage>(line).map(|m| m.seq))
             .collect::<serde_json::Result<_>>()?;
         assert_eq!(seqs, [1, 2, 3]);
+        Ok(())
+    }
+
+    fn open_ipc_req(sock: &std::path::Path, body: &[u8]) -> io::Result<UnixStream> {
+        let mut s = UnixStream::connect(sock)?;
+        s.set_read_timeout(Some(WAIT))?;
+        s.write_all(body)?;
+        s.shutdown(Shutdown::Write)?;
+        Ok(s)
+    }
+
+    fn read_ipc_reply(mut s: UnixStream) -> Result<Reply, Box<dyn Error>> {
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf)?;
+        Ok(serde_json::from_slice(&buf)?)
+    }
+
+    #[test]
+    fn deferred_reload_does_not_block_peers_or_frames_and_cleans_disconnect()
+    -> Result<(), Box<dyn Error>> {
+        use qtile_core::keys::{KeyDecision, Modifiers};
+        use rustix::fs::{CWD, FileType, Mode as FsMode, mknodat};
+
+        let tmp = TempDir::new()?;
+        let sock = tmp.0.join("qtilesocket.reload");
+        let cfg = tmp.0.join("config.toml");
+        let keys = tmp.0.join("keys.toml");
+        let valid_cfg = b"include=['keys.toml']\nscreen=[{width=40,height=20}]\n\
+            group=[{name='a'},{name='b'}]\nlayout=[{type='max'},{type='columns'}]\n";
+        let valid_keys = b"[[key]]\nbind='control+mod1+space'\nrun=[{cmd='root.next_layout'}]\n";
+        fs::write(&cfg, valid_cfg)?;
+        fs::write(&keys, valid_keys)?;
+
+        let size = OutputSize::new(40, 20).unwrap();
+        let core = Core::with_groups(
+            size,
+            ["a", "b"].map(|n| (n.into(), vec![Layout::max(true, 0, [0; 4])], 0)),
+        )
+        .unwrap();
+        let (mut display, mut state) = setup_with(core, None);
+        let mut backend = Headless::new(size)?;
+        backend.present(&mut state)?;
+        let mut events = EventLoop::<(bool, bool)>::try_new()?;
+        let mut ipc = bind_locked(
+            sock.clone(),
+            ServerConfig::default(),
+            SubscriberHub::new(),
+            &events.handle(),
+        )?;
+        state.attach_reload(&events.handle(), cfg.clone(), |f| f.0 = true)?;
+
+        let mut h = Harness::connect(&mut display, &mut state)?;
+        let _win = map_window(
+            &mut h,
+            &mut display,
+            &mut state,
+            "one",
+            (40, 20),
+            0xffff_0000,
+        )?;
+        let seq_before = backend.seq();
+
+        let open_req = |body: &[u8]| open_ipc_req(&sock, body);
+        let read_reply = read_ipc_reply;
+        let wait_flag = |events: &mut EventLoop<'_, (bool, bool)>,
+                         flags: &mut (bool, bool),
+                         label: &str|
+         -> Result<(), Box<dyn Error>> {
+            let deadline = Instant::now() + WAIT;
+            while !flags.0 {
+                assert!(Instant::now() < deadline, "{label}");
+                events.dispatch(Some(Duration::from_millis(50)), flags)?;
+            }
+            flags.0 = false;
+            Ok(())
+        };
+        let reload_wire = br#"[[],"reload_config",[],{},true]"#;
+
+        // 1. Hold an in-flight reload and verify no busy-spin, live peers, and frames.
+        let release = state.hold_next_reload().ok_or("missing reload worker")?;
+        let p1 = open_req(reload_wire)?;
+        let mut flags = (false, false);
+        events.dispatch(Some(WAIT), &mut flags)?;
+        ipc.service(&mut state)?;
+        let waiter = ipc.reload_waiter.ok_or("missing reload waiter")?;
+        assert_eq!(ipc.server.peer_interest(waiter), PeerInterest::Wait);
+        assert_eq!(ipc.peers.get(&waiter).unwrap().interest, PeerInterest::Wait);
+
+        events.dispatch(Some(Duration::from_millis(20)), &mut flags)?;
+        assert!(!flags.0 && ipc.pending.borrow().ready.is_empty());
+
+        let p_status = open_req(br#"[[],"status",[],{},true]"#)?;
+        let p_dup = open_req(reload_wire)?;
+        events.dispatch(Some(WAIT), &mut flags)?;
+        ipc.service(&mut state)?;
+        let Reply(st, val) = read_reply(p_status)?;
+        assert_eq!((st, val), (Status::Success, json!("OK")));
+        let Reply(st, val) = read_reply(p_dup)?;
+        assert_eq!(
+            (st, val),
+            (Status::CommandError, json!("reload already in progress"))
+        );
+        assert_eq!(ipc.reload_waiter, Some(waiter));
+
+        backend.schedule(&events.handle(), state.dirty, |f| f.1 = true)?;
+        let deadline = Instant::now() + WAIT;
+        while !flags.1 {
+            assert!(
+                Instant::now() < deadline,
+                "frame tick stalled during reload"
+            );
+            events.dispatch(Some(Duration::from_millis(50)), &mut flags)?;
+        }
+        flags.1 = false;
+        assert!(backend.on_tick(&mut state)?);
+        assert!(backend.seq() > seq_before);
+
+        // Release the worker; peer 1 gets Success(null) and all tracking clears.
+        drop(release);
+        wait_flag(&mut events, &mut flags, "reload did not finish")?;
+        let outcome = state.poll_reload().ok_or("missing reload outcome")?;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        display.flush_clients()?;
+        ipc.finish_reload(outcome)?;
+        let Reply(st, val) = read_reply(p1)?;
+        assert_eq!((st, val), (Status::Success, Value::Null));
+        assert!(ipc.peers.is_empty() && ipc.reload_waiter.is_none() && ipc.timer.is_none());
+        assert_eq!(ipc.server.peer_count(), 0);
+
+        // 2. Read -> Wait reregister stays quiet on half-close and drops at once on EPOLLHUP.
+        let release = state.hold_next_reload().ok_or("missing reload worker")?;
+        let mut p_drop = UnixStream::connect(&sock)?;
+        let (head, tail) = reload_wire.split_at(4);
+        p_drop.write_all(head)?;
+        events.dispatch(Some(WAIT), &mut flags)?;
+        ipc.service(&mut state)?;
+        assert!(ipc.reload_waiter.is_none() && ipc.peers.len() == 1);
+        p_drop.write_all(tail)?;
+        p_drop.shutdown(Shutdown::Write)?;
+        events.dispatch(Some(WAIT), &mut flags)?;
+        ipc.service(&mut state)?;
+        assert!(ipc.reload_waiter.is_some());
+        events.dispatch(Some(Duration::from_millis(20)), &mut flags)?;
+        assert!(!flags.0 && ipc.pending.borrow().ready.is_empty());
+        drop(p_drop);
+        events.dispatch(Some(WAIT), &mut flags)?;
+        ipc.service(&mut state)?;
+        assert!(!flags.0);
+        assert!(ipc.peers.is_empty() && ipc.reload_waiter.is_none() && ipc.timer.is_none());
+        assert_eq!(ipc.server.peer_count(), 0);
+
+        drop(release);
+        wait_flag(&mut events, &mut flags, "second reload did not finish")?;
+        let outcome = state.poll_reload().ok_or("missing second reload outcome")?;
+        ipc.finish_reload(outcome)?;
+        assert_eq!(ipc.server.peer_count(), 0);
+
+        // 2b. Simultaneous disconnect and reload completion tear down cleanly before poll().
+        let release = state.hold_next_reload().ok_or("missing reload worker")?;
+        let p_race = open_req(reload_wire)?;
+        events.dispatch(Some(WAIT), &mut flags)?;
+        ipc.service(&mut state)?;
+        drop(p_race);
+        drop(release);
+        wait_flag(&mut events, &mut flags, "raced reload did not finish")?;
+        let outcome = state.poll_reload().ok_or("missing raced reload outcome")?;
+        ipc.finish_reload(outcome)?;
+        ipc.service(&mut state)?;
+        assert!(ipc.peers.is_empty() && ipc.reload_waiter.is_none() && ipc.timer.is_none());
+        assert_eq!(ipc.server.peer_count(), 0);
+
+        // 3. Rejected reloads return CommandError and keep core state, bindings, and watches clean.
+        enum Keys<'a> {
+            File(&'a [u8]),
+            Missing,
+            Fifo,
+        }
+        let b_only = b"include=['keys.toml']\nscreen=[{width=40,height=20}]\n\
+            group=[{name='b'}]\nlayout=[{type='max'},{type='columns'}]\n";
+        let huge_var = "x".repeat(1 << 19);
+        let bomb = format!(
+            "[vars]\na='{huge_var}'\n\
+            [[key]]\nbind='control+mod1+n'\ndesc='$a$a$a'\nrun=[{{cmd='root.next_layout'}}]\n"
+        );
+        let before = serde_json::to_value(&state.core)?;
+        let mods = Modifiers::CONTROL | Modifiers::MOD1;
+        let cases: [(&[u8], Keys<'_>, &[&str]); 7] = [
+            (
+                b"group=[{name='a'}]\nlayout=[\n",
+                Keys::File(b""),
+                &["config.toml", "line 2"],
+            ),
+            (valid_cfg, Keys::Missing, &["keys.toml"]),
+            (valid_cfg, Keys::Fifo, &["keys.toml", "regular file"]),
+            (valid_cfg, Keys::File(bomb.as_bytes()), &["exceeds"]),
+            (
+                valid_cfg,
+                Keys::File(b"[[key]]\nbind='$missing+h'\nrun=[{cmd='root.next_layout'}]\n"),
+                &["keys.toml", "line 2", "$missing"],
+            ),
+            (
+                valid_cfg,
+                Keys::File(
+                    b"[[key]]\nbind='control+mod1+n'\nrun=[{cmd='root.next_layout'}]\n\
+                    [[key]]\nbind='mod4+NotARealKey'\nrun=[{cmd='root.next_layout'}]\n",
+                ),
+                &["keys.toml", "line 5", "unknown key name", "NotARealKey"],
+            ),
+            (
+                b_only,
+                Keys::File(b"[[key]]\nbind='control+mod1+n'\nrun=[{cmd='root.next_layout'}]\n"),
+                &["cannot remove occupied group"],
+            ),
+        ];
+        for (main_body, keys_kind, needles) in cases {
+            fs::write(&cfg, main_body)?;
+            let _ = fs::remove_file(&keys);
+            match keys_kind {
+                Keys::File(body) => fs::write(&keys, body)?,
+                Keys::Missing => {}
+                Keys::Fifo => mknodat(CWD, &keys, FileType::Fifo, FsMode::from_raw_mode(0o600), 0)?,
+            }
+            let peer = open_req(reload_wire)?;
+            let deadline = Instant::now() + WAIT;
+            let mut done = false;
+            while !done {
+                assert!(Instant::now() < deadline, "error reload timed out");
+                events.dispatch(Some(Duration::from_millis(50)), &mut flags)?;
+                if mem::take(&mut flags.0)
+                    && let Some(outcome) = state.poll_reload()
+                {
+                    let expected = outcome.clone().err().ok_or("expected reload error")?;
+                    ipc.finish_reload(outcome)?;
+                    let Reply(st, val) = read_reply(peer.try_clone()?)?;
+                    assert_eq!(st, Status::CommandError);
+                    assert_eq!(val, Value::String(expected.clone()));
+                    for needle in needles {
+                        assert!(expected.contains(needle), "missing {needle:?}: {expected}");
+                    }
+                    done = true;
+                }
+                ipc.service(&mut state)?;
+            }
+            assert_eq!(serde_json::to_value(&state.core)?, before);
+            assert!(matches!(
+                state.seat.keys.on_press(65, mods, "space", false),
+                KeyDecision::Consume(_)
+            ));
+            assert!(state.seat.keys.on_release(65));
+            assert_eq!(
+                state.seat.keys.on_press(57, mods, "n", false),
+                KeyDecision::Forward
+            );
+            assert!(ipc.peers.is_empty() && ipc.reload_waiter.is_none() && ipc.timer.is_none());
+            assert_eq!(ipc.server.peer_count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_reload_with_full_stderr_pipe_does_not_block_ipc() -> Result<(), Box<dyn Error>> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        use std::os::fd::AsFd;
+
+        let (mut pipe_r, pipe_w) = io::pipe()?;
+        let orig = fcntl_getfl(&pipe_w)?;
+        fcntl_setfl(&pipe_w, orig | OFlags::NONBLOCK)?;
+        let mut filled = 0usize;
+        while let Ok(n @ 1..) =
+            rustix::io::retry_on_intr(|| rustix::io::write(&pipe_w, &[b'z'; 4096]))
+        {
+            filled += n;
+        }
+        assert!(filled > 0);
+        fcntl_setfl(&pipe_w, orig)?;
+        // Startup diagnostic skips a full blocking pipe instead of stalling before readiness.
+        crate::reload::write_if_ready(pipe_w.as_fd(), b"should-skip\n");
+
+        let tmp = TempDir::new()?;
+        let sock = tmp.0.join("qtilesocket.stall");
+        let cfg = tmp.0.join("config.toml");
+        let keys = tmp.0.join("keys.toml");
+        fs::write(
+            &cfg,
+            b"include=['keys.toml']\nscreen=[{width=40,height=20}]\n\
+            group=[{name='a'},{name='b'}]\nlayout=[{type='max'}]\n",
+        )?;
+        let huge = "\u{00e9}".repeat(100_000);
+        fs::write(
+            &keys,
+            format!("[[key]]\nbind='mod4+{huge}'\nrun=[{{cmd='root.next_layout'}}]\n"),
+        )?;
+
+        let size = OutputSize::new(40, 20).unwrap();
+        let mut core = Core::with_groups(
+            size,
+            ["a", "b"].map(|n| (n.into(), vec![Layout::max(true, 0, [0; 4])], 0)),
+        )
+        .unwrap();
+        core.handle(qtile_core::Event::Map("one".into()));
+        let (_display, mut state) = setup_with(core, None);
+        state.set_reload_log_sink(pipe_w.into());
+        let mut events = EventLoop::<bool>::try_new()?;
+        let mut ipc = bind_locked(
+            sock.clone(),
+            ServerConfig::default(),
+            SubscriberHub::new(),
+            &events.handle(),
+        )?;
+        state.attach_reload(&events.handle(), cfg.clone(), |ready| *ready = true)?;
+
+        let open_req = |body: &[u8]| open_ipc_req(&sock, body);
+        let read_reply = read_ipc_reply;
+        let reload_wire = br#"[[],"reload_config",[],{},true]"#;
+        let status_wire = br#"[[],"status",[],{},true]"#;
+
+        let mut ready = false;
+        let p_reload = open_req(reload_wire)?;
+        events.dispatch(Some(WAIT), &mut ready)?;
+        ipc.service(&mut state)?;
+
+        // Concurrent status and duplicate reload both reply while the pipe stays full.
+        let p_status = open_req(status_wire)?;
+        let p_dup = open_req(reload_wire)?;
+        events.dispatch(Some(WAIT), &mut ready)?;
+        ipc.service(&mut state)?;
+        let Reply(st, val) = read_reply(p_status)?;
+        assert_eq!((st, val), (Status::Success, json!("OK")));
+        let Reply(st, val) = read_reply(p_dup)?;
+        assert_eq!(
+            (st, val),
+            (Status::CommandError, json!("reload already in progress"))
+        );
+
+        let deadline = Instant::now() + WAIT;
+        while !ready {
+            assert!(Instant::now() < deadline, "stalled reload did not reply");
+            events.dispatch(Some(Duration::from_millis(50)), &mut ready)?;
+        }
+        ready = false;
+        ipc.finish_reload(state.poll_reload().ok_or("missing reload outcome")?)?;
+        let Reply(st, val) = read_reply(p_reload)?;
+        assert_eq!(st, Status::CommandError);
+        let err = val.as_str().ok_or("expected error string")?.to_owned();
+        assert!(err.len() <= crate::reload::MAX_DIAGNOSTIC_BYTES && err.ends_with("..."));
+        assert!(err.contains("keys.toml: line 2: unknown key name"), "{err}");
+
+        // Main-thread apply_reload rejection and status also stay non-blocking on a full pipe.
+        fs::write(
+            &cfg,
+            b"screen=[{width=40,height=20}]\ngroup=[{name='b'}]\nlayout=[{type='max'}]\n",
+        )?;
+        let p_occ = open_req(reload_wire)?;
+        let p_status2 = open_req(status_wire)?;
+        let deadline = Instant::now() + WAIT;
+        while !ready {
+            assert!(Instant::now() < deadline, "occupied reload did not reply");
+            events.dispatch(Some(Duration::from_millis(50)), &mut ready)?;
+            ipc.service(&mut state)?;
+        }
+        ipc.finish_reload(state.poll_reload().ok_or("missing occupied outcome")?)?;
+        let Reply(st, val) = read_reply(p_status2)?;
+        assert_eq!((st, val), (Status::Success, json!("OK")));
+        let Reply(st, val) = read_reply(p_occ)?;
+        assert_eq!(st, Status::CommandError);
+        assert!(
+            val.as_str()
+                .is_some_and(|s| s.contains("cannot remove occupied group"))
+        );
+
+        drop(state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = tx.send(pipe_r.read_to_end(&mut buf).map(|_| buf));
+        });
+        let buf = rx.recv_timeout(WAIT)??;
+        let _ = reader.join();
+        let logged = std::str::from_utf8(buf.get(filled..).unwrap_or_default())?;
+        let expected_line = format!("qtile: reload error: {err}\n");
+        assert!(expected_line.len() <= 4096);
+        assert!(!logged.contains("should-skip"));
+        assert!(logged.contains(&expected_line));
+        assert!(logged.contains("reload already in progress"));
+        assert!(logged.contains("cannot remove occupied group"));
+        Ok(())
+    }
+
+    #[test]
+    fn reload_streams_events_on_success_and_stays_silent_on_failure() -> Result<(), Box<dyn Error>>
+    {
+        let tmp = TempDir::new()?;
+        let sock = tmp.0.join("qtilesocket.reload-ev");
+        let cfg = tmp.0.join("config.toml");
+        let size = OutputSize::new(40, 20).unwrap();
+        let (mut display, mut state) = setup_with(two_group_core(size), None);
+        let mut events = EventLoop::<bool>::try_new()?;
+        let mut ipc = bind_locked(
+            sock.clone(),
+            ServerConfig::default(),
+            SubscriberHub::new(),
+            &events.handle(),
+        )?;
+        state.attach_reload(&events.handle(), cfg.clone(), |ready| *ready = true)?;
+
+        let mut h = Harness::connect(&mut display, &mut state)?;
+        let _win = map_window(&mut h, &mut display, &mut state, "one", (40, 20), 0)?;
+
+        let mut sub = open_ipc_req(
+            &sock,
+            br#"[[],"subscribe",["client_managed","client_focus","client_killed","layout_change"],{},true]"#,
+        )?;
+        let mut ready = false;
+        events.dispatch(Some(WAIT), &mut ready)?;
+        ipc.service(&mut state)?;
+        assert_eq!(
+            read_line_raw(&mut sub)?,
+            r#"{"ok":true,"events":["client_managed","client_focus","client_killed","layout_change"]}"#
+        );
+        sub.set_nonblocking(true)?;
+
+        let drain_events = |stream: &mut UnixStream| -> Result<Vec<EventMessage>, Box<dyn Error>> {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => return Err("subscriber closed unexpectedly".into()),
+                    Ok(n) => raw.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            assert!(raw.is_empty() || raw.ends_with(b"\n"));
+            Ok(std::str::from_utf8(&raw)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<_>>()?)
+        };
+        let ev = |seq, event, window_id, group: Option<&str>, layout: Option<&str>| EventMessage {
+            seq,
+            event,
+            window_id,
+            group: group.map(Into::into),
+            layout: layout.map(Into::into),
+        };
+        let reload_wire = br#"[[],"reload_config",[],{},true]"#;
+        let run_reload = |body: &[u8],
+                          events: &mut EventLoop<'_, bool>,
+                          ready: &mut bool,
+                          display: &mut Display<State>,
+                          state: &mut State,
+                          ipc: &mut IpcRuntime<'_, bool>|
+         -> Result<Status, Box<dyn Error>> {
+            fs::write(&cfg, body)?;
+            let peer = open_ipc_req(&sock, reload_wire)?;
+            let deadline = Instant::now() + WAIT;
+            let mut done = false;
+            while !done {
+                assert!(Instant::now() < deadline, "reload timed out");
+                events.dispatch(Some(Duration::from_millis(50)), ready)?;
+                if mem::take(ready)
+                    && let Some(outcome) = state.poll_reload()
+                {
+                    display.flush_clients()?;
+                    ipc.finish_reload(outcome)?;
+                    done = true;
+                }
+                ipc.service(state)?;
+            }
+            Ok(read_ipc_reply(peer)?.0)
+        };
+
+        // Failed reloads (parse error and occupied-group removal) and reorder-only stay silent.
+        for (body, want) in [
+            (
+                b"group=[{name='a'}]\nlayout=[\n".as_slice(),
+                Status::CommandError,
+            ),
+            (
+                b"screen=[{width=40,height=20}]\ngroup=[{name='b'}]\nlayout=[{type='columns'}]\n"
+                    .as_slice(),
+                Status::CommandError,
+            ),
+            (
+                b"screen=[{width=40,height=20}]\ngroup=[{name='b'},{name='a'}]\n\
+                layout=[{type='max'},{type='columns'}]\n"
+                    .as_slice(),
+                Status::Success,
+            ),
+        ] {
+            let st = run_reload(
+                body,
+                &mut events,
+                &mut ready,
+                &mut display,
+                &mut state,
+                &mut ipc,
+            )?;
+            assert_eq!(st, want);
+            assert!(drain_events(&mut sub)?.is_empty());
+        }
+
+        // Replacing layout at index 0 emits for surviving groups only, in new GroupId order.
+        let st = run_reload(
+            b"screen=[{width=40,height=20}]\ngroup=[{name='b'},{name='a'},{name='c'}]\n\
+            layout=[{type='columns'}]\n",
+            &mut events,
+            &mut ready,
+            &mut display,
+            &mut state,
+            &mut ipc,
+        )?;
+        assert_eq!(st, Status::Success);
+        assert_eq!(
+            drain_events(&mut sub)?,
+            vec![
+                ev(3, EventKind::LayoutChange, None, Some("b"), Some("columns")),
+                ev(4, EventKind::LayoutChange, None, Some("a"), Some("columns")),
+            ]
+        );
+
+        // Removing the active empty group switches to occupied `a`, emitting focus then layout.
+        let to_b = open_ipc_req(&sock, br#"[[["group","b"]],"toscreen",[],{},true]"#)?;
+        events.dispatch(Some(WAIT), &mut ready)?;
+        ipc.service(&mut state)?;
+        assert_eq!(read_ipc_reply(to_b)?.0, Status::Success);
+        assert_eq!(
+            drain_events(&mut sub)?,
+            vec![
+                ev(5, EventKind::ClientFocus, None, None, None),
+                ev(6, EventKind::LayoutChange, None, Some("b"), Some("columns")),
+            ]
+        );
+        let st = run_reload(
+            b"screen=[{width=40,height=20}]\ngroup=[{name='a'}]\nlayout=[{type='columns'}]\n",
+            &mut events,
+            &mut ready,
+            &mut display,
+            &mut state,
+            &mut ipc,
+        )?;
+        assert_eq!(st, Status::Success);
+        assert_eq!(
+            drain_events(&mut sub)?,
+            vec![
+                ev(7, EventKind::ClientFocus, Some(1), None, None),
+                ev(8, EventKind::LayoutChange, None, Some("a"), Some("columns")),
+            ]
+        );
+        assert!(ipc.peers.is_empty() && ipc.reload_waiter.is_none());
+        assert_eq!(ipc.subscribers.len(), 1);
         Ok(())
     }
 }
