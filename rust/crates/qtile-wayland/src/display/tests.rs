@@ -69,15 +69,26 @@ impl Write for Log {
     }
 }
 
+type XdgOutInfo = (Option<String>, Option<(i32, i32)>, Option<(i32, i32)>);
+type ZxdgOutputMgr = smithay::reexports::wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+type ZxdgOutput =
+    smithay::reexports::wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1;
+
 #[derive(Default)]
 pub(crate) struct Probe {
     globals: HashMap<String, u32>,
+    all_globals: Vec<(u32, String, u32)>,
+    removed: Vec<u32>,
     pub(crate) compositor: Option<wl_compositor::WlCompositor>,
     pub(crate) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     pub(crate) shm: Option<wl_shm::WlShm>,
     pub(crate) seat: Option<wl_seat::WlSeat>,
     pub(crate) ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub(crate) wm_base: Option<xdg_wm_base::XdgWmBase>,
+    xdg_out_mgr: Option<ZxdgOutputMgr>,
+    pub(crate) wl_outputs: Vec<(u32, wayland_client::protocol::wl_output::WlOutput)>,
+    xdg_outputs: HashMap<u32, XdgOutInfo>,
+    pub(crate) surface_events: Vec<String>,
     formats: HashSet<wl_shm::Format>,
     seat_name: Option<String>,
     caps: Option<wl_seat::Capability>,
@@ -104,22 +115,34 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        else {
-            return;
-        };
-        state.globals.insert(interface.clone(), version);
-        match interface.as_str() {
-            "wl_compositor" => state.compositor = Some(reg.bind(name, 4, qh, ())),
-            "wl_subcompositor" => state.subcompositor = Some(reg.bind(name, 1, qh, ())),
-            "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
-            "wl_seat" => state.seat = Some(reg.bind(name, 5, qh, ())),
-            "wl_data_device_manager" => state.ddm = Some(reg.bind(name, 3, qh, ())),
-            "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(6), qh, ())),
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                state.globals.insert(interface.clone(), version);
+                state.all_globals.push((name, interface.clone(), version));
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_subcompositor" => state.subcompositor = Some(reg.bind(name, 1, qh, ())),
+                    "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
+                    "wl_seat" => state.seat = Some(reg.bind(name, 5, qh, ())),
+                    "wl_data_device_manager" => state.ddm = Some(reg.bind(name, 3, qh, ())),
+                    "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(6), qh, ())),
+                    "zxdg_output_manager_v1" => {
+                        state.xdg_out_mgr = Some(reg.bind(name, version.min(3), qh, ()));
+                    }
+                    "wl_output" => {
+                        let out = reg.bind(name, version.min(4), qh, name);
+                        state.wl_outputs.push((name, out));
+                    }
+                    _ => {}
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => state.removed.push(name),
             _ => {}
         }
     }
@@ -248,9 +271,75 @@ on_event!(xdg_popup::XdgPopup, (), |s, ev, _d| {
     }
 });
 
+impl Dispatch<wayland_client::protocol::wl_output::WlOutput, u32> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &wayland_client::protocol::wl_output::WlOutput,
+        _: wayland_client::protocol::wl_output::Event,
+        _: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgOutput, u32> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutput,
+        event: smithay::reexports::wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event,
+        key: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use smithay::reexports::wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event;
+        let entry = state.xdg_outputs.entry(*key).or_default();
+        match event {
+            Event::Name { name } => entry.0 = Some(name),
+            Event::LogicalPosition { x, y } => entry.1 = Some((x, y)),
+            Event::LogicalSize { width, height } => entry.2 = Some((width, height)),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for Probe {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let out_id = |s: &Self, out: &wayland_client::protocol::wl_output::WlOutput| {
+            s.wl_outputs
+                .iter()
+                .find(|(_, o)| o == out)
+                .map_or(0, |(n, _)| *n)
+        };
+        match event {
+            wl_surface::Event::Enter { output } => {
+                let id = out_id(state, &output);
+                state.surface_events.push(format!("enter:{id}"));
+            }
+            wl_surface::Event::Leave { output } => {
+                let id = out_id(state, &output);
+                state.surface_events.push(format!("leave:{id}"));
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                state.surface_events.push(format!("scale:{factor}"));
+            }
+            wl_surface::Event::PreferredBufferTransform { transform } => {
+                state.surface_events.push(format!("tf:{transform:?}"));
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(Probe: ignore wl_compositor::WlCompositor);
 delegate_noop!(Probe: ignore wl_subcompositor::WlSubcompositor);
-delegate_noop!(Probe: ignore wl_surface::WlSurface);
 delegate_noop!(Probe: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Probe: ignore wl_data_device_manager::WlDataDeviceManager);
@@ -258,6 +347,7 @@ delegate_noop!(Probe: ignore wl_data_source::WlDataSource);
 delegate_noop!(Probe: ignore wl_data_offer::WlDataOffer);
 delegate_noop!(Probe: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Probe: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(Probe: ignore ZxdgOutputMgr);
 
 pub(crate) struct Harness {
     client: Client,
@@ -863,5 +953,160 @@ fn destroyed_and_faulting_clients_leave_peer_healthy() -> Result<(), Box<dyn Err
         h_surf, h_dd, healthy, bad_fmt, bad_resize, fresh, state, display,
     ));
     assert!(weak_seat.upgrade().is_none());
+    Ok(())
+}
+
+#[test]
+fn outputs_v4_xdg_output_v3_compositor_v6_and_hotplug() -> Result<(), Box<dyn Error>> {
+    use qtile_core::{Effect, WindowId, layout::Placement};
+    use smithay::output::Scale;
+
+    let s1 = OutputSize::new(800, 600).unwrap();
+    let s2 = OutputSize::new(1024, 768).unwrap();
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new_with_outputs(
+        &display.handle(),
+        "qtile-1".into(),
+        &[s1, s2],
+        Core::new(s1),
+        None,
+    )?;
+    let mut h = Harness::connect(&mut display, &mut state)?;
+    let versions = |probe: &Probe, iface: &str| -> Vec<u32> {
+        probe
+            .all_globals
+            .iter()
+            .filter(|(_, name, _)| name == iface)
+            .map(|(_, _, v)| *v)
+            .collect()
+    };
+    assert_eq!(versions(&h.probe, "wl_compositor"), [6]);
+    assert_eq!(versions(&h.probe, "zxdg_output_manager_v1"), [3]);
+    assert_eq!(versions(&h.probe, "wl_output"), [4, 4]);
+    assert_eq!(
+        state
+            .core
+            .handle(qtile_core::Event::SyncOutputs(state.outputs.infos()))
+            .len(),
+        0
+    );
+
+    let mgr = h.probe.xdg_out_mgr.as_ref().unwrap().clone();
+    let outs = h.probe.wl_outputs.clone();
+    let [(id1, _), (id2, _)] = outs.as_slice() else {
+        return Err("expected two wl_outputs".into());
+    };
+    let (id1, id2) = (*id1, *id2);
+    let _xdg_outs: Vec<_> = outs
+        .iter()
+        .map(|(gid, out)| mgr.get_xdg_output(out, &h.qh, *gid))
+        .collect();
+    h.sync(&mut display, &mut state)?;
+    assert_eq!(
+        h.probe.xdg_outputs.get(&id1),
+        Some(&(Some("qtile-1".into()), Some((0, 0)), Some((800, 600))))
+    );
+    assert_eq!(
+        h.probe.xdg_outputs.get(&id2),
+        Some(&(Some("qtile-1-2".into()), Some((800, 0)), Some((1024, 768))))
+    );
+
+    // Changing scale and transform updates zxdg_output_v1 logical size.
+    let out2_id = state.outputs.entries().get(1).unwrap().id;
+    state.outputs.configure(
+        out2_id,
+        None,
+        Some(Scale::Integer(2)),
+        Some(Transform::_90),
+        None,
+    );
+    state.sync_outputs();
+    h.sync(&mut display, &mut state)?;
+    assert_eq!(
+        h.probe.xdg_outputs.get(&id2).and_then(|e| e.2),
+        Some((384, 512))
+    );
+
+    // Map a v6 surface with a child subsurface and verify enter/leave + scale/transform.
+    let comp = h.probe.compositor.as_ref().unwrap().clone();
+    let subcomp = h.probe.subcompositor.as_ref().unwrap().clone();
+    let surf = comp.create_surface(&h.qh, ());
+    let child = comp.create_surface(&h.qh, ());
+    let _sub = subcomp.get_subsurface(&child, &surf, &h.qh, ());
+    let xdg = h
+        .probe
+        .wm_base
+        .as_ref()
+        .unwrap()
+        .get_xdg_surface(&surf, &h.qh, ());
+    let _top = xdg.get_toplevel(&h.qh, ());
+    let pool = h.pool(16);
+    let buf = pool.create_buffer(0, 2, 2, 8, wl_shm::Format::Argb8888, &h.qh, 1);
+    surf.commit();
+    h.sync(&mut display, &mut state)?;
+    xdg.ack_configure(*h.probe.serials.last().unwrap());
+    surf.attach(Some(&buf), 0, 0);
+    surf.damage_buffer(0, 0, 2, 2);
+    surf.commit();
+    h.sync(&mut display, &mut state)?;
+
+    h.probe.surface_events.clear();
+    let p2 = Placement {
+        x: 800,
+        y: 0,
+        border: 0,
+        size: OutputSize::new(384, 512).unwrap(),
+    };
+    crate::xdg::apply(&mut state, &[Effect::Place(WindowId(1), p2)]);
+    state.sync_surface_outputs();
+    h.sync(&mut display, &mut state)?;
+    assert!(h.probe.surface_events.contains(&format!("leave:{id1}")));
+    assert!(h.probe.surface_events.contains(&format!("enter:{id2}")));
+    assert!(h.probe.surface_events.contains(&"scale:2".to_string()));
+    assert!(
+        h.probe
+            .surface_events
+            .iter()
+            .any(|e| e.contains("Value(_90)"))
+    );
+
+    // Hotplug add a third output and remove the second; both parent and subsurface leave.
+    let mut s3 = crate::outputs::OutputSpec::new("qtile-1-3".into(), "Headless", s1);
+    s3.location = (1184, 0);
+    let _out3 = state.add_output(s3);
+    h.sync(&mut display, &mut state)?;
+    assert_eq!(versions(&h.probe, "wl_output"), [4, 4, 4]);
+    h.probe.surface_events.clear();
+    assert!(state.remove_output(out2_id));
+    h.sync(&mut display, &mut state)?;
+    assert!(h.probe.removed.contains(&id2));
+    assert_eq!(
+        h.probe
+            .surface_events
+            .iter()
+            .filter(|e| e.as_str() == format!("leave:{id2}"))
+            .count(),
+        2
+    );
+    assert!(h.probe.surface_events.contains(&"scale:1".to_string()));
+    assert!(
+        h.probe
+            .surface_events
+            .iter()
+            .any(|e| e.contains("Value(Normal)"))
+    );
+    assert_eq!(state.outputs.entries().len(), 2);
+
+    h.probe.surface_events.clear();
+    let p1 = Placement {
+        x: 0,
+        y: 0,
+        border: 0,
+        size: s1,
+    };
+    crate::xdg::apply(&mut state, &[Effect::Place(WindowId(1), p1)]);
+    state.sync_surface_outputs();
+    h.sync(&mut display, &mut state)?;
+    assert!(h.probe.surface_events.contains(&format!("enter:{id1}")));
     Ok(())
 }

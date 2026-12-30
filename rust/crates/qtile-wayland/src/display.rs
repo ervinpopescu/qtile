@@ -1,7 +1,10 @@
 //! Shared Wayland display, core terminal globals and headless event loop.
 use crate::{
+    driver::Driver,
     headless::Headless,
     ipc,
+    outputs::{self, Outputs},
+    proto::Protocols,
     reload::{self, DiagLogger, ReloadResult, ReloadWorker},
     seat, shm,
     spawn::{ChildEnv, Spawner},
@@ -24,14 +27,14 @@ use rustix::fs::{FlockOperation, flock};
 use serde_json::{Map, Value};
 use smithay::{
     backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
+    delegate_output,
     reexports::wayland_server::{
-        Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource, Weak,
+        Client, DataInit, Dispatch, Display, DisplayHandle, Resource,
         backend::{ClientData, ClientId, DisconnectReason},
         delegate_dispatch, delegate_global_dispatch,
         protocol::{
             wl_callback::WlCallback,
             wl_compositor::WlCompositor,
-            wl_output::{self, WlOutput},
             wl_region::WlRegion,
             wl_subcompositor::WlSubcompositor,
             wl_subsurface::{self, WlSubsurface},
@@ -44,6 +47,7 @@ use smithay::{
             Damage, RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceUserData,
             get_children, is_sync_subsurface, with_states,
         },
+        output::OutputHandler,
         shell::xdg::XdgShellState,
         shm::ShmState,
     },
@@ -81,26 +85,42 @@ struct ReloadState {
     worker: ReloadWorker,
 }
 
+#[derive(Default)]
+pub(crate) struct LoopState {
+    pub(crate) stop: bool,
+    pub(crate) tick: bool,
+    pub(crate) reload: bool,
+    pub(crate) redraw: bool,
+    pub(crate) resize: Option<(i32, i32)>,
+    pub(crate) input: Vec<seat::SeatEvent>,
+    #[cfg(feature = "test-input")]
+    pub(crate) input_error: Option<String>,
+}
+
 pub(crate) struct State {
     pub(crate) display: DisplayHandle,
+    display_name: String,
+    pub(crate) driver: Driver,
     compositor: CompositorState,
     pub(crate) shm: ShmState,
     pub(crate) seat: seat::SeatGlobals,
     pub(crate) xdg: XdgShellState,
+    pub(crate) proto: Protocols,
     pub(crate) core: Core,
     pub(crate) windows: Windows,
     pub(crate) events: Vec<ipc::LiveEvent>,
     pub(crate) spawner: Spawner,
     reload: Option<ReloadState>,
     diag_log: Arc<DiagLogger>,
-    output_size: OutputSize,
-    outputs: Vec<Weak<WlOutput>>,
+    pub(crate) outputs: Outputs,
+    pub(crate) loop_state: LoopState,
     pub(crate) dirty: bool,
     dead_clients: DeadClients,
     pub(crate) log: Option<Box<dyn Write>>,
 }
 
 impl State {
+    #[cfg(test)]
     pub(crate) fn new(
         display: &DisplayHandle,
         name: String,
@@ -108,12 +128,26 @@ impl State {
         core: Core,
         log: Option<Box<dyn Write>>,
     ) -> Result<Self, Box<dyn Error>> {
-        let output = Output {
+        Self::new_with_outputs(display, name, &[size], core, log)
+    }
+
+    pub(crate) fn new_with_outputs(
+        display: &DisplayHandle,
+        name: String,
+        sizes: &[OutputSize],
+        core: Core,
+        log: Option<Box<dyn Write>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let specs = outputs::layout_headless_specs(&name, sizes);
+        Self::with_outputs(
+            display,
             name,
-            model: "Headless",
-            description: "Qtile headless output",
-        };
-        Self::with_output(display, output, size, core, shm::init(display)?, log)
+            Driver::Headless,
+            specs,
+            core,
+            shm::init(display)?,
+            log,
+        )
     }
 
     pub(crate) fn new_nested(
@@ -124,46 +158,102 @@ impl State {
         shm: ShmState,
         log: Option<Box<dyn Write>>,
     ) -> Result<Self, Box<dyn Error>> {
-        let output = Output {
-            name,
-            model: "Nested",
-            description: "Qtile nested output",
-        };
-        Self::with_output(display, output, size, core, shm, log)
+        let specs = vec![outputs::OutputSpec::new(name.clone(), "Nested", size)];
+        Self::with_outputs(display, name, Driver::Nested, specs, core, shm, log)
     }
 
-    fn with_output(
+    fn with_outputs(
         display: &DisplayHandle,
-        output: Output,
-        size: OutputSize,
+        display_name: String,
+        driver: Driver,
+        specs: Vec<outputs::OutputSpec>,
         core: Core,
         shm: ShmState,
         log: Option<Box<dyn Write>>,
     ) -> Result<Self, Box<dyn Error>> {
-        let wayland_display = output.name.clone();
-        display.create_global::<Self, WlOutput, _>(4, output);
-        Ok(Self {
+        let mut outputs = Outputs::new();
+        for spec in specs {
+            outputs.add(display, spec);
+        }
+        let mut state = Self {
             display: display.clone(),
-            compositor: CompositorState::new::<Self>(display),
+            display_name: display_name.clone(),
+            driver,
+            compositor: CompositorState::new_v6::<Self>(display),
             shm,
             seat: seat::SeatGlobals::new(display)?,
             xdg: XdgShellState::new_with_capabilities::<Self>(display, []),
+            proto: Protocols::new(display),
             core,
             windows: Windows::default(),
             events: Vec::new(),
             spawner: Spawner::new(ChildEnv {
-                wayland_display,
+                wayland_display: display_name,
                 xdg_cache_home: None,
                 xdg_runtime_dir: None,
             }),
             reload: None,
             diag_log: Arc::default(),
-            output_size: size,
-            outputs: Vec::new(),
+            outputs,
+            loop_state: LoopState::default(),
             dirty: true,
             dead_clients: Arc::default(),
             log,
-        })
+        };
+        state.sync_outputs();
+        Ok(state)
+    }
+
+    pub(crate) fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    pub(crate) fn sync_outputs(&mut self) {
+        let effects = self.core.handle(Event::SyncOutputs(self.outputs.infos()));
+        xdg::apply(self, &effects);
+        self.sync_surface_outputs();
+        self.dirty = true;
+    }
+
+    pub(crate) fn sync_surface_outputs(&self) {
+        let visible: Vec<_> = self
+            .windows
+            .visible_top_down()
+            .map(|w| (w.surface.id(), w.placement))
+            .collect();
+        for toplevel in self.xdg.toplevel_surfaces() {
+            let surface = toplevel.wl_surface();
+            let placement = visible
+                .iter()
+                .find(|(id, _)| *id == surface.id())
+                .map(|(_, p)| *p);
+            self.outputs.sync_surface_tree(surface, placement);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_output(&mut self, spec: outputs::OutputSpec) -> qtile_core::OutputId {
+        let id = self.outputs.add(&self.display, spec);
+        self.sync_outputs();
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_output(&mut self, id: qtile_core::OutputId) -> bool {
+        let Some(removed) = self.outputs.remove(&self.display, id) else {
+            return false;
+        };
+        for toplevel in self.xdg.toplevel_surfaces() {
+            smithay::wayland::compositor::with_surface_tree_downward(
+                toplevel.wl_surface(),
+                (),
+                |_, _, &()| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+                |surface, _, &()| removed.leave(surface),
+                |_, _, &()| true,
+            );
+        }
+        self.sync_outputs();
+        true
     }
 
     pub(crate) fn emit(
@@ -208,6 +298,7 @@ impl State {
         let reload = output.effects.contains(&Effect::ReloadConfig);
         if !output.effects.is_empty() {
             xdg::apply(self, &output.effects);
+            self.sync_surface_outputs();
         }
         if let Some((prev_active, prev_layouts)) = before {
             let active = self.core.active_group_id();
@@ -310,6 +401,7 @@ impl State {
             Ok(effects) => {
                 self.seat.keys.replace_from(prepared.keys);
                 xdg::apply(self, &effects);
+                self.sync_surface_outputs();
                 let active = self.core.active_group().map(|g| g.name.as_str());
                 let switched = active != prev_active.as_deref();
                 let mut changed = Vec::new();
@@ -348,30 +440,15 @@ impl State {
         }
     }
 
-    /// Feed a new output size through Core, reconfigure windows, and notify bound outputs.
+    /// Feed a new primary output size through Core, reconfigure windows, and notify clients.
     pub(crate) fn resize_output(&mut self, size: OutputSize) {
-        if self.output_size == size {
+        let Some(id) = self.outputs.primary_id() else {
+            return;
+        };
+        if !self.outputs.resize(id, size, outputs::DEFAULT_REFRESH_MHZ) {
             return;
         }
-        self.output_size = size;
-        let effects = self.core.handle(Event::Resize(size));
-        xdg::apply(self, &effects);
-        self.outputs.retain(|weak| {
-            let Ok(wl) = weak.upgrade() else {
-                return false;
-            };
-            send_mode(&wl, size);
-            if wl.version() >= 2 {
-                wl.done();
-            }
-            true
-        });
-        self.dirty = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn output_count(&self) -> usize {
-        self.outputs.len()
+        self.sync_outputs();
     }
 
     #[cfg(test)]
@@ -618,6 +695,8 @@ impl CompositorHandler for State {
         drain_cached_buffers(surface, true);
         on_commit_buffer_handler::<Self>(surface);
         xdg::commit(self, surface);
+        self.proto.on_commit(surface);
+        self.sync_surface_outputs();
         if !is_sync_subsurface(surface) && self.windows.is_visible_tree(surface) {
             self.dirty = true;
         }
@@ -702,72 +781,9 @@ delegate_dispatch!(State: [WlRegion: RegionUserData] => CompositorState);
 delegate_dispatch!(State: [WlCallback: ()] => CompositorState);
 delegate_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
 
-struct Output {
-    name: String,
-    model: &'static str,
-    description: &'static str,
-}
+impl OutputHandler for State {}
 
-fn send_mode(wl: &WlOutput, size: OutputSize) {
-    let (width, height) = size.dimensions();
-    wl.mode(
-        wl_output::Mode::Current | wl_output::Mode::Preferred,
-        width,
-        height,
-        60_000,
-    );
-}
-
-impl GlobalDispatch<WlOutput, Output> for State {
-    fn bind(
-        state: &mut Self,
-        _: &DisplayHandle,
-        _: &Client,
-        resource: New<WlOutput>,
-        output: &Output,
-        init: &mut DataInit<'_, Self>,
-    ) {
-        let wl = init.init(resource, ());
-        wl.geometry(
-            0,
-            0,
-            0,
-            0,
-            wl_output::Subpixel::Unknown,
-            "Qtile".into(),
-            output.model.into(),
-            wl_output::Transform::Normal,
-        );
-        send_mode(&wl, state.output_size);
-        if wl.version() >= 4 {
-            wl.name(output.name.clone());
-            wl.description(output.description.into());
-        }
-        if wl.version() >= 2 {
-            wl.scale(1);
-            wl.done();
-        }
-        state.outputs.push(wl.downgrade());
-    }
-}
-
-impl Dispatch<WlOutput, ()> for State {
-    // The only request is release. The protocol library destroys the resource.
-    fn request(
-        _: &mut Self,
-        _: &Client,
-        _: &WlOutput,
-        _: wl_output::Request,
-        _: &(),
-        _: &DisplayHandle,
-        _: &mut DataInit<'_, Self>,
-    ) {
-    }
-
-    fn destroyed(state: &mut Self, _: ClientId, resource: &WlOutput, _: &()) {
-        state.outputs.retain(|weak| weak.id() != resource.id());
-    }
-}
+delegate_output!(State);
 
 struct LockFile {
     file: Option<File>,
@@ -937,8 +953,10 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
     drain_dead_clients(display, state);
     loop {
         xdg::reap_dead(state);
+        state.sync_surface_outputs();
         seat::clear_dead_focus(state);
         reap_children(state);
+        state.outputs.cleanup();
         display.flush_clients()?;
         if !drain_dead_clients(display, state) {
             return Ok(());
@@ -1010,19 +1028,8 @@ pub(crate) fn attach_display<D: 'static>(
     Ok(())
 }
 
-#[derive(Default)]
-struct LoopFlags {
-    stop: bool,
-    tick: bool,
-    reload: bool,
-    #[cfg(feature = "test-input")]
-    input: Vec<seat::SeatEvent>,
-    #[cfg(feature = "test-input")]
-    input_error: Option<String>,
-}
-
 #[cfg(feature = "test-input")]
-fn attach_test_input(handle: &LoopHandle<'_, LoopFlags>) -> Result<(), Box<dyn Error>> {
+fn attach_test_input(handle: &LoopHandle<'static, State>) -> Result<(), Box<dyn Error>> {
     use std::{
         io::{BufRead, BufReader, Read},
         thread,
@@ -1036,13 +1043,13 @@ fn attach_test_input(handle: &LoopHandle<'_, LoopFlags>) -> Result<(), Box<dyn E
     }
     let (tx, rx) = calloop::channel::sync_channel::<Result<seat::SeatEvent, String>>(256);
     handle
-        .insert_source(rx, |msg, _, flags| {
+        .insert_source(rx, |msg, _, state| {
             if let calloop::channel::Event::Msg(item) = msg {
                 match item {
-                    Ok(event) => flags.input.push(event),
+                    Ok(event) => state.loop_state.input.push(event),
                     Err(err) => {
-                        flags.input_error = Some(err);
-                        flags.stop = true;
+                        state.loop_state.input_error = Some(err);
+                        state.loop_state.stop = true;
                     }
                 }
             }
@@ -1087,24 +1094,30 @@ fn attach_test_input(handle: &LoopHandle<'_, LoopFlags>) -> Result<(), Box<dyn E
 
 /// Announce the bound socket to the launcher on its dedicated pipe.
 pub fn run(
-    size: OutputSize,
+    sizes: &[OutputSize],
     core: Core,
     keys: KeyMatcher<KeyAction>,
     config_path: PathBuf,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
-    let mut events = EventLoop::<LoopFlags>::try_new()?;
+    if sizes.is_empty() {
+        return Err("expected at least one output".into());
+    }
+    let mut events = EventLoop::<State>::try_new()?;
     let handle = events.handle();
-    attach_signals(&handle, |flags| flags.stop = true)?;
+    attach_signals(&handle, |state| state.loop_state.stop = true)?;
     let mut display = Display::<State>::new()?;
     let runtime = runtime_dir()?;
     let listener = listen_in(&runtime, None)?;
     let name = listener.name().to_owned();
     let mut ipc = ipc::IpcRuntime::bind_env(&name, &handle)?;
-    let mut state = State::new(&display.handle(), name.clone(), size, core, debug_log())?;
+    let mut state =
+        State::new_with_outputs(&display.handle(), name.clone(), sizes, core, debug_log())?;
     state.configure_input(keys, child_env(&name, &runtime));
-    state.attach_reload(&handle, config_path, |flags| flags.reload = true)?;
-    let mut backend = Headless::new(size)?;
+    state.attach_reload(&handle, config_path, |state| {
+        state.loop_state.reload = true;
+    })?;
+    let mut backend = Headless::new_for(&state.outputs)?;
     attach_display(&handle, listener, &display, &state)?;
     #[cfg(feature = "test-input")]
     attach_test_input(&handle)?;
@@ -1112,13 +1125,12 @@ pub fn run(
     backend.present(&mut state)?;
     writeln!(ready, "{name}")?;
     ready.flush()?;
-    let mut flags = LoopFlags::default();
-    while !flags.stop {
-        backend.schedule(&handle, state.dirty, |flags| flags.tick = true)?;
-        events.dispatch(None, &mut flags)?;
+    while !state.loop_state.stop {
+        backend.schedule(&handle, state.dirty, |state| state.loop_state.tick = true)?;
+        events.dispatch(None, &mut state)?;
         step(&mut display, &mut state)?;
-        if !flags.stop
-            && mem::take(&mut flags.reload)
+        if !state.loop_state.stop
+            && mem::take(&mut state.loop_state.reload)
             && let Some(outcome) = state.poll_reload()
         {
             // Flush Wayland configures and focus before replying to a waiting IPC caller.
@@ -1126,18 +1138,18 @@ pub fn run(
             ipc.finish_reload(outcome)?;
         }
         #[cfg(feature = "test-input")]
-        if !flags.stop && !flags.input.is_empty() {
-            for event in mem::take(&mut flags.input) {
+        if !state.loop_state.stop && !state.loop_state.input.is_empty() {
+            for event in mem::take(&mut state.loop_state.input) {
                 seat::handle_event(&mut state, event);
             }
             step(&mut display, &mut state)?;
         }
-        let ipc_handled = if !flags.stop {
+        let ipc_handled = if !state.loop_state.stop {
             ipc.service(&mut state)?
         } else {
             false
         };
-        if !flags.stop && mem::take(&mut flags.tick) {
+        if !state.loop_state.stop && mem::take(&mut state.loop_state.tick) {
             backend.on_tick(&mut state)?;
             // Flush frame callbacks and reap any client killed by a bad SHM map during render.
             step(&mut display, &mut state)?;
@@ -1148,7 +1160,7 @@ pub fn run(
         }
     }
     #[cfg(feature = "test-input")]
-    if let Some(err) = flags.input_error {
+    if let Some(err) = state.loop_state.input_error.take() {
         return Err(err.into());
     }
     Ok(())

@@ -1,0 +1,338 @@
+//! Smithay `Output` (v4) management, logical geometry, and surface enter/leave tracking.
+
+use crate::display::State;
+use qtile_core::{OutputId, OutputInfo, OutputSize, Rect, Struts, layout::Placement};
+use smithay::{
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::wayland_server::{
+        DisplayHandle, backend::GlobalId, protocol::wl_surface::WlSurface,
+    },
+    utils::{Size, Transform},
+    wayland::compositor::{self, TraversalAction},
+};
+
+pub(crate) const DEFAULT_REFRESH_MHZ: i32 = 60_000;
+
+/// Compute the logical output size matching `zxdg_output_v1` (divide by scale, round, transform).
+pub(crate) fn logical_size(
+    physical: OutputSize,
+    scale: f64,
+    transform: Transform,
+) -> Option<OutputSize> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let phys: Size<i32, smithay::utils::Physical> = physical.dimensions().into();
+    let scaled = phys.to_f64().to_logical(scale).to_i32_round::<i32>();
+    let transformed = transform.transform_size(scaled);
+    OutputSize::new(transformed.w.max(1), transformed.h.max(1))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OutputSpec {
+    pub(crate) name: String,
+    pub(crate) make: &'static str,
+    pub(crate) model: &'static str,
+    pub(crate) serial: Option<String>,
+    pub(crate) size: OutputSize,
+    pub(crate) refresh: i32,
+    pub(crate) location: (i32, i32),
+    pub(crate) scale: Scale,
+    pub(crate) transform: Transform,
+}
+
+impl OutputSpec {
+    pub(crate) fn new(name: String, model: &'static str, size: OutputSize) -> Self {
+        Self {
+            name,
+            make: "Qtile",
+            model,
+            serial: None,
+            size,
+            refresh: DEFAULT_REFRESH_MHZ,
+            location: (0, 0),
+            scale: Scale::Integer(1),
+            transform: Transform::Normal,
+        }
+    }
+}
+
+/// Arrange headless outputs left-to-right; preserve `base_name` on the primary output.
+pub(crate) fn layout_headless_specs(base_name: &str, sizes: &[OutputSize]) -> Vec<OutputSpec> {
+    let mut x = 0i32;
+    sizes
+        .iter()
+        .enumerate()
+        .map(|(idx, &size)| {
+            let name = if idx == 0 {
+                base_name.to_owned()
+            } else {
+                format!("{base_name}-{}", idx + 1)
+            };
+            let mut spec = OutputSpec::new(name, "Headless", size);
+            spec.location = (x, 0);
+            x = x.saturating_add(size.dimensions().0);
+            spec
+        })
+        .collect()
+}
+
+pub(crate) struct ManagedOutput {
+    pub(crate) id: OutputId,
+    pub(crate) output: Output,
+    global: GlobalId,
+    make: &'static str,
+    model: &'static str,
+    serial: Option<String>,
+}
+
+impl ManagedOutput {
+    pub(crate) fn logical_rect(&self) -> Option<Rect> {
+        let mode = self.output.current_mode()?;
+        let phys = OutputSize::new(mode.size.w, mode.size.h)?;
+        let scale = self.output.current_scale().fractional_scale();
+        let size = logical_size(phys, scale, self.output.current_transform())?;
+        let loc = self.output.current_location();
+        Some(Rect {
+            x: loc.x,
+            y: loc.y,
+            size,
+        })
+    }
+
+    pub(crate) fn info(&self) -> Option<OutputInfo> {
+        let rect = self.logical_rect()?;
+        Some(OutputInfo {
+            id: self.id,
+            port: Some(self.output.name()),
+            make: Some(self.make.to_owned()),
+            model: Some(self.model.to_owned()),
+            serial: self.serial.clone(),
+            rect,
+            reserved: Struts::default(),
+        })
+    }
+}
+
+pub(crate) struct Outputs {
+    next_id: u64,
+    entries: Vec<ManagedOutput>,
+}
+
+impl Outputs {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_id: 1,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add(&mut self, display: &DisplayHandle, spec: OutputSpec) -> OutputId {
+        let id = OutputId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        let output = Output::new(
+            spec.name,
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: spec.make.to_owned(),
+                model: spec.model.to_owned(),
+            },
+        );
+        let mode = Mode {
+            size: spec.size.dimensions().into(),
+            refresh: spec.refresh,
+        };
+        output.set_preferred(mode);
+        output.change_current_state(
+            Some(mode),
+            Some(spec.transform),
+            Some(spec.scale),
+            Some(spec.location.into()),
+        );
+        let global = output.create_global::<State>(display);
+        self.entries.push(ManagedOutput {
+            id,
+            output,
+            global,
+            make: spec.make,
+            model: spec.model,
+            serial: spec.serial,
+        });
+        id
+    }
+
+    #[allow(dead_code)] // Hook for output hotplug removal in DRM track.
+    pub(crate) fn remove(&mut self, display: &DisplayHandle, id: OutputId) -> Option<Output> {
+        let idx = self.entries.iter().position(|e| e.id == id)?;
+        let entry = self.entries.remove(idx);
+        display.remove_global::<State>(entry.global);
+        Some(entry.output)
+    }
+
+    pub(crate) fn primary_id(&self) -> Option<OutputId> {
+        self.entries.first().map(|e| e.id)
+    }
+
+    pub(crate) fn entries(&self) -> &[ManagedOutput] {
+        &self.entries
+    }
+
+    /// Replace the active mode of `id`, dropping the prior mode so late binders stay concise.
+    pub(crate) fn resize(&self, id: OutputId, size: OutputSize, refresh: i32) -> bool {
+        let Some(entry) = self.entries.iter().find(|e| e.id == id) else {
+            return false;
+        };
+        let next = Mode {
+            size: size.dimensions().into(),
+            refresh,
+        };
+        let prev = entry.output.current_mode();
+        if prev == Some(next) {
+            return false;
+        }
+        entry.output.set_preferred(next);
+        entry
+            .output
+            .change_current_state(Some(next), None, None, None);
+        if let Some(old) = prev {
+            entry.output.delete_mode(old);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure(
+        &self,
+        id: OutputId,
+        mode: Option<Mode>,
+        scale: Option<Scale>,
+        transform: Option<Transform>,
+        location: Option<(i32, i32)>,
+    ) -> bool {
+        let Some(entry) = self.entries.iter().find(|e| e.id == id) else {
+            return false;
+        };
+        if let Some(m) = mode {
+            entry.output.set_preferred(m);
+        }
+        entry
+            .output
+            .change_current_state(mode, transform, scale, location.map(Into::into));
+        true
+    }
+
+    pub(crate) fn infos(&self) -> Vec<OutputInfo> {
+        self.entries
+            .iter()
+            .filter_map(ManagedOutput::info)
+            .collect()
+    }
+
+    /// Update `wl_surface.enter`/`leave` and v6 preferred buffer scale/transform for a tree.
+    pub(crate) fn sync_surface_tree(&self, root: &WlSurface, placement: Option<Placement>) {
+        let bounds = placement.map(placement_bounds);
+        let mut entered = Vec::new();
+        let mut scale = 1i32;
+        let mut transform = Transform::Normal;
+        for entry in &self.entries {
+            let inside = bounds
+                .zip(entry.logical_rect())
+                .is_some_and(|(b, r)| rects_intersect(b, r));
+            if inside {
+                entered.push(&entry.output);
+                let out_scale = entry.output.current_scale().integer_scale().max(1);
+                if entered.len() == 1 {
+                    transform = entry.output.current_transform();
+                }
+                scale = scale.max(out_scale);
+            }
+        }
+        compositor::with_surface_tree_downward(
+            root,
+            (),
+            |_, _, &()| TraversalAction::DoChildren(()),
+            |surface, states, &()| {
+                for entry in &self.entries {
+                    if entered.contains(&&entry.output) {
+                        entry.output.enter(surface);
+                    } else {
+                        entry.output.leave(surface);
+                    }
+                }
+                compositor::send_surface_state(surface, states, scale, transform);
+            },
+            |_, _, &()| true,
+        );
+    }
+
+    pub(crate) fn cleanup(&self) {
+        for entry in &self.entries {
+            entry.output.cleanup();
+        }
+    }
+}
+
+fn placement_bounds(p: Placement) -> (i64, i64, i64, i64) {
+    let (w, h) = p.size.dimensions();
+    let b = i64::from(p.border);
+    let x0 = i64::from(p.x);
+    let y0 = i64::from(p.y);
+    (
+        x0,
+        y0,
+        x0.saturating_add(i64::from(w)).saturating_add(2 * b),
+        y0.saturating_add(i64::from(h)).saturating_add(2 * b),
+    )
+}
+
+fn rects_intersect((ax0, ay0, ax1, ay1): (i64, i64, i64, i64), r: Rect) -> bool {
+    let (rw, rh) = r.size.dimensions();
+    let bx0 = i64::from(r.x);
+    let by0 = i64::from(r.y);
+    let bx1 = bx0.saturating_add(i64::from(rw));
+    let by1 = by0.saturating_add(i64::from(rh));
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_size_applies_scale_transform_and_rejects_bad_scale() -> Result<(), &'static str> {
+        let phys = OutputSize::new(1024, 768).ok_or("invalid size")?;
+        assert_eq!(
+            logical_size(phys, 1.0, Transform::Normal).map(OutputSize::dimensions),
+            Some((1024, 768))
+        );
+        assert_eq!(
+            logical_size(phys, 2.0, Transform::_90).map(OutputSize::dimensions),
+            Some((384, 512))
+        );
+        assert_eq!(
+            logical_size(phys, 1.25, Transform::Flipped270).map(OutputSize::dimensions),
+            Some((614, 819))
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(logical_size(phys, bad, Transform::Normal), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn layout_headless_specs_places_outputs_side_by_side() -> Result<(), &'static str> {
+        let s1 = OutputSize::new(800, 600).ok_or("invalid s1")?;
+        let s2 = OutputSize::new(1024, 768).ok_or("invalid s2")?;
+        let specs = layout_headless_specs("qtile-1", &[s1, s2]);
+        assert_eq!(specs.len(), 2);
+        let first = specs.first().ok_or("missing first")?;
+        let second = specs.get(1).ok_or("missing second")?;
+        assert_eq!((first.name.as_str(), first.location), ("qtile-1", (0, 0)));
+        assert_eq!(
+            (second.name.as_str(), second.location),
+            ("qtile-1-2", (800, 0))
+        );
+        Ok(())
+    }
+}

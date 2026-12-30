@@ -15,13 +15,50 @@ use smithay::{
     desktop::utils::bbox_from_surface_tree,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     render_elements,
-    utils::{Physical, Rectangle, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{
         compositor::{self, SurfaceAttributes, TraversalAction},
         shell::xdg::SurfaceCachedState,
     },
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{array, collections::BTreeMap, time::Duration};
+
+/// Shared 12-layer compositor Z-order matching `qw/server.c:1307-1318` (bottom to top).
+#[allow(dead_code)] // Non-Layout slots are populated by Phase 2 layer, popup, drag, and lock tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Layer {
+    Background = 0,
+    Bottom,
+    KeepBelow,
+    Layout,
+    KeepAbove,
+    Max,
+    Fullscreen,
+    BringToFront,
+    Top,
+    Overlay,
+    DragIcon,
+    Lock,
+}
+
+impl Layer {
+    pub(crate) const COUNT: usize = 12;
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; Self::COUNT] = [
+        Self::Background,
+        Self::Bottom,
+        Self::KeepBelow,
+        Self::Layout,
+        Self::KeepAbove,
+        Self::Max,
+        Self::Fullscreen,
+        Self::BringToFront,
+        Self::Top,
+        Self::Overlay,
+        Self::DragIcon,
+        Self::Lock,
+    ];
+}
 
 // shortcut: fixed background and border colors, read layout colors from config in phase 2.
 pub(crate) const BACKGROUND_ARGB: u32 = 0xff0f_1217;
@@ -71,12 +108,22 @@ fn clip_rect(x: i64, y: i64, w: i64, h: i64, bounds: (i32, i32)) -> Option<Rect>
 }
 
 /// Compute clipped content and four disjoint border strips (top, bottom, left, right).
+#[cfg(test)]
 pub(crate) fn window_rects(
     placement: Placement,
     bounds: (i32, i32),
 ) -> (Option<Rect>, [Option<Rect>; 4]) {
+    window_rects_at(placement, (0, 0), bounds)
+}
+
+pub(crate) fn window_rects_at(
+    placement: Placement,
+    origin: (i32, i32),
+    bounds: (i32, i32),
+) -> (Option<Rect>, [Option<Rect>; 4]) {
     let (pw, ph) = placement.size.dimensions();
-    let (x, y) = (i64::from(placement.x), i64::from(placement.y));
+    let x = i64::from(placement.x) - i64::from(origin.0);
+    let y = i64::from(placement.y) - i64::from(origin.1);
     let (w, h, b) = (i64::from(pw), i64::from(ph), i64::from(placement.border));
     let outer_w = w + 2 * b;
     let content = clip_rect(x + b, y + b, w, h, bounds);
@@ -102,22 +149,52 @@ pub(crate) fn clamp_geometry_origin(surface: &WlSurface) -> Option<(i32, i32)> {
 
 pub(crate) struct Scene {
     size: OutputSize,
+    origin: (i32, i32),
+    scale: f64,
     transform: Transform,
     tracker: OutputDamageTracker,
     borders: BTreeMap<WindowId, [SolidColorBuffer; 4]>,
     damage: Vec<Rect>,
 }
 
+fn to_physical_point(p: (i32, i32), scale: f64) -> Point<i32, Physical> {
+    Point::<i32, Logical>::from(p)
+        .to_f64()
+        .to_physical(scale)
+        .to_i32_round()
+}
+
+fn to_physical_rect(r: Rect, scale: f64) -> Rect {
+    let loc = to_physical_point((r.loc.x, r.loc.y), scale);
+    let size = Size::<i32, Logical>::from((r.size.w, r.size.h))
+        .to_f64()
+        .to_physical(scale)
+        .to_i32_round();
+    Rectangle::new(loc, size)
+}
+
 impl Scene {
+    #[cfg(test)]
     pub(crate) fn new(size: OutputSize) -> Self {
-        Self::with_transform(size, Transform::Normal)
+        Self::with_output(size, (0, 0), SCALE, Transform::Normal)
     }
 
     pub(crate) fn with_transform(size: OutputSize, transform: Transform) -> Self {
+        Self::with_output(size, (0, 0), SCALE, transform)
+    }
+
+    pub(crate) fn with_output(
+        size: OutputSize,
+        origin: (i32, i32),
+        scale: f64,
+        transform: Transform,
+    ) -> Self {
         Self {
             size,
+            origin,
+            scale,
             transform,
-            tracker: OutputDamageTracker::new(size.dimensions(), SCALE, transform),
+            tracker: OutputDamageTracker::new(size.dimensions(), scale, transform),
             borders: BTreeMap::new(),
             damage: Vec::new(),
         }
@@ -125,9 +202,26 @@ impl Scene {
 
     /// Reset damage tracking for a new output size while keeping persistent border buffers.
     pub(crate) fn resize(&mut self, size: OutputSize) {
-        if self.size != size {
+        self.set_output_state(size, self.origin, self.scale, self.transform);
+    }
+
+    pub(crate) fn set_output_state(
+        &mut self,
+        size: OutputSize,
+        origin: (i32, i32),
+        scale: f64,
+        transform: Transform,
+    ) {
+        if self.size != size
+            || self.origin != origin
+            || (self.scale - scale).abs() > f64::EPSILON
+            || self.transform != transform
+        {
             self.size = size;
-            self.tracker = OutputDamageTracker::new(size.dimensions(), SCALE, self.transform);
+            self.origin = origin;
+            self.scale = scale;
+            self.transform = transform;
+            self.tracker = OutputDamageTracker::new(size.dimensions(), scale, transform);
             self.damage.clear();
         }
     }
@@ -144,22 +238,31 @@ impl Scene {
         target: &mut R::Framebuffer<'_>,
         age: usize,
         windows: &Windows,
-        allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>) -> bool,
+        allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
     ) -> Result<(bool, RenderElementStates), damage::Error<R::Error>>
     where
         R: Renderer + ImportAll,
         R::TextureId: Clone + 'static,
     {
-        let bounds = self.size.dimensions();
+        let bounds = crate::outputs::logical_size(self.size, self.scale, self.transform)
+            .unwrap_or(self.size)
+            .dimensions();
         let visible: Vec<SceneWindow<'_>> = windows.visible_top_down().collect();
         self.borders.retain(|id, _| {
             visible
                 .iter()
                 .any(|w| w.id == *id && w.placement.border > 0)
         });
-        let mut elements: Vec<SceneElement<R>> = Vec::new();
+        let mut layers: [Vec<SceneElement<R>>; Layer::COUNT] = array::from_fn(|_| Vec::new());
+        // Phase 2 layer-shell, popups, drag icon, and session-lock modules insert into their slots.
+        let scale = self.scale;
+        let out_scale = Scale::from(scale);
+        let origin = self.origin;
         for win in &visible {
-            let (content, strips) = window_rects(win.placement, bounds);
+            let Some(slot) = layers.get_mut(Layer::Layout as usize) else {
+                continue;
+            };
+            let (content, strips) = window_rects_at(win.placement, origin, bounds);
             if win.placement.border > 0 {
                 let color = if win.focused {
                     BORDER_FOCUS
@@ -170,11 +273,11 @@ impl Scene {
                 for (buf, rect) in bufs.iter_mut().zip(strips) {
                     if let Some(rect) = rect {
                         buf.update((rect.size.w, rect.size.h), color);
-                        elements.push(
+                        slot.push(
                             SolidColorRenderElement::from_buffer(
                                 buf,
-                                rect.loc,
-                                SCALE,
+                                to_physical_point((rect.loc.x, rect.loc.y), scale),
+                                scale,
                                 1.0,
                                 Kind::Unspecified,
                             )
@@ -189,27 +292,33 @@ impl Scene {
             let bbox = || bbox_from_surface_tree(win.surface, (0, 0)).loc.into();
             let (gx, gy) = win.origin.unwrap_or_else(bbox);
             let b = i64::from(win.placement.border);
-            let sx = i64::from(win.placement.x) + b - i64::from(gx);
-            let sy = i64::from(win.placement.y) + b - i64::from(gy);
+            let sx = i64::from(win.placement.x) - i64::from(origin.0) + b - i64::from(gx);
+            let sy = i64::from(win.placement.y) - i64::from(origin.1) + b - i64::from(gy);
             let (Ok(sx), Ok(sy)) = (i32::try_from(sx), i32::try_from(sy)) else {
                 continue;
             };
             let tree: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
                 renderer,
                 win.surface,
-                (sx, sy),
-                SCALE,
+                to_physical_point((sx, sy), scale),
+                scale,
                 1.0,
                 Kind::Unspecified,
             );
+            let content_phys = to_physical_rect(content, scale);
             for elem in tree {
-                if let Some(cropped) = CropRenderElement::from_element(elem, SCALE, content)
-                    && allow(&cropped)
+                if let Some(cropped) = CropRenderElement::from_element(elem, scale, content_phys)
+                    && allow(&cropped, out_scale)
                 {
-                    elements.push(cropped.into());
+                    slot.push(cropped.into());
                 }
             }
         }
+        let elements: Vec<SceneElement<R>> = layers
+            .into_iter()
+            .rev()
+            .flat_map(IntoIterator::into_iter)
+            .collect();
         self.damage.clear();
         let result = self
             .tracker
@@ -241,5 +350,46 @@ pub(crate) fn send_frames(windows: &Windows, shown: &RenderElementStates, elapse
             },
             |_, _, &()| true,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layers_match_baseline_z_order_and_window_rects_offset_by_origin() {
+        assert_eq!(
+            Layer::ALL,
+            [
+                Layer::Background,
+                Layer::Bottom,
+                Layer::KeepBelow,
+                Layer::Layout,
+                Layer::KeepAbove,
+                Layer::Max,
+                Layer::Fullscreen,
+                Layer::BringToFront,
+                Layer::Top,
+                Layer::Overlay,
+                Layer::DragIcon,
+                Layer::Lock,
+            ]
+        );
+        for pair in Layer::ALL.windows(2) {
+            assert!(pair.first() < pair.get(1));
+        }
+        let Some(size) = OutputSize::new(10, 10) else {
+            return;
+        };
+        let p = Placement {
+            x: 800,
+            y: 0,
+            border: 0,
+            size,
+        };
+        assert_eq!(window_rects_at(p, (0, 0), (800, 600)).0, None);
+        let local = window_rects_at(p, (800, 0), (1024, 768)).0;
+        assert_eq!(local, Some(Rectangle::new((0, 0).into(), (10, 10).into())));
     }
 }

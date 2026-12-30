@@ -22,6 +22,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from build_cli import build_cli
+import session_cases
 
 ROOT = Path(__file__).resolve().parent.parent
 # Minimum global versions required by foot (xdg_wm_base >= 2 for tiled states).
@@ -234,6 +235,54 @@ def registry(directory, binary):
         inspect(env, first)
     require(list(directory.iterdir()) == [cache], "unexpected runtime files")
     print("Concurrent servers, early disconnect, idle and cleanup passed")
+
+
+def outputs_check(directory, binary):
+    cache, env = private_env(directory)
+    cfg = directory / "dual.toml"
+    cfg.write_text(
+        "[[screen]]\nwidth = 800\nheight = 600\n"
+        "[[screen]]\nwidth = 1024\nheight = 768\n"
+        '[[group]]\nname = "a"\n'
+        '[[group]]\nname = "b"\n'
+        '[[layout]]\ntype = "max"\n'
+    )
+    with server(env, binary, config=cfg) as (name, _, _):
+        probe_env = dict(env, WAYLAND_DISPLAY=name)
+        probe_env.pop("WAYLAND_DEBUG", None)
+        result = subprocess.run(
+            ["wayland-info"],
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        text = result.stdout
+        seen = {}
+        for iface, version in INTERFACE_RE.findall(text):
+            seen.setdefault(iface, []).append(int(version))
+        require(seen.get("wl_compositor") == [6], f"wl_compositor: {seen.get('wl_compositor')}")
+        require(
+            seen.get("zxdg_output_manager_v1") == [3],
+            f"zxdg_output_manager_v1: {seen.get('zxdg_output_manager_v1')}",
+        )
+        require(seen.get("wl_output") == [4, 4], f"wl_output: {seen.get('wl_output')}")
+        lines = {line.strip() for line in text.splitlines()}
+        require(f"name: {name}" in lines and f"name: {name}-2" in lines, text)
+        require(re.search(r"width: 800 px, height: 600 px", text), text)
+        require(re.search(r"width: 1024 px, height: 768 px", text), text)
+        screens = json.loads(cmd_obj(binary, env, name, "-o", "root", "-f", "get_screens"))
+        require(
+            len(screens) == 2
+            and (screens[0]["x"], screens[0]["y"], screens[0]["width"], screens[0]["height"])
+            == (0, 0, 800, 600)
+            and (screens[1]["x"], screens[1]["y"], screens[1]["width"], screens[1]["height"])
+            == (800, 0, 1024, 768),
+            f"unexpected screens: {screens}",
+        )
+    require(list(directory.iterdir()) == [cache, cfg], "unexpected runtime files")
+    print("Headless outputs passed (wl_compositor=6, zxdg_output_manager_v1=3, wl_output=[4, 4])")
 
 
 def globals_check(directory, binary):
@@ -3936,6 +3985,7 @@ if __name__ == "__main__":
     cases = {
         ("headless", "registry"): registry,
         ("headless", "globals"): globals_check,
+        ("headless", "outputs"): outputs_check,
         ("headless", "map"): map_check,
         ("headless", "pixels"): pixels_check,
         ("headless", "ipc"): ipc_check,
@@ -3950,12 +4000,14 @@ if __name__ == "__main__":
         ("nested", "reload"): nested_reload,
         ("nested", "acceptance"): nested_acceptance,
     }
+    cases.update(session_cases.load_cases())
     try:
         key, inspect_seconds = parse_cli_args(sys.argv[1:], cases)
     except ValueError:
         sys.exit(
-            "usage: session headless registry|globals|map|pixels|ipc|route|keys|events|reload"
-            "|acceptance | nested resize|qticc|keys|reload|acceptance [--inspect-seconds SECONDS]"
+            "usage: session headless registry|globals|outputs|map|pixels|ipc|route|keys|events"
+            "|reload|acceptance | nested resize|qticc|keys|reload|acceptance "
+            "[--inspect-seconds SECONDS]"
         )
     features = ("test-input",) if key in {("headless", "keys"), ("headless", "reload")} else ()
     binary = build_cli(features=features)

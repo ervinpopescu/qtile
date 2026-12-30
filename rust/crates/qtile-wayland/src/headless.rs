@@ -1,13 +1,14 @@
 //! Offscreen Pixman backend driven by an on-demand 16 ms frame timer.
 use crate::{
     display::State,
+    outputs::Outputs,
     render::{self, Scene},
 };
 use calloop::{
     LoopHandle,
     timer::{TimeoutAction, Timer},
 };
-use qtile_core::OutputSize;
+use qtile_core::{OutputId, OutputSize};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -29,33 +30,98 @@ use std::{
 const FORMAT: Fourcc = Fourcc::Argb8888;
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
-pub(crate) struct Headless {
-    renderer: PixmanRenderer,
+struct OutputTarget {
+    id: OutputId,
     buffer: Image<'static, 'static>,
     size: OutputSize,
     scene: Scene,
-    start: Instant,
     has_frame: bool,
-    armed: bool,
-    seq: u64,
     last_sample: Option<[u32; 2]>,
 }
 
+pub(crate) struct Headless {
+    renderer: PixmanRenderer,
+    targets: Vec<OutputTarget>,
+    start: Instant,
+    armed: bool,
+    seq: u64,
+}
+
 impl Headless {
+    #[cfg(test)]
     pub(crate) fn new(size: OutputSize) -> Result<Self, Box<dyn Error>> {
         let mut renderer = PixmanRenderer::new()?;
         let buffer = renderer.create_buffer(FORMAT, size.dimensions().into())?;
         Ok(Self {
             renderer,
-            buffer,
-            size,
-            scene: Scene::new(size),
+            targets: vec![OutputTarget {
+                id: OutputId(1),
+                buffer,
+                size,
+                scene: Scene::new(size),
+                has_frame: false,
+                last_sample: None,
+            }],
             start: Instant::now(),
-            has_frame: false,
             armed: false,
             seq: 0,
-            last_sample: None,
         })
+    }
+
+    pub(crate) fn new_for(outputs: &Outputs) -> Result<Self, Box<dyn Error>> {
+        let mut headless = Self {
+            renderer: PixmanRenderer::new()?,
+            targets: Vec::new(),
+            start: Instant::now(),
+            armed: false,
+            seq: 0,
+        };
+        headless.sync_targets(outputs)?;
+        Ok(headless)
+    }
+
+    fn sync_targets(&mut self, outputs: &Outputs) -> Result<(), Box<dyn Error>> {
+        let desired: Vec<_> = outputs
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let mode = entry.output.current_mode()?;
+                let size = OutputSize::new(mode.size.w, mode.size.h)?;
+                let loc = entry.output.current_location();
+                let scale = entry.output.current_scale().fractional_scale();
+                let transform = entry.output.current_transform();
+                Some((entry.id, size, (loc.x, loc.y), scale, transform))
+            })
+            .collect();
+        self.targets
+            .retain(|target| desired.iter().any(|(id, ..)| *id == target.id));
+        for (id, size, origin, scale, transform) in desired {
+            if let Some(target) = self.targets.iter_mut().find(|t| t.id == id) {
+                if target.size != size {
+                    target.buffer = self
+                        .renderer
+                        .create_buffer(FORMAT, size.dimensions().into())?;
+                    target.size = size;
+                    target.has_frame = false;
+                }
+                target
+                    .scene
+                    .set_output_state(size, origin, scale, transform);
+            } else {
+                let buffer = self
+                    .renderer
+                    .create_buffer(FORMAT, size.dimensions().into())?;
+                self.targets.push(OutputTarget {
+                    id,
+                    buffer,
+                    size,
+                    scene: Scene::with_output(size, origin, scale, transform),
+                    has_frame: false,
+                    last_sample: None,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Arm at most one frame timer when the scene is dirty; stay idle otherwise.
@@ -83,60 +149,68 @@ impl Headless {
         self.present(state)
     }
 
-    /// Render pending damage, log changed debug samples, and send frame callbacks.
+    /// Render pending damage across all outputs, log primary debug samples, and send frame callbacks.
     pub(crate) fn present(&mut self, state: &mut State) -> Result<bool, Box<dyn Error>> {
         if !mem::take(&mut state.dirty) {
             return Ok(false);
         }
-        let age = usize::from(self.has_frame);
-        let mut target = self.renderer.bind(&mut self.buffer)?;
-        let (damaged, shown) = match self.scene.render(
-            &mut self.renderer,
-            &mut target,
-            age,
-            &state.windows,
-            fits_pixman,
-        ) {
-            Ok(out) => out,
-            Err(damage::Error::Rendering(
-                PixmanError::BufferAccessError(_)
-                | PixmanError::BufferDestroyed
-                | PixmanError::IncompleteBuffer { .. },
-            )) => {
-                // Smithay reset damage tracking and posted any SHM error; keep peers alive.
-                self.has_frame = false;
-                return Ok(false);
-            }
-            Err(err) => return Err(err.into()),
-        };
-        self.has_frame = true;
-        if damaged {
-            self.seq = self.seq.saturating_add(1);
-            if let Some(log) = state.log.as_mut() {
-                let (w, h) = self.size.dimensions();
-                // Sample left and right client halves to avoid the two-column border at w / 2.
-                let sample = [
-                    read_pixel(&mut self.renderer, &target, self.size, w / 4, h / 4)?,
-                    read_pixel(&mut self.renderer, &target, self.size, w / 2 + w / 4, h / 2)?,
-                ];
-                if self.last_sample != Some(sample) {
-                    self.last_sample = Some(sample);
-                    let [p0, p1] = sample;
-                    let line = format!("qtile: frame {} {p0:#010x} {p1:#010x}\n", self.seq);
-                    let _ = log.write_all(line.as_bytes());
+        self.sync_targets(&state.outputs)?;
+        let elapsed = self.start.elapsed();
+        let mut any_damaged = false;
+        for (idx, out) in self.targets.iter_mut().enumerate() {
+            let age = usize::from(out.has_frame);
+            let mut target = self.renderer.bind(&mut out.buffer)?;
+            let (damaged, shown) = match out.scene.render(
+                &mut self.renderer,
+                &mut target,
+                age,
+                &state.windows,
+                fits_pixman,
+            ) {
+                Ok(res) => res,
+                Err(damage::Error::Rendering(
+                    PixmanError::BufferAccessError(_)
+                    | PixmanError::BufferDestroyed
+                    | PixmanError::IncompleteBuffer { .. },
+                )) => {
+                    // Smithay reset damage tracking and posted any SHM error; keep other outputs live.
+                    out.has_frame = false;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            out.has_frame = true;
+            if damaged {
+                any_damaged = true;
+                self.seq = self.seq.saturating_add(1);
+                if idx == 0
+                    && let Some(log) = state.log.as_mut()
+                {
+                    let (w, h) = out.size.dimensions();
+                    // Sample left and right client halves to avoid the two-column border at w / 2.
+                    let sample = [
+                        read_pixel(&mut self.renderer, &target, out.size, w / 4, h / 4)?,
+                        read_pixel(&mut self.renderer, &target, out.size, w / 2 + w / 4, h / 2)?,
+                    ];
+                    if out.last_sample != Some(sample) {
+                        out.last_sample = Some(sample);
+                        let [p0, p1] = sample;
+                        let line = format!("qtile: frame {} {p0:#010x} {p1:#010x}\n", self.seq);
+                        let _ = log.write_all(line.as_bytes());
+                    }
                 }
             }
+            drop(target);
+            render::send_frames(&state.windows, &shown, elapsed);
         }
-        drop(target);
-        render::send_frames(&state.windows, &shown, self.start.elapsed());
-        Ok(damaged)
+        Ok(any_damaged)
     }
 }
 
 /// Replay Smithay's Pixman 16.16 transform (output `Transform::Normal`) to skip overflow.
-fn fits_pixman(elem: &impl Element) -> bool {
+fn fits_pixman(elem: &impl Element, scale: Scale<f64>) -> bool {
     let src = elem.src().to_i32_up::<i32>();
-    let dst = elem.geometry(Scale::from(render::SCALE));
+    let dst = elem.geometry(scale);
     let (nx, ny) = (dst.loc.x.saturating_neg(), dst.loc.y.saturating_neg());
     let fits = |vals: [i32; 4]| vals.into_iter().all(|v| i16::try_from(v).is_ok());
     if src.is_empty()
@@ -201,8 +275,18 @@ fn read_pixel(
 #[cfg(test)]
 impl Headless {
     pub(crate) fn pixel(&mut self, x: i32, y: i32) -> Result<u32, Box<dyn Error>> {
-        let target = self.renderer.bind(&mut self.buffer)?;
-        read_pixel(&mut self.renderer, &target, self.size, x, y)
+        self.output_pixel(0, x, y)
+    }
+
+    pub(crate) fn output_pixel(
+        &mut self,
+        index: usize,
+        x: i32,
+        y: i32,
+    ) -> Result<u32, Box<dyn Error>> {
+        let out = self.targets.get_mut(index).ok_or("missing output target")?;
+        let target = self.renderer.bind(&mut out.buffer)?;
+        read_pixel(&mut self.renderer, &target, out.size, x, y)
     }
 
     pub(crate) fn seq(&self) -> u64 {
