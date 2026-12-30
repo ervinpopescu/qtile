@@ -1,6 +1,6 @@
 //! Nested winit + GLES backend presenting the shared scene on a parent Wayland display.
 use crate::{
-    display::{self, BoundSocket, State},
+    display::{self, BoundSocket, LoopState, State},
     ipc,
     render::{self, Scene},
     seat::{self, SeatEvent},
@@ -75,7 +75,7 @@ impl Backend for WinitGraphicsBackend<GlesRenderer> {
         windows: &Windows,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
         let (renderer, mut target) = self.bind()?;
-        Ok(scene.render(renderer, &mut target, age, windows, |_| true)?)
+        Ok(scene.render(renderer, &mut target, age, windows, |_, _| true)?)
     }
 
     fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>> {
@@ -188,35 +188,24 @@ impl<P: WinitPump> EventSource for WinitSource<P> {
     }
 }
 
-#[derive(Default)]
-struct Pending {
-    stop: bool,
-    redraw: bool,
-    resize: Option<(i32, i32)>,
-    reload: bool,
-    input: Vec<SeatEvent>,
-}
-
-impl Pending {
-    fn record(&mut self, event: WinitEvent) {
-        match event {
-            WinitEvent::CloseRequested => self.stop = true,
-            WinitEvent::Redraw => self.redraw = true,
-            // shortcut: ignore winit scale_factor at fixed scale 1, wire output scale in phase 2.
-            // Wait for winit's frame-paced Redraw so EGL swap interval 1 cannot block on resize.
-            WinitEvent::Resized { size, .. } => self.resize = Some((size.w, size.h)),
-            WinitEvent::Focus(false) => self.input.push(SeatEvent::FocusLost),
-            WinitEvent::Focus(true) => {}
-            WinitEvent::Input(InputEvent::Keyboard { event }) => {
-                self.input.push(SeatEvent::Key {
-                    keycode: event.key_code(),
-                    state: event.state(),
-                    time: event.time_msec(),
-                });
-            }
-            // shortcut: drop nested pointer and touch events, forward them in phase 2 input parity.
-            WinitEvent::Input(_) => {}
+fn record_winit(loop_state: &mut LoopState, event: WinitEvent) {
+    match event {
+        WinitEvent::CloseRequested => loop_state.stop = true,
+        WinitEvent::Redraw => loop_state.redraw = true,
+        // shortcut: ignore winit scale_factor at fixed scale 1, wire output scale in phase 2.
+        // Wait for winit's frame-paced Redraw so EGL swap interval 1 cannot block on resize.
+        WinitEvent::Resized { size, .. } => loop_state.resize = Some((size.w, size.h)),
+        WinitEvent::Focus(false) => loop_state.input.push(SeatEvent::FocusLost),
+        WinitEvent::Focus(true) => {}
+        WinitEvent::Input(InputEvent::Keyboard { event }) => {
+            loop_state.input.push(SeatEvent::Key {
+                keycode: event.key_code(),
+                state: event.state(),
+                time: event.time_msec(),
+            });
         }
+        // shortcut: drop nested pointer and touch events, forward them in phase 2 input parity.
+        WinitEvent::Input(_) => {}
     }
 }
 
@@ -344,14 +333,14 @@ struct Session {
     log: Option<Box<dyn Write>>,
 }
 
-struct Sockets<'l> {
+struct Sockets {
     listener: BoundSocket,
-    ipc: ipc::IpcRuntime<'l, Pending>,
+    ipc: ipc::IpcRuntime<'static, State>,
 }
 
-fn run_loop<'l, B: Backend>(
-    mut events: EventLoop<'l, Pending>,
-    sockets: Sockets<'l>,
+fn run_loop<B: Backend>(
+    mut events: EventLoop<'static, State>,
+    sockets: Sockets,
     mut backend: B,
     session: Session,
     mut ready: impl Write,
@@ -372,7 +361,7 @@ fn run_loop<'l, B: Backend>(
     )?;
     state.configure_input(session.keys, session.child_env);
     if let Some(path) = session.config_path {
-        state.attach_reload(&handle, path, |pending| pending.reload = true)?;
+        state.attach_reload(&handle, path, |state| state.loop_state.reload = true)?;
     }
     display::attach_display(&handle, listener, &display, &state)?;
 
@@ -384,37 +373,36 @@ fn run_loop<'l, B: Backend>(
     writeln!(ready, "{name}")?;
     ready.flush()?;
 
-    let mut pending = Pending::default();
-    while !pending.stop {
+    while !state.loop_state.stop {
         if state.dirty && !presenter.paused && !presenter.redraw_armed {
             backend.request_redraw();
             presenter.redraw_armed = true;
         }
-        events.dispatch(None, &mut pending)?;
-        if pending.stop {
+        events.dispatch(None, &mut state)?;
+        if state.loop_state.stop {
             break;
         }
         let mut resized = false;
-        if let Some(next) = pending.resize.take() {
+        if let Some(next) = state.loop_state.resize.take() {
             presenter.resize(next, &mut state);
             resized = true;
         }
         display::step(&mut display, &mut state)?;
-        if mem::take(&mut pending.reload)
+        if mem::take(&mut state.loop_state.reload)
             && let Some(outcome) = state.poll_reload()
         {
             // Flush Wayland configures and focus before replying to a waiting IPC caller.
             display.flush_clients()?;
             ipc.finish_reload(outcome)?;
         }
-        if !pending.input.is_empty() {
-            for event in mem::take(&mut pending.input) {
+        if !state.loop_state.input.is_empty() {
+            for event in mem::take(&mut state.loop_state.input) {
                 seat::handle_event(&mut state, event);
             }
             display::step(&mut display, &mut state)?;
         }
         let ipc_handled = ipc.service(&mut state)?;
-        if mem::take(&mut pending.redraw) {
+        if mem::take(&mut state.loop_state.redraw) {
             let was_armed = mem::take(&mut presenter.redraw_armed);
             let force = resized || !was_armed || !state.dirty;
             let damaged = presenter.present(&mut backend, &mut state, force)?;
@@ -455,10 +443,10 @@ pub fn run(
         wayland_socket.as_deref(),
     )?;
 
-    let events = EventLoop::<Pending>::try_new()?;
+    let events = EventLoop::<State>::try_new()?;
     let handle = events.handle();
     // Register signals and bind sockets while single-threaded, before EGL spawns workers.
-    display::attach_signals(&handle, |pending| pending.stop = true)?;
+    display::attach_signals(&handle, |state| state.loop_state.stop = true)?;
     let listener = display::listen_in(&runtime, parent.as_deref())?;
     let ipc = ipc::IpcRuntime::bind_env(listener.name(), &handle)?;
 
@@ -470,8 +458,8 @@ pub fn run(
     let (backend, winit_events) = winit::init_from_attributes::<GlesRenderer>(attrs)
         .map_err(|err| format!("failed to open nested window: {err:?}"))?;
     handle
-        .insert_source(WinitSource::new(winit_events), |event, _, pending| {
-            pending.record(event);
+        .insert_source(WinitSource::new(winit_events), |event, _, state| {
+            record_winit(&mut state.loop_state, event);
         })
         .map_err(|err| err.error)?;
 

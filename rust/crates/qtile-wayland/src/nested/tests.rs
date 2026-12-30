@@ -1,11 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::{
-    Backend, Pending, Presenter, Session, Sockets, WinitPump, WinitSource, resolve_parent, run_loop,
+    Backend, Presenter, Session, Sockets, WinitPump, WinitSource, record_winit, resolve_parent,
+    run_loop,
 };
 use crate::{
     display::{
-        self, State, step,
+        self, LoopState, State, step,
         tests::{Harness, Probe},
     },
     ipc::IpcRuntime,
@@ -90,11 +91,11 @@ fn listen_locked(
     display::listen_in(runtime, skip)
 }
 
-fn bind_ipc_locked<'l>(
+fn bind_ipc_locked(
     display: &str,
     cache: &Path,
-    handle: &LoopHandle<'l, Pending>,
-) -> Result<(IpcRuntime<'l, Pending>, PathBuf, PathBuf), Box<dyn Error>> {
+    handle: &LoopHandle<'static, State>,
+) -> Result<(IpcRuntime<'static, State>, PathBuf, PathBuf), Box<dyn Error>> {
     let path = server::socket_path(display, Some(cache.as_os_str()), None)?;
     let lock = cache
         .join("qtile")
@@ -263,7 +264,7 @@ impl Backend for FakeBackend {
             self.buf_size = size;
         }
         let mut target = self.renderer.bind(&mut self.buffer)?;
-        Ok(scene.render(&mut self.renderer, &mut target, age, windows, |_| true)?)
+        Ok(scene.render(&mut self.renderer, &mut target, age, windows, |_, _| true)?)
     }
 
     fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>> {
@@ -596,13 +597,13 @@ fn resize_minimize_restore_and_damage_redraw() -> Result<(), Box<dyn Error>> {
         ["mode:24x18", "done", "mode:10x8", "done"]
     );
 
-    // Late wl_output binds receive the resized mode; releasing prunes the weak handle.
+    // Late wl_output binds receive the resized mode; releasing stays clean for existing clients.
     let mut late = OutputClient::connect(&mut display, &mut state)?;
     assert_eq!(late.probe.events, ["mode:10x8", "done"]);
-    assert_eq!(state.output_count(), 2);
+    assert_eq!(state.outputs.entries().len(), 1);
     late.probe.output.take().unwrap().release();
     late.sync(&mut display, &mut state)?;
-    assert_eq!(state.output_count(), 1);
+    assert_eq!(state.outputs.entries().len(), 1);
 
     // Zero or invalid sizes pause rendering without touching Core, outputs, or queued frames.
     out.probe.events.clear();
@@ -653,7 +654,7 @@ fn resize_minimize_restore_and_damage_redraw() -> Result<(), Box<dyn Error>> {
             &mut target,
             0,
             &state.windows,
-            |_| true,
+            |_, _| true,
         )?;
         assert!(damaged);
         assert!(
@@ -719,7 +720,7 @@ fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(),
         let (mut backend, shared) = FakeBackend::new((12, 10), vec![]);
         backend.fail_bind = fail_bind;
         shared.lock().unwrap().size = init_size;
-        let events = EventLoop::<Pending>::try_new()?;
+        let events = EventLoop::<State>::try_new()?;
         let (ipc, ipc_sock, ipc_lock) =
             bind_ipc_locked(listener.name(), cache.path(), &events.handle())?;
         let mut ready = Vec::new();
@@ -811,16 +812,16 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
         s.redraw_tx = Some(redraw_tx);
     }
 
-    let events = EventLoop::<Pending>::try_new()?;
+    let events = EventLoop::<State>::try_new()?;
     let cache = TempDir::new()?;
     let (ipc, ipc_sock, ipc_lock) =
         bind_ipc_locked(listener.name(), cache.path(), &events.handle())?;
     let (ev_tx, ev_rx) = channel::channel::<(WinitEvent, Option<mpsc::Sender<()>>)>();
     events
         .handle()
-        .insert_source(ev_rx, |msg, _, pending| {
+        .insert_source(ev_rx, |msg, _, state| {
             if let channel::Event::Msg((event, ack)) = msg {
-                pending.record(event);
+                record_winit(&mut state.loop_state, event);
                 if let Some(ack) = ack {
                     let _ = ack.send(());
                 }
@@ -1123,10 +1124,10 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
     assert_eq!(stalled.read(&mut [0u8; 1])?, 0);
     assert_eq!(sub.next_event()?, None);
     UnixStream::connect(&parent_path)?;
-    let mut pending = Pending::default();
-    pending.record(WinitEvent::Focus(true));
-    pending.record(WinitEvent::Focus(false));
-    assert_eq!(pending.input, [SeatEvent::FocusLost]);
+    let mut loop_state = LoopState::default();
+    record_winit(&mut loop_state, WinitEvent::Focus(true));
+    record_winit(&mut loop_state, WinitEvent::Focus(false));
+    assert_eq!(loop_state.input, [SeatEvent::FocusLost]);
     Ok(())
 }
 
@@ -1181,7 +1182,7 @@ fn winit_source_stops_on_exit_zero_and_errors_on_nonzero() -> Result<(), Box<dyn
         statuses.push_back(PumpStatus::Exit(code));
         let expected_calls = statuses.len() as u64;
         let calls = Arc::new(AtomicU64::new(0));
-        let mut events = EventLoop::<Pending>::try_new()?;
+        let mut events = EventLoop::<LoopState>::try_new()?;
         let source = WinitSource::new(FakePump {
             ping,
             statuses,
@@ -1189,9 +1190,9 @@ fn winit_source_stops_on_exit_zero_and_errors_on_nonzero() -> Result<(), Box<dyn
         });
         events
             .handle()
-            .insert_source(source, |event, _, pending| pending.record(event))
+            .insert_source(source, |event, _, state| record_winit(state, event))
             .map_err(|err| err.error)?;
-        let mut pending = Pending::default();
+        let mut pending = LoopState::default();
         let first = events.dispatch(Some(Duration::from_secs(1)), &mut pending);
         if code == 0 {
             first?;

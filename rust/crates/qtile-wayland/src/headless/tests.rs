@@ -572,3 +572,160 @@ fn idle_and_timer_prevent_redraws_and_callback_storms() -> Result<(), Box<dyn Er
     assert_eq!(a.probe.frames, [1, 2]);
     Ok(())
 }
+
+#[test]
+fn multi_output_headless_renders_each_output_locally() -> Result<(), Box<dyn Error>> {
+    let size = OutputSize::new(8, 8).unwrap();
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new_with_outputs(
+        &display.handle(),
+        "qtile-1".into(),
+        &[size, size],
+        Core::new(size),
+        None,
+    )?;
+    let mut backend = Headless::new_for(&state.outputs)?;
+    assert!(backend.present(&mut state)?);
+    let mut a = Harness::connect(&mut display, &mut state)?;
+    let red = solid_buf(&a, 8, 8, RED, 1);
+    let _w1 = map_win(&mut a, &mut display, &mut state, &red, None)?;
+    let mut b = Harness::connect(&mut display, &mut state)?;
+    let green = solid_buf(&b, 8, 8, GREEN, 1);
+    let _w2 = map_win(&mut b, &mut display, &mut state, &green, None)?;
+    apply(
+        &mut state,
+        &[
+            Effect::Show(WindowId(1), place(0, 0, 0, 8, 8)),
+            Effect::Show(WindowId(2), place(8, 0, 0, 8, 8)),
+        ],
+    );
+    assert!(backend.present(&mut state)?);
+    assert_eq!(backend.output_pixel(0, 4, 4)?, RED);
+    assert_eq!(backend.output_pixel(1, 4, 4)?, GREEN);
+
+    // Truncated SHM fault on output 0 must not abort rendering output 1.
+    let mut trunc = Harness::connect(&mut display, &mut state)?;
+    let empty_fd = memfd_create(c"qtile-empty-shm-multi", MemfdFlags::CLOEXEC).unwrap();
+    let pool = trunc
+        .probe
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(empty_fd.as_fd(), 4, &trunc.qh, ());
+    let wl = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &trunc.qh, 1);
+    let tbuf = Buf { _pool: pool, wl };
+    let _tw = map_win(&mut trunc, &mut display, &mut state, &tbuf, None)?;
+    apply(
+        &mut state,
+        &[
+            Effect::Show(WindowId(3), place(0, 0, 0, 4, 4)),
+            Effect::Place(WindowId(2), place(8, 0, 0, 8, 8)),
+        ],
+    );
+    let _ = backend.present(&mut state)?;
+    assert_eq!(backend.output_pixel(1, 4, 4)?, GREEN);
+    Ok(())
+}
+
+#[test]
+fn scaled_and_rotated_outputs_clip_in_logical_coordinates() -> Result<(), Box<dyn Error>> {
+    use smithay::output::Scale;
+    use smithay::utils::Transform;
+
+    // Two adjacent 16x16 physical outputs at scale=2.0 -> 8x8 logical each at (0,0) and (8,0).
+    let phys = OutputSize::new(16, 16).unwrap();
+    let mut display = Display::<State>::new()?;
+    let mut state = State::new_with_outputs(
+        &display.handle(),
+        "qtile-1".into(),
+        &[phys, phys],
+        Core::new(OutputSize::new(8, 8).unwrap()),
+        None,
+    )?;
+    let [out1_e, out2_e] = state.outputs.entries() else {
+        return Err("expected two outputs".into());
+    };
+    let (out1, out2) = (out1_e.id, out2_e.id);
+    state
+        .outputs
+        .configure(out1, None, Some(Scale::Integer(2)), None, Some((0, 0)));
+    state
+        .outputs
+        .configure(out2, None, Some(Scale::Integer(2)), None, Some((8, 0)));
+    state.sync_outputs();
+    let mut backend = Headless::new_for(&state.outputs)?;
+
+    let mut a = Harness::connect(&mut display, &mut state)?;
+    let red = solid_buf(&a, 16, 16, RED, 1);
+    let w1 = map_win(&mut a, &mut display, &mut state, &red, None)?;
+    w1.wl.set_buffer_scale(2);
+    w1.wl.attach(Some(&red.wl), 0, 0);
+    w1.wl.damage_buffer(0, 0, 16, 16);
+    w1.wl.commit();
+    a.sync(&mut display, &mut state)?;
+    let mut b = Harness::connect(&mut display, &mut state)?;
+    let green = solid_buf(&b, 16, 16, GREEN, 1);
+    let w2 = map_win(&mut b, &mut display, &mut state, &green, None)?;
+    w2.wl.set_buffer_scale(2);
+    w2.wl.attach(Some(&green.wl), 0, 0);
+    w2.wl.damage_buffer(0, 0, 16, 16);
+    w2.wl.commit();
+    b.sync(&mut display, &mut state)?;
+    apply(
+        &mut state,
+        &[
+            Effect::Show(WindowId(1), place(0, 0, 0, 8, 8)),
+            Effect::Show(WindowId(2), place(8, 0, 0, 8, 8)),
+        ],
+    );
+    assert!(backend.present(&mut state)?);
+    // Output 0 must contain only RED (no bleed from window 2 at logical x=8).
+    assert_eq!(backend.output_pixel(0, 15, 8)?, RED);
+    assert_eq!(backend.output_pixel(1, 0, 8)?, GREEN);
+    assert_eq!(backend.output_pixel(1, 15, 8)?, GREEN);
+
+    // Transform::_90 on 24x16 physical gives 16x24 logical; bottom rows (16..24) must render.
+    let rot_phys = OutputSize::new(24, 16).unwrap();
+    let mut rdisp = Display::<State>::new()?;
+    let mut rstate = State::new_with_outputs(
+        &rdisp.handle(),
+        "qtile-1".into(),
+        &[rot_phys],
+        Core::new(OutputSize::new(16, 24).unwrap()),
+        None,
+    )?;
+    let rid = rstate
+        .outputs
+        .entries()
+        .first()
+        .ok_or("missing rot out")?
+        .id;
+    rstate.outputs.configure(
+        rid,
+        None,
+        Some(Scale::Integer(1)),
+        Some(Transform::_90),
+        None,
+    );
+    rstate.sync_outputs();
+    let mut rbackend = Headless::new_for(&rstate.outputs)?;
+    let mut c = Harness::connect(&mut rdisp, &mut rstate)?;
+    let mut px = vec![RED; 16 * 16];
+    px.extend(vec![YELLOW; 16 * 8]);
+    let split = make_buf(&c, 16, 24, &px, 1);
+    let _w3 = map_win(&mut c, &mut rdisp, &mut rstate, &split, None)?;
+    apply(
+        &mut rstate,
+        &[Effect::Show(WindowId(1), place(0, 0, 0, 16, 24))],
+    );
+    assert!(rbackend.present(&mut rstate)?);
+    let ends = [
+        rbackend.output_pixel(0, 1, 8)?,
+        rbackend.output_pixel(0, 22, 8)?,
+    ];
+    assert!(
+        ends == [RED, YELLOW] || ends == [YELLOW, RED],
+        "rotated logical rows clipped: {ends:08x?}"
+    );
+    Ok(())
+}
