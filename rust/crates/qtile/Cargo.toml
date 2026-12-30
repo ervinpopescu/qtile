@@ -9,12 +9,14 @@ name = "qtile-rs"
 path = "src/main.rs"
 
 [features]
-default = ["wayland"]
+default = ["wayland", "drm", "xwayland"]
 wayland = ["dep:qtile-wayland"]
+drm = ["qtile-wayland?/drm"]
+xwayland = ["qtile-wayland?/xwayland"]
 test-input = ["wayland", "qtile-wayland/test-input"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-qtile-wayland = { path = "../qtile-wayland", optional = true }
+qtile-wayland = { path = "../qtile-wayland", optional = true, default-features = false }
 
 [dependencies]
 qtile-config = { path = "../qtile-config" }

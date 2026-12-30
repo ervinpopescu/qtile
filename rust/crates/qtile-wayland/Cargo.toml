@@ -5,6 +5,16 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+default = ["drm", "xwayland"]
+drm = [
+    "smithay/backend_drm",
+    "smithay/backend_gbm",
+    "smithay/backend_libinput",
+    "smithay/backend_udev",
+    "smithay/backend_session_libseat",
+    "smithay/renderer_multi",
+]
+xwayland = ["smithay/xwayland"]
 test-input = []
 
 [lints]
