@@ -783,13 +783,20 @@ pub fn run(size: OutputSize, core: Core, mut ready: impl Write) -> Result<(), Bo
         backend.schedule(&handle, state.dirty, |flags| flags.tick = true)?;
         events.dispatch(None, &mut flags)?;
         step(&mut display, &mut state)?;
+        let mut ipc_handled = false;
         if !flags.stop {
-            ipc.poll(|req| ipc::dispatch(&state, req))?;
+            ipc.poll(|req| {
+                ipc_handled = true;
+                ipc::dispatch(&mut state, req)
+            })?;
         }
         if !flags.stop && mem::take(&mut flags.tick) {
             backend.on_tick(&mut state)?;
             // Flush frame callbacks and reap any client killed by a bad SHM map during render.
             step(&mut display, &mut state)?;
+        } else if ipc_handled {
+            // Flush configures and focus events without waiting for the next frame tick.
+            display.flush_clients()?;
         }
     }
     Ok(())

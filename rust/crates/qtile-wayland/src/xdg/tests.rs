@@ -183,6 +183,7 @@ fn map_once_effects_title_and_event_order() -> Result<(), Box<dyn Error>> {
     wa.wl.commit();
     a.sync(&mut display, &mut state)?;
     assert_eq!(state.core.members(), [id1]);
+    assert_eq!(state.core.title(id1), Some("renamed"));
     assert_eq!(state.windows.title(id1), Some("renamed"));
     assert_eq!(log.text(), "qtile: map 1\n");
 

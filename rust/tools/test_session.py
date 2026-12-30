@@ -451,3 +451,112 @@ def test_qticc_helpers_and_nested_child_env(monkeypatch):
     assert env["WAYLAND_DISPLAY"] == "qtile-2"
     for key in ("DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK", "WAYLAND_DEBUG"):
         assert key not in env
+
+
+def test_check_route_frames_and_state():
+    bg, red, green = 0xFF0F1217, 0xFFFF0000, 0xFF00FF00
+    frames = [
+        (1, bg, bg),
+        (2, red, red),
+        (3, green, green),
+        (4, red, green),
+        (5, red, bg),
+        (6, red, red),
+        (7, green, bg),
+        (8, green, green),
+        (9, bg, bg),
+    ]
+    assert SESSION["check_route_frames"](frames, red, green) == (bg, bg)
+    for bad, pattern in [
+        ([f for f in frames if f[0] != 4], "missing columns split frame"),
+        ([f for f in frames if f[0] != 6], "missing togroup frame"),
+        ([f for f in frames if f[0] != 8], "missing toscreen frame"),
+        (frames[:-1], "not restored"),
+    ]:
+        with pytest.raises(RuntimeError, match=pattern):
+            SESSION["check_route_frames"](bad, red, green)
+    with pytest.raises(RuntimeError, match="distinct colors"):
+        SESSION["check_route_frames"](frames, red, red)
+
+    win_spec = SESSION["win_spec"]
+    expected = [
+        win_spec(1, "one", "a", 0, 800, 600, True),
+        win_spec(2, "two", "b", 400, 396, 596, False),
+    ]
+    groups = {
+        "a": {"name": "a", "layout": "columns", "windows": ["one"], "screen": 0},
+        "b": {"name": "b", "layout": "max", "windows": ["two"], "screen": None},
+    }
+    layouts = {"a": "columns", "b": "max"}
+    check = SESSION["check_route_state"]
+    check(
+        json.dumps(groups),
+        json.dumps(expected),
+        json.dumps(expected[0]),
+        active="a",
+        layouts=layouts,
+        expected_windows=expected,
+        focus_id=1,
+    )
+    for g_raw, w_raw, f_raw, pattern in [
+        ("{", json.dumps(expected), json.dumps(expected[0]), "invalid groups JSON"),
+        (
+            json.dumps({**groups, "a": {**groups["a"], "layout": "max"}}),
+            json.dumps(expected),
+            json.dumps(expected[0]),
+            "group a layout mismatch",
+        ),
+        (
+            json.dumps({**groups, "b": {**groups["b"], "windows": []}}),
+            json.dumps(expected),
+            json.dumps(expected[0]),
+            "group b members mismatch",
+        ),
+        (
+            json.dumps({**groups, "a": {**groups["a"], "screen": False}}),
+            json.dumps(expected),
+            json.dumps(expected[0]),
+            "group a screen mismatch",
+        ),
+        (
+            json.dumps(groups),
+            json.dumps([{**expected[0], "visible": 1}, expected[1]]),
+            json.dumps(expected[0]),
+            "windows mismatch",
+        ),
+        (
+            json.dumps(groups),
+            json.dumps(expected),
+            json.dumps(expected[1]),
+            "focus mismatch",
+        ),
+    ]:
+        with pytest.raises(RuntimeError, match=pattern):
+            check(
+                g_raw,
+                w_raw,
+                f_raw,
+                active="a",
+                layouts=layouts,
+                expected_windows=expected,
+                focus_id=1,
+            )
+
+
+def test_cmd_obj_forwards_timeout(monkeypatch):
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append((cmd, kwargs["env"]["WAYLAND_DISPLAY"], kwargs["timeout"]))
+        return SESSION["subprocess"].CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+
+    monkeypatch.setattr(SESSION["subprocess"], "run", fake_run)
+    assert SESSION["cmd_obj"]("qtile", {}, "qtile-1", "-f", "status") == "OK\n"
+    assert SESSION["cmd_obj"]("qtile", {}, "qtile-1", "-f", "status", timeout=1.5) == "OK\n"
+    res = SESSION["run_cmd_obj"]("qtile", {}, "qtile-1", "-f", "restart", timeout=2.25)
+    assert res.returncode == 0
+    assert seen == [
+        (["qtile", "cmd-obj", "-f", "status"], "qtile-1", 5),
+        (["qtile", "cmd-obj", "-f", "status"], "qtile-1", 1.5),
+        (["qtile", "cmd-obj", "-f", "restart"], "qtile-1", 2.25),
+    ]

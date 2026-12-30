@@ -114,9 +114,10 @@ impl Headless {
             self.seq = self.seq.saturating_add(1);
             if let Some(log) = state.log.as_mut() {
                 let (w, h) = self.size.dimensions();
+                // Sample left and right client halves to avoid the two-column border at w / 2.
                 let sample = [
                     read_pixel(&mut self.renderer, &target, self.size, w / 4, h / 4)?,
-                    read_pixel(&mut self.renderer, &target, self.size, w / 2, h / 2)?,
+                    read_pixel(&mut self.renderer, &target, self.size, w / 2 + w / 4, h / 2)?,
                 ];
                 if self.last_sample != Some(sample) {
                     self.last_sample = Some(sample);
@@ -210,4 +211,4 @@ impl Headless {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

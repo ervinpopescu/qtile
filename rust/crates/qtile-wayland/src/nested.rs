@@ -365,7 +365,11 @@ fn run_loop<'l, B: Backend>(
             resized = true;
         }
         display::step(&mut display, &mut state)?;
-        ipc.poll(|req| ipc::dispatch(&state, req))?;
+        let mut ipc_handled = false;
+        ipc.poll(|req| {
+            ipc_handled = true;
+            ipc::dispatch(&mut state, req)
+        })?;
         if mem::take(&mut pending.redraw) {
             let was_armed = mem::take(&mut presenter.redraw_armed);
             let force = resized || !was_armed || !state.dirty;
@@ -376,6 +380,9 @@ fn run_loop<'l, B: Backend>(
             }
             // Flush frame callbacks and reap any client killed by a bad SHM map during render.
             display::step(&mut display, &mut state)?;
+        } else if ipc_handled {
+            // Flush configures and focus events without waiting for the next redraw.
+            display.flush_clients()?;
         }
     }
     Ok(())

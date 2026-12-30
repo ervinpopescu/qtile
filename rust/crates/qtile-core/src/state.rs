@@ -154,6 +154,13 @@ impl Core {
         self.windows.get(&id).map(|w| w.title.as_str())
     }
 
+    /// Update a live window's title. Ignore retired or unknown IDs.
+    pub fn set_title(&mut self, id: WindowId, title: String) {
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.title = title;
+        }
+    }
+
     pub fn placement(&self, id: WindowId) -> Option<(Placement, bool)> {
         let w = self.windows.get(&id)?;
         Some((w.placement?, w.visible))

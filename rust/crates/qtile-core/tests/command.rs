@@ -175,6 +175,13 @@ fn dispatches_group_layout_window_screen_and_chains() -> Result {
         ])
         .is_err()
     );
+    core.set_title(WindowId(1), "renamed".into());
+    core.set_title(WindowId(99), "ghost".into());
+    assert_eq!(
+        call(&mut core, &numeric, "info", &[])?.pointer("/windows"),
+        Some(&json!(["renamed"]))
+    );
+    assert_eq!(core.title(WindowId(99)), None);
     assert_eq!(
         call(
             &mut core,

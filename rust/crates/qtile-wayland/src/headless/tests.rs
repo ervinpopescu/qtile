@@ -35,9 +35,9 @@ const GREEN: u32 = 0xff00_ff00;
 const YELLOW: u32 = 0xffff_ff00;
 const CYAN: u32 = 0xff00_aaaa;
 
-struct Buf {
+pub(crate) struct Buf {
     _pool: wl_shm_pool::WlShmPool,
-    wl: wl_buffer::WlBuffer,
+    pub(crate) wl: wl_buffer::WlBuffer,
 }
 
 struct Win {
@@ -68,7 +68,7 @@ fn make_buf(h: &Harness, w: i32, h_px: i32, pixels: &[u32], id: u32) -> Buf {
     Buf { _pool: pool, wl }
 }
 
-fn solid_buf(h: &Harness, w: i32, h_px: i32, argb: u32, id: u32) -> Buf {
+pub(crate) fn solid_buf(h: &Harness, w: i32, h_px: i32, argb: u32, id: u32) -> Buf {
     let count = usize::try_from(w * h_px).unwrap();
     make_buf(h, w, h_px, &vec![argb; count], id)
 }
