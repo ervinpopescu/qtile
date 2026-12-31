@@ -200,7 +200,10 @@ def check_globals(text):
         require(len(found) == 1, f"expected one {iface}, got {found}")
         require(found[0] >= minimum, f"{iface} version {found[0]} < {minimum}")
         versions[iface] = found[0]
-    require(re.search(r"^\s*capabilities: keyboard\s*$", text, re.MULTILINE), text)
+    caps_match = re.search(r"^\s*capabilities:\s*(.+)$", text, re.MULTILINE)
+    require(caps_match is not None, text)
+    caps = set(caps_match.group(1).split())
+    require(caps == {"pointer", "keyboard"}, text)
     return versions
 
 

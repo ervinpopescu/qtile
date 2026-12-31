@@ -102,7 +102,7 @@ def test_check_globals_enforces_required_versions_and_keyboard():
             f"interface: '{name}',   version:  {ver}, name:  {idx}"
             for idx, (name, ver) in enumerate(SESSION["REQUIRED_GLOBALS"].items(), 1)
         ]
-        + ["\tcapabilities: keyboard"]
+        + ["\tcapabilities: pointer keyboard"]
     )
     assert SESSION["check_globals"](sample) == SESSION["REQUIRED_GLOBALS"]
     with pytest.raises(RuntimeError, match="wl_seat version 4 < 5"):
@@ -116,7 +116,11 @@ def test_check_globals_enforces_required_versions_and_keyboard():
             sample.replace("'xdg_wm_base',   version:  2", "'xdg_wm_base',   version:  1")
         )
     with pytest.raises(RuntimeError):
-        SESSION["check_globals"](sample.replace("keyboard", "pointer"))
+        SESSION["check_globals"](sample.replace("pointer keyboard", "pointer"))
+    with pytest.raises(RuntimeError):
+        SESSION["check_globals"](sample.replace("pointer keyboard", "keyboard"))
+    with pytest.raises(RuntimeError):
+        SESSION["check_globals"](sample.replace("pointer keyboard", "pointer keyboard touch"))
 
 
 GOOD_TRACE = "\n".join(

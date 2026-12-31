@@ -1,7 +1,8 @@
 //! Internal display driver seam and `qtile_core::Backend` impl for `State`.
 
-use crate::{display::State, xdg};
+use crate::{display::State, input, xdg};
 use qtile_core::{Backend, BackendError, Capabilities, Effect, OutputId, OutputInfo, OutputSize};
+use smithay::utils::Point;
 use std::slice;
 
 /// Internal mode driver so protocol handlers never branch on headless vs nested.
@@ -103,7 +104,11 @@ impl Backend for State {
 
     fn apply(&mut self, effect: &Effect) -> Result<(), BackendError> {
         match effect {
-            Effect::ReloadConfig | Effect::WarpPointer { .. } => Ok(()),
+            Effect::ReloadConfig => Ok(()),
+            Effect::WarpPointer { x, y } => {
+                input::pointer::warp(self, Point::from((f64::from(*x), f64::from(*y))));
+                Ok(())
+            }
             Effect::Hide(_) | Effect::Show(_, _) | Effect::Place(_, _) => {
                 xdg::apply(self, slice::from_ref(effect));
                 self.sync_surface_outputs();
@@ -150,6 +155,10 @@ mod tests {
         Backend::apply(&mut state, &Effect::SyncWorkspaces)?;
         Backend::apply(&mut state, &Effect::WarpPointer { x: 1, y: 2 })?;
         assert!(!state.dirty);
+        assert_eq!(
+            state.seat.seat.get_pointer().map(|p| p.current_location()),
+            Some((1.0, 2.0).into())
+        );
         Backend::apply(&mut state, &Effect::Focus(None))?;
         assert!(state.dirty);
 

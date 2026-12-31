@@ -1,0 +1,651 @@
+//! Shared input dispatcher, hit-testing, focus, and grab hooks across backends.
+
+pub(crate) mod pointer;
+pub(crate) mod touch;
+
+use crate::{display::State, seat, xdg};
+use qtile_core::{Effect, Event, Rect, WindowId};
+use smithay::{
+    backend::input::{Device, DeviceCapability, InputBackend, InputEvent, KeyboardKeyEvent},
+    desktop::{
+        WindowSurfaceType,
+        utils::{bbox_from_surface_tree, under_from_surface_tree},
+    },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Logical, Point, SERIAL_COUNTER},
+};
+
+/// Focus target abstraction shared across input routing and future shell/lock/X11 tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FocusTarget {
+    Wayland(WlSurface),
+}
+
+impl FocusTarget {
+    pub(crate) fn surface(&self) -> &WlSurface {
+        match self {
+            Self::Wayland(surface) => surface,
+        }
+    }
+}
+
+pub(crate) struct Hit {
+    pub(crate) target: FocusTarget,
+    pub(crate) origin: Point<f64, Logical>,
+}
+
+pub(crate) fn output_rects(state: &State) -> Vec<Rect> {
+    state
+        .outputs
+        .entries()
+        .iter()
+        .filter_map(|e| e.logical_rect())
+        .collect()
+}
+
+fn contains_point(r: Rect, p: Point<f64, Logical>) -> bool {
+    let (w, h) = r.size.dimensions();
+    p.x >= f64::from(r.x)
+        && p.x < f64::from(r.x) + f64::from(w)
+        && p.y >= f64::from(r.y)
+        && p.y < f64::from(r.y) + f64::from(h)
+}
+
+/// Hit-test mapped windows in descending Z-order across all outputs.
+///
+/// Returns `(surface_hit, window_for_click_focus)`, allowing border clicks to focus
+/// without sending surface-local pointer events outside client content.
+pub(crate) fn hit_test(
+    state: &State,
+    location: Point<f64, Logical>,
+) -> (Option<Hit>, Option<WindowId>) {
+    let outputs = output_rects(state);
+    if !outputs.is_empty() && !outputs.iter().any(|&r| contains_point(r, location)) {
+        return (None, None);
+    }
+    for win in state.windows.visible_top_down() {
+        let (pw, ph) = win.placement.size.dimensions();
+        let b = i64::from(win.placement.border);
+        let x0 = i64::from(win.placement.x) + b;
+        let y0 = i64::from(win.placement.y) + b;
+        let x1 = x0 + i64::from(pw);
+        let y1 = y0 + i64::from(ph);
+        let in_content = location.x >= x0 as f64
+            && location.x < x1 as f64
+            && location.y >= y0 as f64
+            && location.y < y1 as f64;
+        if in_content {
+            let (gx, gy) = win
+                .origin
+                .unwrap_or_else(|| bbox_from_surface_tree(win.surface, (0, 0)).loc.into());
+            let (Ok(sx), Ok(sy)) = (
+                i32::try_from(x0 - i64::from(gx)),
+                i32::try_from(y0 - i64::from(gy)),
+            ) else {
+                continue;
+            };
+            if let Some((surface, origin)) =
+                under_from_surface_tree(win.surface, location, (sx, sy), WindowSurfaceType::ALL)
+            {
+                return (
+                    Some(Hit {
+                        target: FocusTarget::Wayland(surface),
+                        origin: origin.to_f64(),
+                    }),
+                    Some(win.id),
+                );
+            }
+        } else if location.x >= (x0 - b) as f64
+            && location.x < (x1 + b) as f64
+            && location.y >= (y0 - b) as f64
+            && location.y < (y1 + b) as f64
+        {
+            // Upper window borders are opaque; stop before lower-Z windows.
+            return (None, Some(win.id));
+        }
+    }
+    (None, None)
+}
+
+/// Focus a window in `Core` without warping, optionally raising it on click.
+pub(crate) fn focus_window(state: &mut State, id: WindowId, raise: bool) {
+    if raise {
+        xdg::apply(state, &[Effect::Raise(id)]);
+    }
+    if state.core.focus() != Some(id) {
+        let effects = state.core.handle(Event::Focus {
+            window: id,
+            warp: false,
+        });
+        xdg::apply(state, &effects);
+    }
+}
+
+/// Cancel active pointer and touch grabs on host focus loss, lock, or popup teardown.
+pub(crate) fn cancel_grabs(state: &mut State) {
+    if let Some(pointer) = state.seat.seat.get_pointer()
+        && pointer.is_grabbed()
+    {
+        pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), state.seat.last_time);
+    }
+    if let Some(touch) = state.seat.seat.get_touch() {
+        touch.cancel(state);
+    }
+}
+
+/// Hook notified on user input activity (wired to idle tracking in R20).
+pub(crate) fn on_activity(_state: &mut State) {}
+
+/// Apply pointer-related `Core` effects after window placements update.
+///
+/// Honor `general.cursor_warp` (matching baseline `group.py:154`,
+/// `wayland/window.py:274`, and `wayland/core.py:585`; note
+/// `core/manager.py:1034-1046` passes `warp=True` unconditionally to
+/// focus, while explicit `Backend::apply(WarpPointer)` warps directly).
+pub(crate) fn apply_effects(state: &mut State, effects: &[Effect]) {
+    if !state.seat.general.cursor_warp {
+        return;
+    }
+    for effect in effects {
+        if let Effect::WarpPointer { x, y } = *effect {
+            pointer::warp(state, Point::from((f64::from(x), f64::from(y))));
+        }
+    }
+}
+
+/// Generic `InputBackend` dispatcher shared by winit and future libinput backends.
+pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent<B>) {
+    use smithay::backend::input::Event as _;
+    match event {
+        InputEvent::DeviceAdded { device } => {
+            if device.has_capability(DeviceCapability::Touch) {
+                state.seat.ensure_touch();
+            }
+        }
+        // shortcut: keep wl_touch until seat teardown; track touch device IDs to call remove_touch on unplug in DRM track.
+        InputEvent::DeviceRemoved { .. } => {}
+        InputEvent::Keyboard { event } => {
+            on_activity(state);
+            seat::handle_key(state, event.key_code(), event.state(), event.time_msec());
+        }
+        InputEvent::PointerMotion { event } => {
+            on_activity(state);
+            pointer::motion::<B>(state, event);
+        }
+        InputEvent::PointerMotionAbsolute { event } => {
+            on_activity(state);
+            pointer::motion_absolute::<B>(state, event);
+        }
+        InputEvent::PointerButton { event } => {
+            on_activity(state);
+            pointer::button::<B>(state, event);
+        }
+        InputEvent::PointerAxis { event } => {
+            on_activity(state);
+            pointer::axis::<B>(state, event);
+        }
+        InputEvent::TouchDown { event } => {
+            on_activity(state);
+            touch::down::<B>(state, event);
+        }
+        InputEvent::TouchUp { event } => {
+            on_activity(state);
+            touch::up::<B>(state, event);
+        }
+        InputEvent::TouchMotion { event } => {
+            on_activity(state);
+            touch::motion::<B>(state, event);
+        }
+        InputEvent::TouchFrame { event } => touch::frame::<B>(state, event),
+        InputEvent::TouchCancel { event } => touch::cancel::<B>(state, event),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::display::tests::Harness;
+    use qtile_core::{Core, OutputSize, layout::Layout};
+    use smithay::{
+        backend::input::{
+            AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState,
+            PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, TouchCancelEvent,
+            TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchSlot, TouchUpEvent,
+            UnusedEvent,
+        },
+        reexports::{
+            wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel},
+            wayland_server::Display,
+        },
+    };
+    use std::{error::Error, num::NonZeroU32, path::PathBuf};
+    use wayland_client::protocol::{
+        wl_buffer, wl_pointer, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    };
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    struct FakeInput;
+    #[derive(PartialEq, Eq, Hash)]
+    struct FakeDev(bool);
+    impl Device for FakeDev {
+        fn id(&self) -> String {
+            if self.0 { "touch" } else { "mouse" }.into()
+        }
+        fn name(&self) -> String {
+            self.id()
+        }
+        fn has_capability(&self, cap: DeviceCapability) -> bool {
+            (self.0 && cap == DeviceCapability::Touch)
+                || (!self.0 && cap == DeviceCapability::Pointer)
+        }
+        fn usb_id(&self) -> Option<(u32, u32)> {
+            None
+        }
+        fn syspath(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+    macro_rules! fake_ev {
+        ($($t:ty),+) => {
+            $(impl smithay::backend::input::Event<FakeInput> for $t {
+                fn time(&self) -> u64 { 1000 }
+                fn device(&self) -> FakeDev { FakeDev(false) }
+            })+
+        };
+    }
+    struct Rel(f64, f64);
+    struct Btn(u32, ButtonState);
+    struct Ax(AxisSource, Option<f64>, Option<f64>);
+    struct TPos(u32, f64, f64);
+    struct TId(u32);
+    struct TEmpty;
+    fake_ev!(Rel, Btn, Ax, TPos, TId, TEmpty);
+    impl PointerMotionEvent<FakeInput> for Rel {
+        fn delta_x(&self) -> f64 {
+            self.0
+        }
+        fn delta_y(&self) -> f64 {
+            self.1
+        }
+        fn delta_x_unaccel(&self) -> f64 {
+            self.0
+        }
+        fn delta_y_unaccel(&self) -> f64 {
+            self.1
+        }
+    }
+    impl PointerButtonEvent<FakeInput> for Btn {
+        fn button_code(&self) -> u32 {
+            self.0
+        }
+        fn state(&self) -> ButtonState {
+            self.1
+        }
+    }
+    impl PointerAxisEvent<FakeInput> for Ax {
+        fn amount(&self, a: Axis) -> Option<f64> {
+            (a == Axis::Vertical).then_some(self.1).flatten()
+        }
+        fn amount_v120(&self, a: Axis) -> Option<f64> {
+            (a == Axis::Vertical).then_some(self.2).flatten()
+        }
+        fn source(&self) -> AxisSource {
+            self.0
+        }
+        fn relative_direction(&self, _: Axis) -> AxisRelativeDirection {
+            AxisRelativeDirection::Identical
+        }
+    }
+    impl TouchEvent<FakeInput> for TPos {
+        fn slot(&self) -> TouchSlot {
+            Some(self.0).into()
+        }
+    }
+    impl AbsolutePositionEvent<FakeInput> for TPos {
+        fn x(&self) -> f64 {
+            self.1
+        }
+        fn y(&self) -> f64 {
+            self.2
+        }
+        fn x_transformed(&self, w: i32) -> f64 {
+            self.1 * f64::from(w)
+        }
+        fn y_transformed(&self, h: i32) -> f64 {
+            self.2 * f64::from(h)
+        }
+    }
+    impl TouchDownEvent<FakeInput> for TPos {}
+    impl TouchMotionEvent<FakeInput> for TPos {}
+    impl TouchEvent<FakeInput> for TId {
+        fn slot(&self) -> TouchSlot {
+            Some(self.0).into()
+        }
+    }
+    impl TouchUpEvent<FakeInput> for TId {}
+    impl TouchCancelEvent<FakeInput> for TId {}
+    impl TouchFrameEvent<FakeInput> for TEmpty {}
+    impl InputBackend for FakeInput {
+        type Device = FakeDev;
+        type KeyboardKeyEvent = UnusedEvent;
+        type PointerAxisEvent = Ax;
+        type PointerButtonEvent = Btn;
+        type PointerMotionEvent = Rel;
+        type PointerMotionAbsoluteEvent = UnusedEvent;
+        type GestureSwipeBeginEvent = UnusedEvent;
+        type GestureSwipeUpdateEvent = UnusedEvent;
+        type GestureSwipeEndEvent = UnusedEvent;
+        type GesturePinchBeginEvent = UnusedEvent;
+        type GesturePinchUpdateEvent = UnusedEvent;
+        type GesturePinchEndEvent = UnusedEvent;
+        type GestureHoldBeginEvent = UnusedEvent;
+        type GestureHoldEndEvent = UnusedEvent;
+        type TouchDownEvent = TPos;
+        type TouchUpEvent = TId;
+        type TouchMotionEvent = TPos;
+        type TouchCancelEvent = TId;
+        type TouchFrameEvent = TEmpty;
+        type TabletToolAxisEvent = UnusedEvent;
+        type TabletToolProximityEvent = UnusedEvent;
+        type TabletToolTipEvent = UnusedEvent;
+        type TabletToolButtonEvent = UnusedEvent;
+        type SwitchToggleEvent = UnusedEvent;
+        type SpecialEvent = UnusedEvent;
+    }
+
+    struct Client {
+        h: Harness,
+        _ptr: wl_pointer::WlPointer,
+        _pool: wl_shm_pool::WlShmPool,
+        _buf: wl_buffer::WlBuffer,
+        _surf: wl_surface::WlSurface,
+        _xdg: xdg_surface::XdgSurface,
+        _top: xdg_toplevel::XdgToplevel,
+    }
+
+    impl Client {
+        fn map(
+            d: &mut Display<State>,
+            st: &mut State,
+            title: &str,
+        ) -> Result<Self, Box<dyn Error>> {
+            let mut h = Harness::connect(d, st)?;
+            let ptr = h.probe.seat.as_ref().unwrap().get_pointer(&h.qh, ());
+            let (w, ht) = (400i32, 600i32);
+            let pool = h.pool(w * ht * 4);
+            let buf = pool.create_buffer(0, w, ht, w * 4, wl_shm::Format::Argb8888, &h.qh, 1);
+            let surf = h
+                .probe
+                .compositor
+                .as_ref()
+                .unwrap()
+                .create_surface(&h.qh, ());
+            let xdg = h
+                .probe
+                .wm_base
+                .as_ref()
+                .unwrap()
+                .get_xdg_surface(&surf, &h.qh, ());
+            let top = xdg.get_toplevel(&h.qh, ());
+            top.set_title(title.into());
+            surf.commit();
+            h.sync(d, st)?;
+            xdg.ack_configure(*h.probe.serials.last().unwrap());
+            surf.attach(Some(&buf), 0, 0);
+            surf.commit();
+            h.sync(d, st)?;
+            Ok(Self {
+                h,
+                _ptr: ptr,
+                _pool: pool,
+                _buf: buf,
+                _surf: surf,
+                _xdg: xdg,
+                _top: top,
+            })
+        }
+    }
+
+    fn cols_state() -> Result<(Display<State>, State), Box<dyn Error>> {
+        let size = OutputSize::new(800, 600).ok_or("bad size")?;
+        let cols = NonZeroU32::new(2).ok_or("bad cols")?;
+        let layout = Layout::columns(cols, 0, 0, [0; 4], [0; 4]);
+        let core = Core::with_groups(size, [("a".into(), vec![layout], 0)]).ok_or("bad core")?;
+        Ok(crate::display::tests::setup_with(core, None))
+    }
+
+    #[test]
+    fn multi_output_clamp_jumps_gap_without_trapping() -> TestResult {
+        let s = OutputSize::new(800, 600).ok_or("bad size")?;
+        let rects = [
+            Rect {
+                x: 0,
+                y: 0,
+                size: s,
+            },
+            Rect {
+                x: 1000,
+                y: 0,
+                size: s,
+            },
+        ];
+        assert_eq!(
+            pointer::clamp_absolute(&rects, (850.0, 300.0).into()),
+            (799.0, 300.0).into()
+        );
+        assert_eq!(
+            pointer::clamp_absolute(&rects, (950.0, 300.0).into()),
+            (1000.0, 300.0).into()
+        );
+        assert_eq!(
+            pointer::clamp_relative(&rects, (795.0, 300.0).into(), (10.0, 0.0).into()),
+            (1000.0, 300.0).into()
+        );
+        assert_eq!(
+            pointer::clamp_relative(&rects, (1000.0, 300.0).into(), (-10.0, 0.0).into()),
+            (799.0, 300.0).into()
+        );
+        assert_eq!(
+            pointer::clamp_relative(&rects, (1795.0, 300.0).into(), (10.0, 0.0).into()),
+            (1799.0, 300.0).into()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn focus_policy_implicit_grab_axis_and_warp() -> TestResult {
+        let (mut d, mut st) = cols_state()?;
+        let (mut c1, mut c2) = (
+            Client::map(&mut d, &mut st, "l")?,
+            Client::map(&mut d, &mut st, "r")?,
+        );
+        let ptr = st.seat.seat.get_pointer().unwrap();
+        // cursor_warp defaults to false: Core WarpPointer effects are suppressed until enabled.
+        apply_effects(&mut st, &[Effect::WarpPointer { x: 50, y: 50 }]);
+        assert_eq!(ptr.current_location(), (0.0, 0.0).into());
+        st.seat.general.cursor_warp = true;
+        // Window 2 is focused on map; warp onto window 1 and hover (follow_mouse_focus = true).
+        apply_effects(&mut st, &[Effect::WarpPointer { x: 50, y: 50 }]);
+        assert_eq!(ptr.current_location(), (50.0, 50.0).into());
+        // Non-finite deltas and warps are ignored without poisoning pointer coordinates.
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerMotion {
+                event: Rel(f64::NAN, f64::INFINITY),
+            },
+        );
+        pointer::warp(&mut st, (f64::NEG_INFINITY, f64::NAN).into());
+        assert_eq!(ptr.current_location(), (50.0, 50.0).into());
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerAxis {
+                event: Ax(AxisSource::Finger, Some(f64::NAN), Some(f64::INFINITY)),
+            },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::TouchDown {
+                event: TPos(9, f64::NAN, 0.25),
+            },
+        );
+        assert!(st.seat.seat.get_touch().is_none());
+        let s1 = ptr.current_focus().unwrap();
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerMotion {
+                event: Rel(10.0, 0.0),
+            },
+        );
+        assert_eq!(st.core.focus(), Some(WindowId(1)));
+        // Disable follow_mouse_focus: hover updates pointer focus only; click focuses.
+        st.seat.general.follow_mouse_focus = false;
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerMotion {
+                event: Rel(500.0, 0.0),
+            },
+        );
+        assert_eq!(st.core.focus(), Some(WindowId(1)));
+        let s2 = ptr.current_focus().unwrap();
+        assert_ne!(s1, s2);
+        st.seat.general.bring_front_click = true;
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerButton {
+                event: Btn(272, ButtonState::Pressed),
+            },
+        );
+        assert_eq!(st.core.focus(), Some(WindowId(2)));
+        assert_eq!(st.windows.order().last(), Some(&WindowId(2)));
+        // Implicit grab holds pointer focus on window 2 while dragging back over window 1.
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerMotion {
+                event: Rel(-500.0, 0.0),
+            },
+        );
+        assert_eq!(ptr.current_focus().as_ref(), Some(&s2));
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerButton {
+                event: Btn(272, ButtonState::Released),
+            },
+        );
+        assert_eq!(ptr.current_focus().as_ref(), Some(&s1));
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerAxis {
+                event: Ax(AxisSource::Wheel, None, Some(-120.0)),
+            },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::PointerAxis {
+                event: Ax(AxisSource::Finger, Some(12.5), None),
+            },
+        );
+        c1.h.sync(&mut d, &mut st)?;
+        c2.h.sync(&mut d, &mut st)?;
+        assert!(c1.h.probe.pointer_events.contains(&"axis"));
+        assert!(c1.h.probe.pointer_events.contains(&"enter"));
+        assert!(c2.h.probe.pointer_events.contains(&"button"));
+        Ok(())
+    }
+
+    #[test]
+    fn seat_omits_touch_until_touch_device_attaches() -> TestResult {
+        let (mut d, mut st) = cols_state()?;
+        let mut c = Client::map(&mut d, &mut st, "t")?;
+        let pk = wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard;
+        assert_eq!(c.h.probe.caps, Some(pk));
+        assert!(st.seat.seat.get_touch().is_none());
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::DeviceAdded {
+                device: FakeDev(false),
+            },
+        );
+        c.h.sync(&mut d, &mut st)?;
+        assert_eq!(c.h.probe.caps, Some(pk));
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::DeviceAdded {
+                device: FakeDev(true),
+            },
+        );
+        c.h.sync(&mut d, &mut st)?;
+        assert_eq!(c.h.probe.caps, Some(pk | wl_seat::Capability::Touch));
+        let _wt = c.h.probe.seat.as_ref().unwrap().get_touch(&c.h.qh, ());
+        c.h.sync(&mut d, &mut st)?;
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::TouchDown {
+                event: TPos(0, 0.25, 0.25),
+            },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::TouchMotion {
+                event: TPos(0, 0.3, 0.3),
+            },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::TouchFrame { event: TEmpty },
+        );
+        handle_event(&mut st, InputEvent::<FakeInput>::TouchUp { event: TId(0) });
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::TouchDown {
+                event: TPos(1, 0.25, 0.25),
+            },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeInput>::TouchCancel { event: TId(1) },
+        );
+        c.h.sync(&mut d, &mut st)?;
+        assert_eq!(
+            c.h.probe.touch_events,
+            ["down", "motion", "frame", "up", "down", "cancel"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upper_window_border_blocks_lower_window_hit_test() -> TestResult {
+        let (mut d, mut st) = cols_state()?;
+        let (_c1, _c2) = (
+            Client::map(&mut d, &mut st, "low")?,
+            Client::map(&mut d, &mut st, "high")?,
+        );
+        let size = OutputSize::new(200, 200).ok_or("bad size")?;
+        let low = qtile_core::layout::Placement {
+            x: 0,
+            y: 0,
+            border: 0,
+            size,
+        };
+        let high = qtile_core::layout::Placement {
+            x: 50,
+            y: 50,
+            border: 10,
+            size,
+        };
+        xdg::apply(
+            &mut st,
+            &[
+                Effect::Place(WindowId(1), low),
+                Effect::Place(WindowId(2), high),
+                Effect::Raise(WindowId(2)),
+            ],
+        );
+        let (surf, win) = hit_test(&st, (55.0, 55.0).into());
+        assert!(surf.is_none());
+        assert_eq!(win, Some(WindowId(2)));
+        Ok(())
+    }
+}

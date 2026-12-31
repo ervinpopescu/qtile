@@ -1,7 +1,7 @@
 //! Nested winit + GLES backend presenting the shared scene on a parent Wayland display.
 use crate::{
-    display::{self, BoundSocket, LoopState, State},
-    ipc,
+    display::{self, BoundSocket, LoopState, PendingInput, State},
+    input, ipc,
     render::{self, Scene},
     seat::{self, SeatEvent},
     shm,
@@ -9,13 +9,14 @@ use crate::{
     windows::Windows,
 };
 use calloop::{EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
+use qtile_config::GeneralConfig;
 use qtile_core::{
     Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
 };
 use smithay::{
     backend::{
-        input::{Event as InputEventExt, InputEvent, KeyboardKeyEvent},
+        input::InputEvent,
         renderer::{ImportMemWl, element::RenderElementStates, gles::GlesRenderer},
         winit::{self, WinitEvent, WinitEventLoop, WinitGraphicsBackend},
     },
@@ -195,17 +196,14 @@ fn record_winit(loop_state: &mut LoopState, event: WinitEvent) {
         // shortcut: ignore winit scale_factor at fixed scale 1, wire output scale in phase 2.
         // Wait for winit's frame-paced Redraw so EGL swap interval 1 cannot block on resize.
         WinitEvent::Resized { size, .. } => loop_state.resize = Some((size.w, size.h)),
-        WinitEvent::Focus(false) => loop_state.input.push(SeatEvent::FocusLost),
+        WinitEvent::Focus(false) => loop_state
+            .input
+            .push(PendingInput::Seat(SeatEvent::FocusLost)),
         WinitEvent::Focus(true) => {}
-        WinitEvent::Input(InputEvent::Keyboard { event }) => {
-            loop_state.input.push(SeatEvent::Key {
-                keycode: event.key_code(),
-                state: event.state(),
-                time: event.time_msec(),
-            });
-        }
-        // shortcut: drop nested pointer and touch events, forward them in phase 2 input parity.
-        WinitEvent::Input(_) => {}
+        // WinitVirtualDevice always reports Touch capability even without a touchscreen;
+        // add wl_touch lazily only if a real TouchDown event arrives.
+        WinitEvent::Input(InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }) => {}
+        WinitEvent::Input(event) => loop_state.input.push(PendingInput::Winit(event)),
     }
 }
 
@@ -328,6 +326,7 @@ struct Session {
     size: OutputSize,
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    general: GeneralConfig,
     child_env: ChildEnv,
     config_path: Option<PathBuf>,
     log: Option<Box<dyn Write>>,
@@ -360,6 +359,7 @@ fn run_loop<B: Backend>(
         session.log,
     )?;
     state.configure_input(session.keys, session.child_env);
+    state.seat.general = session.general;
     if let Some(path) = session.config_path {
         state.attach_reload(&handle, path, |state| state.loop_state.reload = true)?;
     }
@@ -397,7 +397,10 @@ fn run_loop<B: Backend>(
         }
         if !state.loop_state.input.is_empty() {
             for event in mem::take(&mut state.loop_state.input) {
-                seat::handle_event(&mut state, event);
+                match event {
+                    PendingInput::Seat(ev) => seat::handle_event(&mut state, ev),
+                    PendingInput::Winit(ev) => input::handle_event(&mut state, ev),
+                }
             }
             display::step(&mut display, &mut state)?;
         }
@@ -426,6 +429,7 @@ pub fn run(
     size: OutputSize,
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    general: GeneralConfig,
     config_path: PathBuf,
     ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -472,6 +476,7 @@ pub fn run(
             size,
             core,
             keys,
+            general,
             child_env,
             config_path: Some(config_path),
             log: display::debug_log(),

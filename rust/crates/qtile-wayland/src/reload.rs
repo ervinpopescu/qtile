@@ -1,7 +1,7 @@
 //! Off-event-loop asynchronous config reload worker.
 
 use calloop::ping::{self, Ping, PingSource};
-use qtile_config::{Config, KeyBinding, Layout as ConfigLayout};
+use qtile_config::{Config, GeneralConfig, KeyBinding, Layout as ConfigLayout};
 use qtile_core::{
     OutputSize,
     keys::{KeyAction, KeyCombo, KeyMatcher},
@@ -142,6 +142,7 @@ pub struct PreparedConfig {
     pub screen: OutputSize,
     pub groups: Vec<(String, Vec<Layout>, usize)>,
     pub keys: KeyMatcher<KeyAction>,
+    pub general: GeneralConfig,
 }
 
 pub type ReloadResult = Result<PreparedConfig, String>;
@@ -211,6 +212,7 @@ pub fn prepare(cfg: Config, root: Option<&Path>) -> ReloadResult {
         screen,
         groups,
         keys: KeyMatcher::new(bindings),
+        general: cfg.general,
     })
 }
 
