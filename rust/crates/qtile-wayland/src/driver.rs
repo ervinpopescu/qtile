@@ -27,7 +27,7 @@ impl Driver {
             output_control: false,
             session_lock: false,
             vt_switch: false,
-            workspace_export: false,
+            workspace_export: true,
         }
     }
 
@@ -113,10 +113,13 @@ impl Backend for State {
                 xdg::apply(self, slice::from_ref(effect));
                 self.driver.request_render(&mut self.dirty)
             }
+            Effect::SyncWorkspaces => {
+                self.sync_workspaces();
+                Ok(())
+            }
             Effect::SetIdleInhibited(_)
             | Effect::SetIdleTimers(_)
             | Effect::ChangeVt(_)
-            | Effect::SyncWorkspaces
             | Effect::Shutdown => Err(BackendError::Unsupported),
             Effect::Close(id) => crate::proto::foreign_toplevel::send_close(self, *id),
             Effect::SyncToplevel(id) => {
@@ -141,16 +144,14 @@ mod tests {
         assert_eq!(Backend::display_name(&state), "qtile-1");
         let caps = Backend::capabilities(&state);
         assert!(!caps.supports_restart && caps.owns_clients && !caps.vt_switch);
+        assert!(caps.workspace_export);
         assert_eq!(Backend::outputs(&state).len(), 1);
         state.dirty = false;
+        Backend::apply(&mut state, &Effect::SyncWorkspaces)?;
         Backend::apply(&mut state, &Effect::WarpPointer { x: 1, y: 2 })?;
         assert!(!state.dirty);
         Backend::apply(&mut state, &Effect::Focus(None))?;
         assert!(state.dirty);
-        assert_eq!(
-            Backend::apply(&mut state, &Effect::SyncWorkspaces),
-            Err(BackendError::Unsupported)
-        );
 
         // Backend::apply updates wl_surface enter/leave when placing and hiding windows.
         let (mut display, mut state) = setup_with(Core::new(size), None);

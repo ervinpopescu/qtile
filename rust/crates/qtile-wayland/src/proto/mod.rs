@@ -5,6 +5,7 @@
 //! keep edits to `display.rs` minimal.
 
 pub(crate) mod foreign_toplevel;
+pub(crate) mod workspace;
 
 use crate::display::State;
 use smithay::{
@@ -16,6 +17,7 @@ pub(crate) struct Protocols {
     #[allow(dead_code)] // Keeps the registered zxdg_output_manager_v1 global handle.
     pub(crate) output_manager: OutputManagerState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
+    pub(crate) workspace: workspace::WorkspaceManagerState,
 }
 
 impl Protocols {
@@ -24,6 +26,7 @@ impl Protocols {
         Self {
             output_manager: OutputManagerState::new_with_xdg_output::<State>(display),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::new(display),
+            workspace: workspace::WorkspaceManagerState::new(display),
         }
     }
 

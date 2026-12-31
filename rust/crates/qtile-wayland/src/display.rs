@@ -73,7 +73,7 @@ use std::{
 
 type DeadClients = Arc<Mutex<Vec<ClientId>>>;
 
-fn layout_name(layout: &Layout) -> &'static str {
+pub(crate) fn layout_name(layout: &Layout) -> &'static str {
     match layout {
         Layout::Max(_) => "max",
         Layout::Columns(_) => "columns",
@@ -200,6 +200,7 @@ impl State {
             dead_clients: Arc::default(),
             log,
         };
+        state.core.set_capabilities(state.driver.capabilities());
         state.sync_outputs();
         Ok(state)
     }
@@ -212,7 +213,12 @@ impl State {
         let effects = self.core.handle(Event::SyncOutputs(self.outputs.infos()));
         xdg::apply(self, &effects);
         self.sync_surface_outputs();
+        self.sync_workspaces();
         self.dirty = true;
+    }
+
+    pub(crate) fn sync_workspaces(&mut self) {
+        self.proto.workspace.sync(&self.display, &self.core);
     }
 
     pub(crate) fn sync_surface_outputs(&mut self) {
@@ -244,6 +250,7 @@ impl State {
         let Some(removed) = self.outputs.remove(&self.display, id) else {
             return false;
         };
+        self.proto.workspace.on_output_removed(id);
         for toplevel in self.xdg.toplevel_surfaces() {
             smithay::wayland::compositor::with_surface_tree_downward(
                 toplevel.wl_surface(),
@@ -300,6 +307,9 @@ impl State {
         if !output.effects.is_empty() {
             xdg::apply(self, &output.effects);
             self.sync_surface_outputs();
+            if output.effects.contains(&Effect::SyncWorkspaces) {
+                self.sync_workspaces();
+            }
         }
         if let Some((prev_active, prev_layouts)) = before {
             let active = self.core.active_group_id();
@@ -403,6 +413,7 @@ impl State {
                 self.seat.keys.replace_from(prepared.keys);
                 xdg::apply(self, &effects);
                 self.sync_surface_outputs();
+                self.sync_workspaces();
                 let active = self.core.active_group().map(|g| g.name.as_str());
                 let switched = active != prev_active.as_deref();
                 let mut changed = Vec::new();
@@ -782,7 +793,17 @@ delegate_dispatch!(State: [WlRegion: RegionUserData] => CompositorState);
 delegate_dispatch!(State: [WlCallback: ()] => CompositorState);
 delegate_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
 
-impl OutputHandler for State {}
+impl OutputHandler for State {
+    fn output_bound(
+        &mut self,
+        output: smithay::output::Output,
+        wl_output: smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
+    ) {
+        self.proto
+            .workspace
+            .on_output_bound(&output, &wl_output, &self.outputs);
+    }
+}
 
 delegate_output!(State);
 

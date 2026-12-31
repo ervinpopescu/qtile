@@ -986,9 +986,8 @@ fn outputs_v4_xdg_output_v3_compositor_v6_and_hotplug() -> Result<(), Box<dyn Er
     assert_eq!(
         state
             .core
-            .handle(qtile_core::Event::SyncOutputs(state.outputs.infos()))
-            .len(),
-        0
+            .handle(qtile_core::Event::SyncOutputs(state.outputs.infos())),
+        [Effect::SyncWorkspaces]
     );
 
     let mgr = h.probe.xdg_out_mgr.as_ref().unwrap().clone();
