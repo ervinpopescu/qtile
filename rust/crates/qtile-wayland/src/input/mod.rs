@@ -123,6 +123,7 @@ pub(crate) fn focus_window(state: &mut State, id: WindowId, raise: bool) {
 
 /// Cancel active pointer and touch grabs on host focus loss, lock, or popup teardown.
 pub(crate) fn cancel_grabs(state: &mut State) {
+    crate::proto::pointer_constraints::deactivate_active(state, true);
     if let Some(pointer) = state.seat.seat.get_pointer()
         && pointer.is_grabbed()
     {

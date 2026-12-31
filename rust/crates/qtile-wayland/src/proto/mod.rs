@@ -5,12 +5,16 @@
 //! keep edits to `display.rs` minimal.
 
 pub(crate) mod foreign_toplevel;
+pub(crate) mod pointer_constraints;
 pub(crate) mod workspace;
 
 use crate::display::State;
 use smithay::{
     reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
-    wayland::output::OutputManagerState,
+    wayland::{
+        output::OutputManagerState, pointer_constraints::PointerConstraintsState,
+        relative_pointer::RelativePointerManagerState,
+    },
 };
 
 pub(crate) struct Protocols {
@@ -18,15 +22,24 @@ pub(crate) struct Protocols {
     pub(crate) output_manager: OutputManagerState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
     pub(crate) workspace: workspace::WorkspaceManagerState,
+    #[allow(dead_code)] // Keeps the registered zwp_relative_pointer_manager_v1 global handle.
+    relative_pointer: RelativePointerManagerState,
+    #[allow(dead_code)] // Keeps the registered zwp_pointer_constraints_v1 global handle.
+    constraints: PointerConstraintsState,
+    pub(crate) active_constraint: Option<pointer_constraints::ActiveConstraint>,
 }
 
 impl Protocols {
     /// Register shared Phase 2 protocol globals on `display`.
     pub(crate) fn new(display: &DisplayHandle) -> Self {
+        let (relative_pointer, constraints) = pointer_constraints::init(display);
         Self {
             output_manager: OutputManagerState::new_with_xdg_output::<State>(display),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::new(display),
             workspace: workspace::WorkspaceManagerState::new(display),
+            relative_pointer,
+            constraints,
+            active_constraint: None,
         }
     }
 
