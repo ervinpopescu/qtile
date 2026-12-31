@@ -1,5 +1,7 @@
-//! DRM/TTY session entrypoint wiring `libseat`, `udev`, and `libinput`.
+//! DRM/TTY session entrypoint wiring `libseat`, `udev`, `libinput`, and DRM/GBM/GLES outputs.
 
+pub(crate) mod connector;
+pub(crate) mod device;
 mod libinput;
 pub(crate) mod session;
 
@@ -10,7 +12,7 @@ use crate::{
 use calloop::EventLoop;
 use qtile_config::{GeneralConfig, InputConfig, WaylandConfig};
 use qtile_core::{
-    Core,
+    Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
 };
 use smithay::{backend::udev::UdevBackend, reexports::wayland_server::Display};
@@ -37,10 +39,14 @@ pub fn run(
 
     let udev = UdevBackend::new(&seat_name)
         .map_err(|err| format!("failed to start udev backend on {seat_name}: {err}"))?;
-    // Hold the DRM udev monitor open; connector and CRTC handling lands in the next DRM step.
-    handle
-        .insert_source(udev, |_event, _, _state| {})
-        .map_err(|err| err.error)?;
+    // shortcut: reload screen_configs from config_path here; pass them from start.rs once it is in scope.
+    let screen_configs = OutputSize::new(800, 600)
+        .map(|fallback| {
+            qtile_config::load_or_default(&config_path, fallback)
+                .0
+                .screen_configs
+        })
+        .unwrap_or_default();
 
     let mut li_ctl = libinput::attach(&handle, li_session, &seat_name, inputs.clone())?;
     if !drm_session.is_active() {
@@ -63,6 +69,16 @@ pub fn run(
         core,
         display::debug_log(),
     )?;
+    if let crate::driver::Driver::Drm(drm) = &mut state.driver {
+        drm.attach_devices(
+            udev,
+            screen_configs,
+            &handle,
+            &mut state.outputs,
+            &state.display,
+        )?;
+    }
+    state.sync_outputs();
     state.configure_input(keys, display::child_env(&name, &runtime));
     state.seat.general = general;
     input::keyboard::set_loop_handle(&mut state, handle.clone());
@@ -74,11 +90,14 @@ pub fn run(
         state.loop_state.reload = true;
     })?;
     display::attach_display(&handle, listener, &display, &state)?;
+    device::post_dispatch(&mut state, &handle);
+    display.flush_clients()?;
     writeln!(ready, "{name}")?;
     ready.flush()?;
 
     while !state.loop_state.stop {
-        events.dispatch(None, &mut state)?;
+        let timeout = state.driver.hotplug_timeout();
+        events.dispatch(timeout, &mut state)?;
         display::step(&mut display, &mut state)?;
         if !state.loop_state.stop
             && mem::take(&mut state.loop_state.reload)
@@ -92,6 +111,10 @@ pub fn run(
         }
         if !state.loop_state.stop && !state.events.is_empty() {
             ipc.publish(state.events.drain(..))?;
+        }
+        if !state.loop_state.stop {
+            device::post_dispatch(&mut state, &handle);
+            display.flush_clients()?;
         }
     }
     Ok(())

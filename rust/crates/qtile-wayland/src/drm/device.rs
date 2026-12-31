@@ -1,0 +1,1057 @@
+//! DRM/GBM/GLES device management, output presentation, vblank pacing, and hotplug sync.
+
+use crate::{
+    display::State,
+    drm::{
+        connector::{self, ConnectorMeta, HotplugDebounce, ModeInfo},
+        session::DrmSession,
+    },
+    outputs::{OutputSpec, Outputs},
+    render::{self, Scene, SceneElement},
+    windows::Windows,
+};
+use calloop::{LoopHandle, RegistrationToken};
+use libc::dev_t;
+use qtile_config::ScreenConfig;
+use qtile_core::{BackendError, OutputId, OutputInfo, OutputSize};
+use rustix::fs::OFlags;
+use smithay::{
+    backend::{
+        allocator::{
+            Fourcc,
+            dmabuf::Dmabuf,
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+        },
+        drm::{
+            DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, NodeType, VrrSupport,
+            compositor::{FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameError},
+            exporter::gbm::GbmFramebufferExporter,
+            output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
+        },
+        renderer::{
+            Bind,
+            element::RenderElementStates,
+            gles::GlesRenderer,
+            multigpu::{GpuManager, gbm::GbmGlesBackend},
+        },
+        session::Session,
+        udev::{UdevBackend, UdevEvent},
+    },
+    output::{Output, Scale},
+    reexports::{
+        drm::control::{Device as ControlDevice, Mode, ModeTypeFlags, connector as drm_conn, crtc},
+        wayland_server::DisplayHandle,
+    },
+    utils::{DeviceFd, Transform},
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    error::Error,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+type GbmBackend = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
+type OutputMgr = DrmOutputManager<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    (),
+    DrmDeviceFd,
+>;
+type ManagedDrmOutput =
+    DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+
+/// Hardware-independent per-output control state kept in `Driver::Drm` for hooks and tests.
+#[derive(Debug, Clone)]
+pub(crate) struct OutputControlState {
+    pub(crate) meta: ConnectorMeta,
+    pub(crate) modes: Vec<ModeInfo>,
+    pub(crate) current_mode: ModeInfo,
+    pub(crate) vrr_support: VrrSupport,
+    pub(crate) vrr: bool,
+    pub(crate) powered: bool,
+}
+
+struct LiveOutput {
+    connector: drm_conn::Handle,
+    crtc: crtc::Handle,
+    drm_output: ManagedDrmOutput,
+    scene: Scene,
+    modes: Vec<Mode>,
+    pending_flip: bool,
+    needs_render: bool,
+    last_states: Option<RenderElementStates>,
+}
+
+struct GpuDevice {
+    node: DrmNode,
+    render_node: DrmNode,
+    output_mgr: OutputMgr,
+    outputs: BTreeMap<OutputId, LiveOutput>,
+    crtc_to_output: HashMap<crtc::Handle, OutputId>,
+    token: RegistrationToken,
+}
+
+struct DrmDevices {
+    gpu_manager: GpuManager<GbmBackend>,
+    gpus: BTreeMap<dev_t, GpuDevice>,
+}
+
+/// Combined `libseat` session, output control state, and optional live DRM/GBM/GLES devices.
+pub(crate) struct DrmDriver {
+    pub(crate) session: DrmSession,
+    controls: BTreeMap<OutputId, OutputControlState>,
+    live: Option<DrmDevices>,
+    screen_configs: Vec<ScreenConfig>,
+    debounce: HotplugDebounce,
+    needs_rescan: bool,
+    start: Instant,
+}
+
+impl std::fmt::Debug for DrmDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrmDriver")
+            .field("session", &self.session)
+            .field("controls", &self.controls.len())
+            .field("has_live", &self.live.is_some())
+            .finish()
+    }
+}
+
+impl DrmDriver {
+    pub(crate) fn new(session: DrmSession) -> Self {
+        Self {
+            session,
+            controls: BTreeMap::new(),
+            live: None,
+            screen_configs: Vec::new(),
+            debounce: HotplugDebounce::default(),
+            needs_rescan: false,
+            start: Instant::now(),
+        }
+    }
+
+    /// Initialize safe multi-GPU `GpuManager`, attach `udev`, and open initial DRM devices.
+    pub(crate) fn attach_devices(
+        &mut self,
+        udev: UdevBackend,
+        screen_configs: Vec<ScreenConfig>,
+        handle: &LoopHandle<'static, State>,
+        state_outputs: &mut Outputs,
+        display: &DisplayHandle,
+    ) -> Result<(), Box<dyn Error>> {
+        self.screen_configs = screen_configs;
+        let initial: Vec<(dev_t, PathBuf)> = udev
+            .device_list()
+            .map(|(id, path)| (id, path.to_path_buf()))
+            .collect();
+        let gpu_manager = GpuManager::new(GbmBackend::default())
+            .map_err(|err| format!("failed to initialize DRM GPU manager: {err}"))?;
+        self.live = Some(DrmDevices {
+            gpu_manager,
+            gpus: BTreeMap::new(),
+        });
+        handle
+            .insert_source(udev, |event, _, state| {
+                if let crate::driver::Driver::Drm(drm) = &mut state.driver {
+                    drm.record_udev(event, Instant::now());
+                }
+            })
+            .map_err(|err| err.error)?;
+        for (dev_id, path) in initial {
+            if let Err(err) = self.open_device(dev_id, &path, handle, state_outputs, display) {
+                eprintln!("qtile: skipping DRM device {}: {err}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_control_for_test(&mut self, id: OutputId, state: OutputControlState) {
+        self.controls.insert(id, state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn control(&self, id: OutputId) -> Option<&OutputControlState> {
+        self.controls.get(&id)
+    }
+
+    pub(crate) fn set_session_active(&mut self, active: bool) {
+        let was_active = self.session.is_active();
+        self.session.set_active(active);
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if !active {
+            for gpu in live.gpus.values_mut() {
+                gpu.output_mgr.pause();
+                for out in gpu.outputs.values_mut() {
+                    out.pending_flip = false;
+                    out.needs_render = true;
+                }
+            }
+        } else if !was_active {
+            for gpu in live.gpus.values_mut() {
+                if let Err(err) = gpu.output_mgr.activate(true) {
+                    eprintln!("qtile: failed to reactivate DRM device: {err}");
+                }
+                for out in gpu.outputs.values_mut() {
+                    out.pending_flip = false;
+                    out.needs_render = true;
+                }
+            }
+            self.needs_rescan = true;
+        }
+    }
+
+    /// Overlay EDID `(make, model, serial)` onto `OutputInfo` entries emitted to `Core`.
+    pub(crate) fn apply_output_meta(&self, infos: &mut [OutputInfo]) {
+        for info in infos {
+            if let Some(ctrl) = self.controls.get(&info.id) {
+                info.make = Some(ctrl.meta.make.clone());
+                info.model = Some(ctrl.meta.model.clone());
+                info.serial = ctrl.meta.serial.clone();
+            }
+        }
+    }
+
+    /// Primary render node hook for DMA-BUF feedback (R15).
+    #[allow(dead_code)]
+    pub(crate) fn primary_render_node(&self) -> Option<DrmNode> {
+        self.live
+            .as_ref()?
+            .gpus
+            .values()
+            .next()
+            .map(|g| g.render_node)
+    }
+
+    /// Direct `DrmDevice` + CRTC hook for gamma LUT control (R26).
+    #[allow(dead_code)]
+    pub(crate) fn with_drm_device<R>(
+        &self,
+        output: OutputId,
+        f: impl FnOnce(&DrmDevice, crtc::Handle) -> R,
+    ) -> Option<R> {
+        let live = self.live.as_ref()?;
+        for gpu in live.gpus.values() {
+            if let Some(out) = gpu.outputs.get(&output) {
+                return Some(f(gpu.output_mgr.device(), out.crtc));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn hotplug_timeout(&self) -> Option<std::time::Duration> {
+        self.session
+            .is_active()
+            .then(|| self.debounce.next_timeout(Instant::now()))
+            .flatten()
+    }
+
+    fn drain_hotplug_if_active(&mut self, now: Instant) -> Option<connector::HotplugBatch> {
+        self.session
+            .is_active()
+            .then(|| self.debounce.drain_ready(now))
+            .flatten()
+    }
+
+    pub(crate) fn test_mode(
+        &self,
+        output: OutputId,
+        size: OutputSize,
+        refresh: i32,
+    ) -> Result<(), BackendError> {
+        if refresh <= 0 {
+            return Err(BackendError::Failed("refresh rate must be positive".into()));
+        }
+        let ctrl = self
+            .controls
+            .get(&output)
+            .ok_or_else(|| BackendError::Failed("unknown output".into()))?;
+        if ctrl.modes.iter().any(|m| m.matches(size, refresh)) {
+            Ok(())
+        } else {
+            Err(BackendError::Failed("unsupported mode".into()))
+        }
+    }
+
+    fn with_live_output<R>(
+        &mut self,
+        output: OutputId,
+        f: impl FnOnce(&mut GpuManager<GbmBackend>, &DrmNode, &mut OutputMgr, &mut LiveOutput) -> R,
+    ) -> Option<R> {
+        let live = self.live.as_mut()?;
+        for gpu in live.gpus.values_mut() {
+            if let Some(out) = gpu.outputs.get_mut(&output) {
+                return Some(f(
+                    &mut live.gpu_manager,
+                    &gpu.node,
+                    &mut gpu.output_mgr,
+                    out,
+                ));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn apply_mode(
+        &mut self,
+        output: OutputId,
+        size: OutputSize,
+        refresh: i32,
+        outputs: Option<&Outputs>,
+    ) -> Result<(), BackendError> {
+        self.test_mode(output, size, refresh)?;
+        let ctrl = self
+            .controls
+            .get(&output)
+            .ok_or_else(|| BackendError::Failed("unknown output".into()))?;
+        let (idx, next_info) = ctrl
+            .modes
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, m)| m.matches(size, refresh))
+            .ok_or_else(|| BackendError::Failed("unsupported mode".into()))?;
+        if let Some(res) = self.with_live_output(output, |gm, node, output_mgr, out| {
+            let Some(&drm_mode) = out.modes.get(idx) else {
+                return Err(BackendError::Failed("missing DRM mode".into()));
+            };
+            let mut renderer = gm
+                .single_renderer(node)
+                .map_err(|err| BackendError::Failed(format!("renderer unavailable: {err}")))?;
+            let elements: DrmOutputRenderElements<_, SceneElement<_>> =
+                DrmOutputRenderElements::new();
+            output_mgr
+                .use_mode(&out.crtc, drm_mode, &mut renderer, &elements)
+                .map_err(|err| BackendError::Failed(format!("modeset failed: {err}")))?;
+            if let Some(outs) = outputs
+                && let Some(entry) = outs.entries().iter().find(|e| e.id == output)
+            {
+                entry.output.change_current_state(
+                    Some(connector::to_output_mode(&drm_mode)),
+                    None,
+                    None,
+                    None,
+                );
+            }
+            out.needs_render = true;
+            Ok(())
+        }) {
+            res?;
+        }
+        if let Some(ctrl) = self.controls.get_mut(&output) {
+            ctrl.current_mode = next_info;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn use_vrr(&mut self, output: OutputId, vrr: bool) -> Result<(), BackendError> {
+        let ctrl = self
+            .controls
+            .get(&output)
+            .ok_or_else(|| BackendError::Failed("unknown output".into()))?;
+        if vrr && matches!(ctrl.vrr_support, VrrSupport::NotSupported) {
+            return Err(BackendError::Failed("VRR not supported".into()));
+        }
+        if let Some(res) = self.with_live_output(output, |_, _, _, out| {
+            out.drm_output
+                .with_compositor(|c| c.use_vrr(vrr))
+                .map_err(|err| BackendError::Failed(format!("VRR failed: {err}")))?;
+            out.needs_render = true;
+            Ok(())
+        }) {
+            res?;
+        }
+        if let Some(ctrl) = self.controls.get_mut(&output) {
+            ctrl.vrr = vrr;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_output_power(
+        &mut self,
+        output: OutputId,
+        on: bool,
+    ) -> Result<(), BackendError> {
+        if !self.controls.contains_key(&output) {
+            return Err(BackendError::Failed("unknown output".into()));
+        }
+        if let Some(res) = self.with_live_output(output, |_, _, _, out| {
+            if !on {
+                match out.drm_output.with_compositor(|c| c.clear()) {
+                    Ok(()) | Err(DrmError::DeviceInactive) => {}
+                    Err(err) => {
+                        return Err(BackendError::Failed(format!("DPMS off failed: {err}")));
+                    }
+                }
+                out.pending_flip = false;
+            } else {
+                out.needs_render = true;
+            }
+            Ok(())
+        }) {
+            res?;
+        }
+        if let Some(ctrl) = self.controls.get_mut(&output) {
+            ctrl.powered = on;
+        }
+        Ok(())
+    }
+
+    fn record_udev(&mut self, event: UdevEvent, now: Instant) {
+        let known = |id: dev_t| self.live.as_ref().is_some_and(|l| l.gpus.contains_key(&id));
+        match event {
+            UdevEvent::Added { device_id, path } => {
+                self.debounce.record_added(device_id, path, now)
+            }
+            UdevEvent::Changed { device_id } => {
+                self.debounce
+                    .record_changed(device_id, known(device_id), now);
+            }
+            UdevEvent::Removed { device_id } => {
+                self.debounce
+                    .record_removed(device_id, known(device_id), now);
+            }
+        }
+    }
+
+    fn open_device(
+        &mut self,
+        dev_id: dev_t,
+        path: &Path,
+        handle: &LoopHandle<'static, State>,
+        state_outputs: &mut Outputs,
+        display: &DisplayHandle,
+    ) -> Result<(), Box<dyn Error>> {
+        let node = DrmNode::from_dev_id(dev_id)?;
+        if node.ty() != NodeType::Primary {
+            return Ok(());
+        }
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.gpus.contains_key(&dev_id))
+        {
+            return Ok(());
+        }
+        let mut seat = self
+            .session
+            .seat_session()
+            .ok_or("missing libseat session")?;
+        let owned = seat
+            .open(
+                path,
+                OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+            )
+            .map_err(|err| format!("libseat open failed: {err}"))?;
+        let drm_fd = DrmDeviceFd::new(DeviceFd::from(owned));
+        let gbm = GbmDevice::new(drm_fd.clone())?;
+        let render_node = node
+            .node_with_type(NodeType::Render)
+            .and_then(Result::ok)
+            .unwrap_or(node);
+        let live = self.live.as_mut().ok_or("DRM devices not initialized")?;
+        live.gpu_manager.as_mut().add_node(node, gbm.clone())?;
+        let init: Result<GpuDevice, Box<dyn Error>> = (|| {
+            let formats = {
+                let renderer = live.gpu_manager.single_renderer(&node)?;
+                Bind::<Dmabuf>::supported_formats(&renderer)
+                    .ok_or("GPU renderer reported no DMA-BUF formats")?
+            };
+            let (drm_device, notifier) = DrmDevice::new(drm_fd, false)?;
+            let allocator = GbmAllocator::new(
+                gbm.clone(),
+                GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+            );
+            let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(node));
+            let output_mgr = DrmOutputManager::new(
+                drm_device,
+                allocator,
+                exporter,
+                Some(gbm),
+                [Fourcc::Argb8888, Fourcc::Xrgb8888],
+                formats,
+            );
+            let token = handle
+                .insert_source(notifier, move |event, _, state| {
+                    handle_drm_event(state, dev_id, event);
+                })
+                .map_err(|err| err.error)?;
+            Ok(GpuDevice {
+                node,
+                render_node,
+                output_mgr,
+                outputs: BTreeMap::new(),
+                crtc_to_output: HashMap::new(),
+                token,
+            })
+        })();
+        let gpu = match init {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                live.gpu_manager.as_mut().remove_node(&node);
+                return Err(err);
+            }
+        };
+        live.gpus.insert(dev_id, gpu);
+        if self.session.is_active() {
+            self.scan_device(dev_id, state_outputs, display);
+        } else {
+            self.needs_rescan = true;
+        }
+        Ok(())
+    }
+
+    fn remove_device(
+        &mut self,
+        dev_id: dev_t,
+        handle: &LoopHandle<'static, State>,
+        state_outputs: &mut Outputs,
+        display: &DisplayHandle,
+    ) -> Vec<Output> {
+        let Some(live) = self.live.as_mut() else {
+            return Vec::new();
+        };
+        let Some(gpu) = live.gpus.remove(&dev_id) else {
+            return Vec::new();
+        };
+        handle.remove(gpu.token);
+        let mut removed = Vec::new();
+        for id in gpu.outputs.keys() {
+            self.controls.remove(id);
+            if let Some(out) = state_outputs.remove(display, *id) {
+                removed.push(out);
+            }
+        }
+        live.gpu_manager.as_mut().remove_node(&gpu.node);
+        removed
+    }
+
+    fn scan_device(
+        &mut self,
+        dev_id: dev_t,
+        state_outputs: &mut Outputs,
+        display: &DisplayHandle,
+    ) -> (bool, Vec<Output>) {
+        if !self.session.is_active() {
+            return (false, Vec::new());
+        }
+        let Some(live) = self.live.as_mut() else {
+            return (false, Vec::new());
+        };
+        let Some(gpu) = live.gpus.get_mut(&dev_id) else {
+            return (false, Vec::new());
+        };
+        let Ok(res) = gpu.output_mgr.device().resource_handles() else {
+            return (false, Vec::new());
+        };
+        let mut connected = Vec::new();
+        for &conn in res.connectors() {
+            if let Ok(info) = gpu.output_mgr.device().get_connector(conn, false)
+                && info.state() == drm_conn::State::Connected
+                && !info.modes().is_empty()
+            {
+                connected.push(info);
+            }
+        }
+        let mut changed = false;
+        let mut removed = Vec::new();
+        let stale: Vec<OutputId> = gpu
+            .outputs
+            .iter()
+            .filter(|(_, o)| !connected.iter().any(|c| c.handle() == o.connector))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale {
+            if let Some(old) = gpu.outputs.remove(&id) {
+                gpu.crtc_to_output.remove(&old.crtc);
+                self.controls.remove(&id);
+                if let Some(out) = state_outputs.remove(display, id) {
+                    removed.push(out);
+                }
+                changed = true;
+            }
+        }
+        let mut used: Vec<crtc::Handle> = gpu.crtc_to_output.keys().copied().collect();
+        let mut next_x = state_outputs
+            .infos()
+            .iter()
+            .map(|i| i.rect.x.saturating_add(i.rect.size.dimensions().0))
+            .max()
+            .unwrap_or(0);
+        for info in connected {
+            let conn = info.handle();
+            if gpu.outputs.values().any(|o| o.connector == conn) {
+                continue;
+            }
+            let encoder_crtcs: Vec<Vec<crtc::Handle>> = info
+                .encoders()
+                .iter()
+                .filter_map(|&e| gpu.output_mgr.device().get_encoder(e).ok())
+                .map(|enc| res.filter_crtcs(enc.possible_crtcs()))
+                .collect();
+            let current_crtc = info
+                .current_encoder()
+                .and_then(|e| gpu.output_mgr.device().get_encoder(e).ok())
+                .and_then(|enc| enc.crtc());
+            let Some(crtc) =
+                connector::select_crtc(res.crtcs(), &used, &encoder_crtcs, current_crtc)
+            else {
+                continue;
+            };
+            let port = connector::format_port_name(info.interface(), info.interface_id());
+            let meta = connector::read_edid_meta(
+                gpu.output_mgr.device(),
+                conn,
+                port.clone(),
+                info.size().unwrap_or((0, 0)),
+            );
+            let cfg = connector::screen_config_for(&self.screen_configs, &port);
+            let mode_infos: Vec<ModeInfo> = info.modes().iter().map(ModeInfo::from_drm).collect();
+            let Some((&drm_mode, &mode_info)) = connector::select_mode_index(&mode_infos, cfg)
+                .and_then(|idx| info.modes().get(idx).zip(mode_infos.get(idx)))
+            else {
+                continue;
+            };
+            let Some(phys_size) = mode_info.output_size() else {
+                continue;
+            };
+            let scale_f64 = cfg.and_then(|c| c.scale).unwrap_or(1.0);
+            let transform = cfg
+                .and_then(|c| c.transform)
+                .map(connector::to_smithay_transform)
+                .unwrap_or(Transform::Normal);
+            let location = match (cfg.and_then(|c| c.x), cfg.and_then(|c| c.y)) {
+                (Some(x), Some(y)) => (x, y),
+                _ => (next_x, 0),
+            };
+            let scale = if (scale_f64 - scale_f64.round()).abs() < f64::EPSILON
+                && scale_f64 >= 1.0
+                && scale_f64 <= f64::from(i32::MAX)
+            {
+                Scale::Integer(scale_f64 as i32)
+            } else {
+                Scale::Fractional(scale_f64)
+            };
+            // shortcut: outputs.rs keeps static make/model on wl_output.geometry; OutputInfo carries full EDID fields until outputs.rs takes owned Strings.
+            let mut spec = OutputSpec::new(port, "DRM", phys_size);
+            spec.refresh = mode_info.refresh_mhz;
+            spec.scale = scale;
+            spec.transform = transform;
+            spec.location = location;
+            let out_id = state_outputs.add(display, spec);
+            let Some(entry) = state_outputs.entries().iter().find(|e| e.id == out_id) else {
+                continue;
+            };
+            for m in info.modes() {
+                entry.output.add_mode(connector::to_output_mode(m));
+            }
+            let output_mode = connector::to_output_mode(&drm_mode);
+            let preferred_mode = info
+                .modes()
+                .iter()
+                .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+                .map(connector::to_output_mode)
+                .unwrap_or(output_mode);
+            entry.output.set_preferred(preferred_mode);
+            entry.output.change_current_state(
+                Some(output_mode),
+                Some(transform),
+                Some(scale),
+                Some(location.into()),
+            );
+            let Ok(mut renderer) = live.gpu_manager.single_renderer(&gpu.node) else {
+                state_outputs.remove(display, out_id);
+                continue;
+            };
+            let elements: DrmOutputRenderElements<_, SceneElement<_>> =
+                DrmOutputRenderElements::new();
+            let drm_output = match gpu.output_mgr.initialize_output(
+                crtc,
+                drm_mode,
+                &[conn],
+                &entry.output,
+                None,
+                &mut renderer,
+                &elements,
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    eprintln!("qtile: failed to initialize DRM output {crtc:?}: {err}");
+                    state_outputs.remove(display, out_id);
+                    continue;
+                }
+            };
+            let vrr_support = drm_output
+                .with_compositor(|c| c.vrr_supported(conn))
+                .unwrap_or(VrrSupport::NotSupported);
+            self.controls.insert(
+                out_id,
+                OutputControlState {
+                    meta,
+                    modes: mode_infos,
+                    current_mode: mode_info,
+                    vrr_support,
+                    vrr: false,
+                    powered: true,
+                },
+            );
+            used.push(crtc);
+            let log_w = crate::outputs::logical_size(phys_size, scale_f64, transform)
+                .unwrap_or(phys_size)
+                .dimensions()
+                .0;
+            next_x = next_x.max(location.0.saturating_add(log_w));
+            gpu.crtc_to_output.insert(crtc, out_id);
+            gpu.outputs.insert(
+                out_id,
+                LiveOutput {
+                    connector: conn,
+                    crtc,
+                    drm_output,
+                    scene: Scene::with_output(phys_size, location, scale_f64, transform),
+                    modes: info.modes().to_vec(),
+                    pending_flip: false,
+                    needs_render: true,
+                    last_states: None,
+                },
+            );
+            changed = true;
+        }
+        (changed, removed)
+    }
+
+    pub(crate) fn on_vblank(&mut self, dev_id: dev_t, crtc: crtc::Handle, windows: &Windows) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let Some(gpu) = live.gpus.get_mut(&dev_id) else {
+            return;
+        };
+        let Some(&out_id) = gpu.crtc_to_output.get(&crtc) else {
+            return;
+        };
+        let Some(out) = gpu.outputs.get_mut(&out_id) else {
+            return;
+        };
+        match out.drm_output.frame_submitted() {
+            Ok(_) => {
+                out.pending_flip = false;
+                if let Some(shown) = out.last_states.take() {
+                    render::send_frames(windows, None, &shown, self.start.elapsed());
+                }
+            }
+            Err(FrameError::DrmError(DrmError::DeviceInactive)) => {
+                out.pending_flip = false;
+                out.needs_render = true;
+            }
+            Err(err) => {
+                eprintln!("qtile: DRM vblank error on {crtc:?}: {err}");
+                out.pending_flip = false;
+                out.drm_output.reset_buffers();
+                out.needs_render = true;
+            }
+        }
+    }
+
+    pub(crate) fn render_dirty(&mut self, outputs: &Outputs, windows: &Windows, dirty: &mut bool) {
+        if !self.session.is_active() {
+            return;
+        }
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let global_dirty = std::mem::take(dirty);
+        let elapsed = self.start.elapsed();
+        for gpu in live.gpus.values_mut() {
+            for (&out_id, out) in &mut gpu.outputs {
+                if global_dirty {
+                    out.needs_render = true;
+                }
+                let powered = self.controls.get(&out_id).is_some_and(|c| c.powered);
+                if !powered || out.pending_flip || !out.needs_render {
+                    continue;
+                }
+                let Some(entry) = outputs.entries().iter().find(|e| e.id == out_id) else {
+                    continue;
+                };
+                if let Some(mode) = entry.output.current_mode()
+                    && let Some(size) = OutputSize::new(mode.size.w, mode.size.h)
+                {
+                    let loc = entry.output.current_location();
+                    out.scene.set_output_state(
+                        size,
+                        (loc.x, loc.y),
+                        entry.output.current_scale().fractional_scale(),
+                        entry.output.current_transform(),
+                    );
+                }
+                let mut renderer = match live.gpu_manager.single_renderer(&gpu.node) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        eprintln!("qtile: DRM renderer error: {err}");
+                        continue;
+                    }
+                };
+                let elements = out
+                    .scene
+                    .build_elements(&mut renderer, windows, |_, _| true);
+                let result = out.drm_output.render_frame(
+                    &mut renderer,
+                    &elements,
+                    render::BACKGROUND,
+                    FrameFlags::DEFAULT,
+                );
+                let (is_empty, states) = match result {
+                    Ok(frame) => {
+                        let empty = frame.is_empty;
+                        let states = frame.states.clone();
+                        if frame.needs_sync()
+                            && let PrimaryPlaneElement::Swapchain(elem) = &frame.primary_element
+                        {
+                            let _ = elem.sync.wait();
+                        }
+                        drop(frame);
+                        (empty, states)
+                    }
+                    Err(RenderFrameError::PrepareFrame(FrameError::EmptyFrame)) => {
+                        out.needs_render = false;
+                        continue;
+                    }
+                    Err(RenderFrameError::PrepareFrame(FrameError::DrmError(
+                        DrmError::DeviceInactive,
+                    ))) => continue,
+                    Err(err) => {
+                        eprintln!("qtile: DRM render error on {:?}: {err}", out.crtc);
+                        out.needs_render = false;
+                        out.drm_output.reset_buffers();
+                        continue;
+                    }
+                };
+                if is_empty {
+                    out.needs_render = false;
+                    render::send_frames(windows, None, &states, elapsed);
+                    continue;
+                }
+                match out.drm_output.queue_frame(()) {
+                    Ok(()) => {
+                        out.pending_flip = true;
+                        out.needs_render = false;
+                        out.last_states = Some(states);
+                    }
+                    Err(FrameError::EmptyFrame) => {
+                        out.needs_render = false;
+                        render::send_frames(windows, None, &states, elapsed);
+                    }
+                    Err(FrameError::DrmError(DrmError::DeviceInactive)) => {
+                        out.pending_flip = false;
+                    }
+                    Err(err) => {
+                        eprintln!("qtile: DRM queue error on {:?}: {err}", out.crtc);
+                        out.pending_flip = false;
+                        out.needs_render = false;
+                        out.drm_output.reset_buffers();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_drm_event(state: &mut State, dev_id: dev_t, event: DrmEvent) {
+    match event {
+        DrmEvent::VBlank(crtc) => {
+            if let crate::driver::Driver::Drm(drm) = &mut state.driver {
+                drm.on_vblank(dev_id, crtc, &state.windows);
+            }
+        }
+        DrmEvent::Error(DrmError::DeviceInactive) => {}
+        DrmEvent::Error(err) => eprintln!("qtile: DRM device error: {err}"),
+    }
+}
+
+/// Apply pending VT-resume rescans, ready hotplug batches, and render dirty DRM outputs.
+pub(crate) fn post_dispatch(state: &mut State, handle: &LoopHandle<'static, State>) {
+    let mut sync = false;
+    let mut removed = Vec::new();
+    if let crate::driver::Driver::Drm(drm) = &mut state.driver
+        && drm.session.is_active()
+    {
+        if std::mem::take(&mut drm.needs_rescan) {
+            let ids: Vec<dev_t> = drm
+                .live
+                .as_ref()
+                .map(|l| l.gpus.keys().copied().collect())
+                .unwrap_or_default();
+            for id in ids {
+                let (changed, gone) = drm.scan_device(id, &mut state.outputs, &state.display);
+                sync |= changed;
+                removed.extend(gone);
+            }
+        }
+        if let Some(batch) = drm.drain_hotplug_if_active(Instant::now()) {
+            for id in batch.removed {
+                let gone = drm.remove_device(id, handle, &mut state.outputs, &state.display);
+                sync |= !gone.is_empty();
+                removed.extend(gone);
+            }
+            for (id, path) in batch.added {
+                if let Err(err) =
+                    drm.open_device(id, &path, handle, &mut state.outputs, &state.display)
+                {
+                    eprintln!("qtile: failed to add DRM device {}: {err}", path.display());
+                } else {
+                    sync = true;
+                }
+            }
+            for id in batch.changed {
+                let (changed, gone) = drm.scan_device(id, &mut state.outputs, &state.display);
+                sync |= changed;
+                removed.extend(gone);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        for toplevel in state.xdg.toplevel_surfaces() {
+            smithay::wayland::compositor::with_surface_tree_downward(
+                toplevel.wl_surface(),
+                (),
+                |_, _, &()| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+                |surface, _, &()| {
+                    for out in &removed {
+                        out.leave(surface);
+                    }
+                },
+                |_, _, &()| true,
+            );
+        }
+    }
+    if sync {
+        state.sync_outputs();
+    }
+    if let crate::driver::Driver::Drm(drm) = &mut state.driver {
+        drm.render_dirty(&state.outputs, &state.windows, &mut state.dirty);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::Driver;
+
+    #[test]
+    fn tracks_drm_mode_vrr_dpms_and_zero_connector_fallback() -> Result<(), Box<dyn Error>> {
+        let m60 = ModeInfo {
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            preferred: true,
+        };
+        let m120 = ModeInfo {
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 120_000,
+            preferred: false,
+        };
+        let size = OutputSize::new(1920, 1080).ok_or("invalid size")?;
+        let mut drm = DrmDriver::new(DrmSession::stub_for_test(true));
+        let id = OutputId(7);
+        drm.insert_control_for_test(
+            id,
+            OutputControlState {
+                meta: ConnectorMeta {
+                    port: "eDP-1".into(),
+                    make: "SAM".into(),
+                    model: "Panel".into(),
+                    serial: Some("SN1".into()),
+                    physical_mm: (300, 170),
+                },
+                modes: vec![m60, m120],
+                current_mode: m60,
+                vrr_support: VrrSupport::Supported,
+                vrr: false,
+                powered: true,
+            },
+        );
+        let mut driver = Driver::Drm(Box::new(drm));
+        assert!(driver.test_mode(id, size, 120_000).is_ok());
+        assert!(matches!(
+            driver.test_mode(id, size, 0),
+            Err(BackendError::Failed(_))
+        ));
+        assert!(matches!(
+            driver.test_mode(id, size, 75_000),
+            Err(BackendError::Failed(_))
+        ));
+        driver.apply_mode(id, size, 120_000)?;
+        driver.use_vrr(id, true)?;
+        driver.set_output_power(id, false)?;
+        if let Driver::Drm(ref d) = driver {
+            let ctrl = d.control(id).ok_or("missing control")?;
+            assert_eq!(ctrl.current_mode, m120);
+            assert!(ctrl.vrr && !ctrl.powered);
+            let mut infos = vec![OutputInfo {
+                id,
+                port: Some("eDP-1".into()),
+                make: Some("Qtile".into()),
+                model: Some("DRM".into()),
+                serial: None,
+                rect: qtile_core::Rect { x: 0, y: 0, size },
+                reserved: qtile_core::Struts::default(),
+            }];
+            d.apply_output_meta(&mut infos);
+            let info = infos.first().ok_or("missing info")?;
+            assert_eq!(
+                (
+                    info.make.as_deref(),
+                    info.model.as_deref(),
+                    info.serial.as_deref()
+                ),
+                (Some("SAM"), Some("Panel"), Some("SN1"))
+            );
+        }
+        driver.set_output_power(id, true)?;
+        driver.set_session_active(false);
+        assert!(!driver.session_active());
+        // Zero-connector fallback: Core keeps 1 screen even when DRM exposes 0 outputs.
+        let mut core = qtile_core::Core::new(size);
+        let _ = core.handle(qtile_core::Event::SyncOutputs(Vec::new()));
+        let out = core.dispatch(
+            &qtile_core::command::Target::Root,
+            "get_screens",
+            &[],
+            &qtile_core::command::Map::new(),
+            false,
+        )?;
+        assert_eq!(out.value.as_array().ok_or("expected array")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn suppresses_hotplug_timeout_and_drain_while_inactive() -> Result<(), Box<dyn Error>> {
+        let mut drm = DrmDriver::new(DrmSession::stub_for_test(false));
+        let t0 = Instant::now();
+        let path = PathBuf::from("/dev/dri/card1");
+        drm.record_udev(
+            UdevEvent::Added {
+                device_id: 42,
+                path: path.clone(),
+            },
+            t0,
+        );
+        let later = t0 + connector::HOTPLUG_DEBOUNCE + std::time::Duration::from_millis(10);
+        assert_eq!(drm.hotplug_timeout(), None);
+        assert_eq!(drm.drain_hotplug_if_active(later), None);
+
+        drm.set_session_active(true);
+        assert!(drm.hotplug_timeout().is_some());
+        let batch = drm
+            .drain_hotplug_if_active(later)
+            .ok_or("expected queued hotplug batch after activation")?;
+        assert_eq!(batch.added, vec![(42, path)]);
+        assert!(batch.removed.is_empty() && batch.changed.is_empty());
+        Ok(())
+    }
+}
