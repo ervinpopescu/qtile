@@ -986,6 +986,9 @@ fn destroyed_and_faulting_clients_leave_peer_healthy() -> Result<(), Box<dyn Err
 
     let mut fresh = Harness::connect(&mut display, &mut state)?;
     fresh.sync(&mut display, &mut state)?;
+    // Smithay 0.7.1 SeatData::known_devices retains wl_seat in a cycle on unreleased devices at teardown.
+    h_dd.release();
+    healthy.sync(&mut display, &mut state)?;
     drop((
         h_surf, h_dd, healthy, bad_fmt, bad_resize, fresh, state, display,
     ));

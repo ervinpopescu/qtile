@@ -254,6 +254,10 @@ impl Backend for FakeBackend {
             &mut crate::cursor::CursorState,
             smithay::utils::Point<f64, smithay::utils::Logical>,
         )>,
+        drag_icon: Option<(
+            &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+            smithay::utils::Point<f64, smithay::utils::Logical>,
+        )>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
         let size = {
             let mut s = self.shared.lock().unwrap();
@@ -268,12 +272,14 @@ impl Backend for FakeBackend {
             self.buf_size = size;
         }
         let mut target = self.renderer.bind(&mut self.buffer)?;
-        Ok(scene.render(
+        Ok(scene.render_with_x11(
             &mut self.renderer,
             &mut target,
             age,
             windows,
+            &[],
             cursor,
+            drag_icon,
             |_, _| true,
         )?)
     }

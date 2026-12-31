@@ -166,7 +166,8 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
     }
     if clear {
         // Smithay 0.7.1 skips focus_changed when clearing focus, retaining the client.
-        state.seat.set_clipboard_focus(&state.display, None);
+        crate::proto::selection::clear_focus(&state.display, &state.seat.seat);
+        state.seat.keyboard.cancel_repeat_if_idle();
     }
 }
 

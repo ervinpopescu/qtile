@@ -12,6 +12,7 @@ pub(crate) mod layer_shell;
 pub(crate) mod output_power;
 pub(crate) mod pointer_constraints;
 pub(crate) mod popup;
+pub(crate) mod selection;
 pub(crate) mod shortcuts_inhibit;
 mod virtual_input;
 pub(crate) mod workspace;
@@ -50,6 +51,7 @@ pub(crate) struct Protocols {
     pub(crate) layer_shell: layer_shell::LayerShellState,
     #[allow(dead_code)] // Keeps the registered xdg_system_bell_v1 global handle.
     pub(crate) bell: bell::BellState,
+    pub(crate) selection: selection::SelectionState,
 }
 
 impl Protocols {
@@ -75,6 +77,7 @@ impl Protocols {
             activation: activation::ActivationState::new(display),
             layer_shell: layer_shell::LayerShellState::new(display),
             bell: bell::BellState::new(display),
+            selection: selection::SelectionState::new(display),
         }
     }
 
@@ -82,6 +85,16 @@ impl Protocols {
     #[allow(dead_code)] // Called by output hotplug removal in DRM track and unit tests.
     pub(crate) fn on_output_removed(&mut self, id: OutputId) {
         self.output_power.on_output_removed(id);
+    }
+
+    /// Hook called from `CompositorHandler::commit` after buffer and shell commit handling.
+    pub(crate) fn on_commit(&mut self, surface: &WlSurface) -> bool {
+        self.selection.on_commit(surface)
+    }
+
+    /// Hook called from `CompositorHandler::destroyed`.
+    pub(crate) fn on_surface_destroyed(&mut self, surface: &WlSurface) -> bool {
+        self.selection.on_surface_destroyed(surface)
     }
 }
 

@@ -133,6 +133,9 @@ fn update_location(
     if allow_constraint {
         pointer_constraints::try_activate_focused(state);
     }
+    if !state.core.is_locked() && state.proto.selection.drag_icon(false).is_some() {
+        state.dirty = true;
+    }
     if follow_focus
         && !grabbed
         && state.seat.general.follow_mouse_focus

@@ -86,6 +86,9 @@ pub(crate) fn motion<B: InputBackend>(state: &mut State, event: B::TouchMotionEv
             time,
         },
     );
+    if !state.core.is_locked() && state.proto.selection.drag_icon(false).is_some() {
+        state.dirty = true;
+    }
 }
 
 pub(crate) fn frame<B: InputBackend>(state: &mut State, _event: B::TouchFrameEvent) {

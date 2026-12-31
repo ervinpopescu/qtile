@@ -864,16 +864,18 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         xdg::commit(self, surface);
         crate::proto::on_commit(self, surface);
+        let proto_dirty = self.proto.on_commit(surface);
         crate::proto::pointer_constraints::on_commit(self, surface);
         self.sync_surface_outputs();
         #[cfg(feature = "xwayland")]
         let x11_visible = crate::xwayland::is_visible_tree(self, surface);
         #[cfg(not(feature = "xwayland"))]
         let x11_visible = false;
-        if !is_sync_subsurface(surface)
-            && (self.windows.is_visible_tree(surface)
-                || x11_visible
-                || self.cursor.is_live_surface_tree(surface))
+        if proto_dirty
+            || (!is_sync_subsurface(surface)
+                && (self.windows.is_visible_tree(surface)
+                    || x11_visible
+                    || self.cursor.is_live_surface_tree(surface)))
         {
             self.dirty = true;
         }
@@ -881,7 +883,10 @@ impl CompositorHandler for State {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         drain_cached_buffers(surface, false);
-        if self.cursor.on_surface_destroyed(surface) || self.windows.has_visible() {
+        if self.cursor.on_surface_destroyed(surface)
+            || self.proto.on_surface_destroyed(surface)
+            || self.windows.has_visible()
+        {
             self.dirty = true;
         }
     }
@@ -1149,6 +1154,8 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
         }
         reap_children(state);
         state.outputs.cleanup();
+        crate::proto::selection::flush_pending_focus(state);
+        crate::proto::selection::evict_dead_devices(display, state);
         display.flush_clients()?;
         if !drain_dead_clients(display, state) {
             return Ok(());

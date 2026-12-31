@@ -2,7 +2,7 @@
 use crate::{
     display::{self, Peer, State},
     input::{FocusTarget, keyboard},
-    proto::shortcuts_inhibit,
+    proto::{selection, shortcuts_inhibit},
 };
 use qtile_core::{
     Core,
@@ -22,20 +22,10 @@ use smithay::{
         pointer::CursorImageStatus,
         touch::TouchHandle,
     },
-    reexports::wayland_server::{
-        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
-        backend::ClientId,
-        protocol::{
-            wl_data_device::{self, WlDataDevice},
-            wl_data_device_manager::{self, WlDataDeviceManager},
-            wl_data_offer::{self, WlDataOffer},
-            wl_data_source::{self, WlDataSource},
-            wl_surface::WlSurface,
-        },
-    },
+    reexports::wayland_server::{DisplayHandle, Resource, protocol::wl_surface::WlSurface},
     utils::{IsAlive, SERIAL_COUNTER},
 };
-use std::{collections::BTreeSet, error::Error, os::fd::AsFd, sync::Mutex};
+use std::{collections::BTreeSet, error::Error};
 
 // Match baseline seat name (qw/server.c).
 const SEAT_NAME: &str = "seat0";
@@ -59,12 +49,7 @@ pub(crate) struct SeatGlobals {
     pub(crate) keyboard: keyboard::KeyboardState,
     pub(crate) exclusive_layer: bool,
     pub(crate) last_time: u32,
-    // Track devices directly: Smithay 0.7.1 keeps SeatData private and removes
-    // wl_data_device only on release, leaking a device and seat ref on disconnect.
-    data_devices: Vec<WlDataDevice>,
     touch_devices: BTreeSet<String>,
-    clipboard_focus: Option<ClientId>,
-    selection: Option<WlDataSource>,
 }
 
 impl SeatGlobals {
@@ -85,7 +70,6 @@ impl SeatGlobals {
         )
         .map_err(|err| format!("failed to load XKB keymap: {err}"))?;
         seat.add_pointer();
-        display.create_global::<State, WlDataDeviceManager, _>(3, ());
         Ok(Self {
             state,
             seat,
@@ -94,10 +78,7 @@ impl SeatGlobals {
             keyboard: keyboard::KeyboardState::default(),
             exclusive_layer: false,
             last_time: 0,
-            data_devices: Vec::new(),
             touch_devices: BTreeSet::new(),
-            clipboard_focus: None,
-            selection: None,
         })
     }
 
@@ -107,7 +88,6 @@ impl SeatGlobals {
             .get_touch()
             .unwrap_or_else(|| self.seat.add_touch())
     }
-
     pub(crate) fn add_touch_device(&mut self, id: String) -> TouchHandle<State> {
         self.touch_devices.insert(id);
         self.ensure_touch()
@@ -116,66 +96,6 @@ impl SeatGlobals {
     /// Drop a tracked touch device ID; returns `true` when the last touch device disconnects.
     pub(crate) fn remove_touch_device(&mut self, id: &str) -> bool {
         self.touch_devices.remove(id) && self.touch_devices.is_empty()
-    }
-
-    pub(crate) fn set_clipboard_focus(&mut self, dh: &DisplayHandle, focus: Option<ClientId>) {
-        if focus.is_none() {
-            self.keyboard.cancel_repeat_if_idle();
-        }
-        if self.clipboard_focus != focus {
-            self.clipboard_focus = focus;
-            self.send_selection(dh);
-        }
-    }
-
-    fn set_selection(&mut self, dh: &DisplayHandle, source: Option<WlDataSource>) {
-        let source = source.filter(Resource::is_alive);
-        if let Some(old) = self.selection.as_ref()
-            && source.as_ref().is_none_or(|new| new.id() != old.id())
-        {
-            old.cancelled();
-        }
-        self.selection = source;
-        self.send_selection(dh);
-    }
-
-    fn send_selection(&mut self, dh: &DisplayHandle) {
-        if self.selection.as_ref().is_some_and(|s| !s.is_alive()) {
-            self.selection = None;
-        }
-        let Some(focus) = self.clipboard_focus.as_ref() else {
-            return;
-        };
-        let mimes = self.selection.as_ref().and_then(|src| {
-            src.data::<Mutex<Vec<String>>>()
-                .and_then(|m| m.lock().ok())
-                .map(|m| m.clone())
-        });
-        for device in &self.data_devices {
-            let Ok(client) = dh.get_client(device.id()) else {
-                continue;
-            };
-            if &client.id() != focus {
-                continue;
-            }
-            match (&self.selection, &mimes) {
-                (Some(src), Some(mimes)) => {
-                    let Ok(offer) = client.create_resource::<WlDataOffer, _, State>(
-                        dh,
-                        device.version(),
-                        src.downgrade(),
-                    ) else {
-                        continue;
-                    };
-                    device.data_offer(&offer);
-                    for mime in mimes {
-                        offer.offer(mime.clone());
-                    }
-                    device.selection(Some(&offer));
-                }
-                _ => device.selection(None),
-            }
-        }
     }
 }
 
@@ -192,6 +112,10 @@ fn is_target_alive(target: &FocusTarget) -> bool {
 }
 
 pub(crate) fn clear_dead_focus(state: &mut State) {
+    if state.core.is_locked() {
+        selection::cancel_drag(state);
+        selection::clear_focus(&state.display, &state.seat.seat);
+    }
     if let Some(keyboard) = state.seat.seat.get_keyboard()
         && keyboard
             .current_focus()
@@ -199,7 +123,8 @@ pub(crate) fn clear_dead_focus(state: &mut State) {
     {
         keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
         // Smithay 0.7.1 skips focus_changed when clearing focus.
-        state.seat.set_clipboard_focus(&state.display, None);
+        selection::clear_focus(&state.display, &state.seat.seat);
+        state.seat.keyboard.cancel_repeat_if_idle();
     }
     if let Some(pointer) = state.seat.seat.get_pointer()
         && pointer
@@ -483,17 +408,16 @@ impl SeatHandler for State {
         &mut self.seat.state
     }
 
-    fn focus_changed(&mut self, _: &Seat<Self>, focused: Option<&FocusTarget>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&FocusTarget>) {
         if !self.seat.keyboard.is_repeating() {
             keyboard::cancel_repeat(self);
         }
-        let focus = focused.and_then(|t| {
-            self.display
-                .get_client(t.surface().id())
-                .ok()
-                .map(|c| c.id())
-        });
-        self.seat.set_clipboard_focus(&self.display, focus);
+        selection::set_focus(
+            &self.display,
+            seat,
+            &self.core,
+            focused.map(|t| t.surface()),
+        );
     }
 
     fn cursor_image(&mut self, _: &Seat<Self>, image: CursorImageStatus) {
@@ -504,125 +428,6 @@ impl SeatHandler for State {
 }
 
 impl smithay::wayland::tablet_manager::TabletSeatHandler for State {}
-
-// shortcut: default selection and disabled drag, implement clipboard and DnD policy in Phase 2 protocol parity.
-impl GlobalDispatch<WlDataDeviceManager, ()> for State {
-    fn bind(
-        _: &mut Self,
-        _: &DisplayHandle,
-        _: &Client,
-        resource: New<WlDataDeviceManager>,
-        _: &(),
-        init: &mut DataInit<'_, Self>,
-    ) {
-        init.init(resource, ());
-    }
-}
-
-impl Dispatch<WlDataDeviceManager, ()> for State {
-    fn request(
-        state: &mut Self,
-        _: &Client,
-        _: &WlDataDeviceManager,
-        request: wl_data_device_manager::Request,
-        _: &(),
-        _: &DisplayHandle,
-        init: &mut DataInit<'_, Self>,
-    ) {
-        match request {
-            wl_data_device_manager::Request::CreateDataSource { id } => {
-                init.init(id, Mutex::new(Vec::<String>::new()));
-            }
-            wl_data_device_manager::Request::GetDataDevice { id, seat } => {
-                let device = init.init(id, ());
-                if Seat::<Self>::from_resource(&seat).is_some() {
-                    state.seat.data_devices.push(device);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WlDataDevice, ()> for State {
-    fn request(
-        state: &mut Self,
-        _: &Client,
-        resource: &WlDataDevice,
-        request: wl_data_device::Request,
-        _: &(),
-        dh: &DisplayHandle,
-        _: &mut DataInit<'_, Self>,
-    ) {
-        if let wl_data_device::Request::SetSelection { source, .. } = request {
-            let focused = state.seat.seat.get_keyboard().is_some_and(|kb| {
-                kb.current_focus().is_some_and(|t| {
-                    t.surface().is_alive() && t.surface().id().same_client_as(&resource.id())
-                })
-            });
-            if focused {
-                state.seat.set_selection(dh, source);
-            }
-        }
-    }
-
-    fn destroyed(state: &mut Self, _: ClientId, resource: &WlDataDevice, _: &()) {
-        state.seat.data_devices.retain(|d| d.id() != resource.id());
-    }
-}
-
-impl Dispatch<WlDataSource, Mutex<Vec<String>>> for State {
-    fn request(
-        _: &mut Self,
-        _: &Client,
-        _: &WlDataSource,
-        request: wl_data_source::Request,
-        data: &Mutex<Vec<String>>,
-        _: &DisplayHandle,
-        _: &mut DataInit<'_, Self>,
-    ) {
-        if let wl_data_source::Request::Offer { mime_type } = request
-            && let Ok(mut mimes) = data.lock()
-            && !mimes.contains(&mime_type)
-        {
-            mimes.push(mime_type);
-        }
-    }
-
-    fn destroyed(state: &mut Self, _: ClientId, resource: &WlDataSource, _: &Mutex<Vec<String>>) {
-        if state
-            .seat
-            .selection
-            .as_ref()
-            .is_some_and(|s| s.id() == resource.id())
-        {
-            state.seat.selection = None;
-            state.seat.send_selection(&state.display);
-        }
-    }
-}
-
-impl Dispatch<WlDataOffer, Weak<WlDataSource>> for State {
-    fn request(
-        _: &mut Self,
-        _: &Client,
-        _: &WlDataOffer,
-        request: wl_data_offer::Request,
-        source: &Weak<WlDataSource>,
-        _: &DisplayHandle,
-        _: &mut DataInit<'_, Self>,
-    ) {
-        if let wl_data_offer::Request::Receive { mime_type, fd } = request
-            && let Ok(src) = source.upgrade()
-            && src
-                .data::<Mutex<Vec<String>>>()
-                .and_then(|m| m.lock().ok())
-                .is_some_and(|m| m.contains(&mime_type))
-        {
-            src.send(mime_type, fd.as_fd());
-        }
-    }
-}
 
 delegate_seat!(State);
 
