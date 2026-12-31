@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+mod gestures;
 mod input;
 mod keys;
 mod session;
+pub use gestures::{GestureBinding, GestureKind};
 pub use input::{
     AccelProfile, ClickMethod, InputConfig, ScrollButton, ScrollButtonName, ScrollMethod,
     TapButtonMap, match_rule,
@@ -12,6 +14,7 @@ pub use session::{
     GeneralConfig, IdleTimerConfig, ReloadDiff, ScreenConfig, Transform, WaylandConfig,
 };
 
+use gestures::{DragInput, GestureInput, PointerGestureInput};
 use keys::{KeyInput, SourceLocation};
 use qtile_core::OutputSize;
 use serde::{Deserialize, Serialize};
@@ -47,6 +50,7 @@ pub struct Config {
     pub screens: Vec<OutputSize>,
     pub screen_configs: Vec<ScreenConfig>,
     pub keys: Vec<KeyBinding>,
+    pub gestures: Vec<GestureBinding>,
     pub idle_timers: Vec<IdleTimerConfig>,
 }
 
@@ -97,6 +101,7 @@ impl Config {
                 transform: None,
             }],
             keys,
+            gestures: Vec::new(),
             idle_timers: Vec::new(),
         }
     }
@@ -514,6 +519,7 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
     let mut screens = Vec::new();
     let mut screen_configs = Vec::new();
     let mut raw_keys = Vec::new();
+    let mut raw_gestures = Vec::new();
     let mut raw_idle_timers = Vec::new();
 
     for src in sources {
@@ -696,6 +702,35 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
                 raw_keys.push((src, input));
             }
         }
+        for (field, kind) in [
+            ("swipe", GestureKind::Swipe),
+            ("pinch", GestureKind::Pinch),
+            ("drag", GestureKind::Drag),
+        ] {
+            if let Some(list) = fields.remove(field) {
+                let start = list.span().start;
+                let DeValue::Array(entries) = list.into_inner() else {
+                    return Err(at(start, &format!("{field} must be an array")));
+                };
+                gestures::check_gesture_shapes(&entries, field, at)?;
+                for entry in entries {
+                    let span = entry.span();
+                    let offset = span.start;
+                    let DeValue::Table(gfields) = entry.into_inner() else {
+                        return Err(at(offset, &format!("expected a {field} table")));
+                    };
+                    let de = Deserializer::from(Spanned::new(span, gfields));
+                    let input = if kind == GestureKind::Drag {
+                        GestureInput::Drag(DragInput::deserialize(de).map_err(diagnostic)?)
+                    } else {
+                        GestureInput::Pointer(
+                            PointerGestureInput::deserialize(de).map_err(diagnostic)?,
+                        )
+                    };
+                    raw_gestures.push((src, kind, offset, input));
+                }
+            }
+        }
         if let Some((unknown, _)) = fields.iter().next() {
             let key = unknown.get_ref();
             let msg = if FUTURE_FIELDS.contains(&key.as_ref()) {
@@ -782,6 +817,21 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
             |offset| src.location(offset),
         )?);
     }
+    let mut seen_gestures = BTreeSet::new();
+    let mut gestures = Vec::with_capacity(raw_gestures.len());
+    for (src, kind, offset, input) in raw_gestures {
+        gestures.push(gestures::build_gesture(
+            kind,
+            offset,
+            input,
+            &vars,
+            &configured_layouts,
+            &names,
+            &mut seen_gestures,
+            &mut expand_budget,
+            |pos| src.location(pos),
+        )?);
+    }
     let mut idle_timers = Vec::with_capacity(raw_idle_timers.len());
     for (src, start, timer) in raw_idle_timers {
         let at = |offset, msg: &str| src.location(offset).format(msg, None);
@@ -823,6 +873,7 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
         screens,
         screen_configs,
         keys,
+        gestures,
         idle_timers,
     })
 }
