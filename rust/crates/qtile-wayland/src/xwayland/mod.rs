@@ -202,7 +202,8 @@ fn clear_focus_for(state: &mut State, surfaces: &[WlSurface]) {
         })
     {
         keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
-        state.seat.set_clipboard_focus(&state.display, None);
+        crate::proto::selection::clear_focus(&state.display, &state.seat.seat);
+        state.seat.keyboard.cancel_repeat_if_idle();
     }
     if let Some(pointer) = state.seat.seat.get_pointer()
         && pointer

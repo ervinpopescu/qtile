@@ -275,7 +275,8 @@ fn set_kb_focus(state: &mut State, target: Option<input::FocusTarget>) {
     let clear = target.is_none();
     kb.set_focus(state, target, SERIAL_COUNTER.next_serial());
     if clear {
-        state.seat.set_clipboard_focus(&state.display, None);
+        crate::proto::selection::clear_focus(&state.display, &state.seat.seat);
+        state.seat.keyboard.cancel_repeat_if_idle();
     }
 }
 

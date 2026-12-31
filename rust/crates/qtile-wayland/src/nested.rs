@@ -24,6 +24,7 @@ use smithay::{
         renderer::{ImportMemWl, element::RenderElementStates, gles::GlesRenderer},
         winit::{self, WinitEvent, WinitEventLoop, WinitGraphicsBackend},
     },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     reexports::{
         wayland_server::{Display, protocol::wl_shm},
         winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::Window},
@@ -53,6 +54,7 @@ trait Backend {
         age: usize,
         windows: &Windows,
         cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
+        drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>>;
     fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>>;
     fn request_redraw(&self);
@@ -81,9 +83,19 @@ impl Backend for WinitGraphicsBackend<GlesRenderer> {
         age: usize,
         windows: &Windows,
         cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
+        drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
         let (renderer, mut target) = self.bind()?;
-        Ok(scene.render(renderer, &mut target, age, windows, cursor, |_, _| true)?)
+        Ok(scene.render_with_x11(
+            renderer,
+            &mut target,
+            age,
+            windows,
+            &[],
+            cursor,
+            drag_icon,
+            |_, _| true,
+        )?)
     }
 
     fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>> {
@@ -291,8 +303,14 @@ impl Presenter {
             let layers = crate::proto::layer_shell::render_items(state, id);
             self.scene.set_layers(layers);
         }
+        let drag_icon = state
+            .proto
+            .selection
+            .drag_icon(state.core.is_locked())
+            .zip(pointer_pos);
         let cursor = pointer_pos.map(|pos| (&mut state.cursor, pos));
-        let (damaged, shown) = backend.draw(&mut self.scene, age, &state.windows, cursor)?;
+        let (damaged, shown) =
+            backend.draw(&mut self.scene, age, &state.windows, cursor, drag_icon)?;
         if damaged {
             // Submit only after render() ran so the EGL window surface is current.
             backend.submit(self.scene.damage())?;

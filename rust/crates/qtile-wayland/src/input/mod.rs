@@ -375,7 +375,8 @@ pub(crate) fn on_pointer_press(state: &mut State, location: Point<f64, Logical>)
             kb.set_focus(state, win, SERIAL_COUNTER.next_serial());
         }
         if clear {
-            state.seat.set_clipboard_focus(&state.display, None);
+            crate::proto::selection::clear_focus(&state.display, &state.seat.seat);
+            state.seat.keyboard.cancel_repeat_if_idle();
         }
     }
 }

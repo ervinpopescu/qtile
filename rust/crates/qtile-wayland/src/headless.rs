@@ -188,6 +188,11 @@ impl Headless {
         self.sync_targets(&state.outputs)?;
         let elapsed = self.start.elapsed();
         let mut any_damaged = false;
+        let drag_icon = state
+            .proto
+            .selection
+            .drag_icon(state.core.is_locked())
+            .zip(state.seat.seat.get_pointer().map(|p| p.current_location()));
         for (idx, out) in self.targets.iter_mut().enumerate() {
             if !state.outputs.is_powered(out.id) {
                 continue;
@@ -208,6 +213,7 @@ impl Headless {
                 &state.windows,
                 &x11,
                 cursor,
+                drag_icon,
                 fits_pixman,
             ) {
                 Ok(res) => res,

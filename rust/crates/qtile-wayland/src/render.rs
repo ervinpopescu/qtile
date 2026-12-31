@@ -269,6 +269,7 @@ impl Scene {
     }
 
     /// Render visible windows front-to-back; return damage flag and element states.
+    #[cfg(test)]
     pub(crate) fn render<R>(
         &mut self,
         renderer: &mut R,
@@ -282,7 +283,25 @@ impl Scene {
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
     {
-        self.render_with_x11(renderer, target, age, windows, &[], cursor, allow)
+        self.render_with_x11(renderer, target, age, windows, &[], cursor, None, allow)
+    }
+
+    /// Render visible windows plus an optional drag icon on `Layer::DragIcon`.
+    #[cfg(test)]
+    pub(crate) fn render_with_drag_icon<R>(
+        &mut self,
+        renderer: &mut R,
+        target: &mut R::Framebuffer<'_>,
+        age: usize,
+        windows: &Windows,
+        drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
+        allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
+    ) -> Result<(bool, RenderElementStates), damage::Error<R::Error>>
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
+    {
+        self.render_with_x11(renderer, target, age, windows, &[], None, drag_icon, allow)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -294,6 +313,7 @@ impl Scene {
         windows: &Windows,
         x11: &[X11SceneWindow<'_>],
         cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
+        drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
         allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
     ) -> Result<(bool, RenderElementStates), damage::Error<R::Error>>
     where
@@ -439,6 +459,29 @@ impl Scene {
                             pslot.push(cropped.into());
                         }
                     }
+                }
+            }
+        }
+        if let Some((icon, loc)) = drag_icon
+            && let Some(slot) = layers.get_mut(Layer::DragIcon as usize)
+        {
+            let pos = (
+                (loc.x - f64::from(origin.0)).round() as i32,
+                (loc.y - f64::from(origin.1)).round() as i32,
+            );
+            let clip = to_physical_rect(Rectangle::new((0, 0).into(), bounds.into()), scale);
+            for elem in render_elements_from_surface_tree(
+                renderer,
+                icon,
+                to_physical_point(pos, scale),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            ) {
+                if let Some(cropped) = CropRenderElement::from_element(elem, scale, clip)
+                    && allow(&cropped, out_scale)
+                {
+                    slot.push(cropped.into());
                 }
             }
         }
