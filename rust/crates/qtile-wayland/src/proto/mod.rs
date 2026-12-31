@@ -11,6 +11,7 @@ pub(crate) mod foreign_toplevel;
 pub(crate) mod layer_shell;
 pub(crate) mod output_power;
 pub(crate) mod pointer_constraints;
+mod pointer_gestures;
 pub(crate) mod popup;
 pub(crate) mod selection;
 pub(crate) mod shortcuts_inhibit;
@@ -52,6 +53,8 @@ pub(crate) struct Protocols {
     #[allow(dead_code)] // Keeps the registered xdg_system_bell_v1 global handle.
     pub(crate) bell: bell::BellState,
     pub(crate) selection: selection::SelectionState,
+    #[allow(dead_code)] // Keeps the registered zwp_pointer_gestures_v1 global handle.
+    pub(crate) pointer_gestures: pointer_gestures::PointerGestures,
 }
 
 impl Protocols {
@@ -78,6 +81,7 @@ impl Protocols {
             layer_shell: layer_shell::LayerShellState::new(display),
             bell: bell::BellState::new(display),
             selection: selection::SelectionState::new(display),
+            pointer_gestures: pointer_gestures::PointerGestures::new(display),
         }
     }
 

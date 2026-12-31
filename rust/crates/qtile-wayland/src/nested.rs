@@ -363,6 +363,7 @@ struct Session {
     size: OutputSize,
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    gestures: Vec<input::gesture::RuntimeGesture>,
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
     wayland: WaylandConfig,
@@ -398,6 +399,7 @@ fn run_loop<B: Backend>(
         session.log,
     )?;
     state.configure_input(session.keys, session.child_env);
+    state.seat.gestures.replace_bindings(session.gestures);
     state.seat.general = session.general;
     input::keyboard::set_loop_handle(&mut state, handle.clone());
     if let Err(err) = input::keyboard::apply_rules(&mut state, session.inputs) {
@@ -505,6 +507,7 @@ pub fn run(
     size: OutputSize,
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    gestures: Vec<input::gesture::RuntimeGesture>,
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
     wayland: WaylandConfig,
@@ -554,6 +557,7 @@ pub fn run(
             size,
             core,
             keys,
+            gestures,
             general,
             inputs,
             wayland,

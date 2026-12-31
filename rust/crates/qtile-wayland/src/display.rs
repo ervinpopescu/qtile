@@ -556,6 +556,7 @@ impl State {
         match self.core.reload_groups(prepared.groups) {
             Ok(effects) => {
                 self.seat.keys.replace_from(prepared.keys);
+                self.seat.gestures.replace_bindings(prepared.gestures);
                 self.seat.general = prepared.general;
                 input::keyboard::cancel_repeat(self);
                 if let Err(err) = input::keyboard::apply_rules(self, prepared.inputs) {
@@ -1299,6 +1300,7 @@ pub fn run(
     sizes: &[OutputSize],
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    gestures: Vec<input::gesture::RuntimeGesture>,
     general: GeneralConfig,
     wayland: WaylandConfig,
     inputs: BTreeMap<String, InputConfig>,
@@ -1319,6 +1321,7 @@ pub fn run(
     let mut state =
         State::new_with_outputs(&display.handle(), name.clone(), sizes, core, debug_log())?;
     state.configure_input(keys, child_env(&name, &runtime));
+    state.seat.gestures.replace_bindings(gestures);
     state.seat.general = general;
     input::keyboard::set_loop_handle(&mut state, handle.clone());
     if let Err(err) = input::keyboard::apply_rules(&mut state, inputs) {
