@@ -65,14 +65,14 @@ fn receive<T: DeserializeOwned>(peer: &UnixStream, end: Instant) -> io::Result<T
 }
 
 #[cfg(target_vendor = "apple")]
-struct Nonblock<'a> {
+pub(crate) struct Nonblock<'a> {
     peer: &'a UnixStream,
     saved: Option<rustix::fs::OFlags>,
 }
 
 #[cfg(target_vendor = "apple")]
 impl<'a> Nonblock<'a> {
-    fn enable(peer: &'a UnixStream) -> io::Result<Self> {
+    pub(crate) fn enable(peer: &'a UnixStream) -> io::Result<Self> {
         let flags = rustix::fs::fcntl_getfl(peer)?;
         let saved = (!flags.contains(rustix::fs::OFlags::NONBLOCK)).then_some(flags);
         if saved.is_some() {

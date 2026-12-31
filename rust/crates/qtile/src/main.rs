@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod cmd_obj;
+mod events;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod start;
 mod subscribe;
@@ -71,9 +72,13 @@ fn main() -> ExitCode {
             Ok(code) => return code,
             Err(error) => eprintln!("subscribe: {error}"),
         },
+        [cmd, rest @ ..] if cmd == "events" => match events::run(rest) {
+            Ok(code) => return code,
+            Err(error) => eprintln!("events: {error}"),
+        },
         _ => {
             eprintln!(
-                "usage: qtile-rs check [--config FILE] | cmd-obj [-s PATH] [-o OBJECT [SELECTOR]]... -f NAME [-a ARG ...] | subscribe [-s PATH | --socket PATH] EVENT ..."
+                "usage: qtile-rs check [--config FILE] | cmd-obj [-s PATH] [-o OBJECT [SELECTOR]]... -f NAME [-a ARG ...] | subscribe [-s PATH | --socket PATH] EVENT ... | events [-s PATH | --socket PATH] [EVENT ...]"
             );
             #[cfg(all(target_os = "linux", feature = "wayland"))]
             eprintln!("       qtile-rs start --backend headless|nested --config FILE");

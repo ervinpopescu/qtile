@@ -11,7 +11,10 @@ use qtile_core::{
 };
 use qtile_ipc::{
     Reply, Request, Status,
-    events::{EventKind, SubscribeRequest, SubscriberHub, SubscriberId, SubscriberState},
+    envelope::{FramedMessage, decode_framed_message},
+    events::{
+        EventKind, SubscribeRequest, SubscriberHub, SubscriberId, SubscriberRead, SubscriberState,
+    },
     selectors::{LayoutSelector, TargetSelector, parse_selectors},
     server::{self, IpcServer, PeerId, PeerInterest, PeerOutcome, RequestAction, ServerConfig},
 };
@@ -35,6 +38,8 @@ use std::{
 
 const MAX_PEERS_PER_TICK: usize = 16;
 const MAX_ECHO_NAME_LEN: usize = 64;
+
+type RequestCb<'a> = dyn FnMut(Request, &mut Vec<LiveEvent>) -> RequestAction + 'a;
 
 pub(crate) struct LiveEvent {
     pub(crate) kind: EventKind,
@@ -116,7 +121,7 @@ pub(crate) struct IpcRuntime<'l, D> {
     listener: RegistrationToken,
     peers: BTreeMap<PeerId, Watch<'l, D, PeerInterest>>,
     reload_waiter: Option<PeerId>,
-    subscribers: BTreeMap<SubscriberId, Watch<'l, D, bool>>,
+    subscribers: BTreeMap<SubscriberId, Watch<'l, D, (bool, bool)>>,
     turn_budgets: BTreeMap<SubscriberId, usize>,
     timer: Option<(RegistrationToken, Instant)>,
     tick_budget: usize,
@@ -230,7 +235,7 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             self.timer = None;
         }
         // Reap and flush ready subscribers and peers first so closed sockets free slots and fds.
-        self.service_subscribers(pending.subscribers)?;
+        self.service_subscribers(pending.subscribers, Some(&mut on_request))?;
         let now = Instant::now();
         let mut budget = self.tick_budget;
         let mut peers_left = MAX_PEERS_PER_TICK;
@@ -313,7 +318,7 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
         }
         // Drain already-ready subscribers before queueing so newly drained peers keep headroom.
         let ready = mem::take(&mut self.pending.borrow_mut().subscribers);
-        self.service_subscribers(ready)?;
+        self.service_subscribers(ready, None)?;
         for ev in iter {
             for id in self.hub.publish(ev.kind, ev.window_id, ev.group, ev.layout) {
                 self.remove_subscriber(id);
@@ -324,7 +329,7 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             let idle_ready: Vec<SubscriberId> = self
                 .subscribers
                 .iter()
-                .filter(|&(&id, watch)| !watch.interest && self.hub.wants_write(id))
+                .filter(|&(&id, watch)| !watch.interest.1 && self.hub.wants_write(id))
                 .map(|(&id, _)| id)
                 .collect();
             for id in idle_ready {
@@ -343,19 +348,21 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
     ) -> Result<(), Box<dyn Error>> {
         let mut emitted = Vec::new();
         let has_room = self.hub.has_capacity();
-        let outcome = self
-            .server
-            .service_peer_budgeted_with(id, now, budget, &mut |req| {
-                match SubscribeRequest::from_request(&req) {
-                    Ok(Some(sub)) if has_room => RequestAction::Subscribe(sub),
-                    Ok(Some(_)) => RequestAction::Reply(Reply(
-                        Status::CommandError,
-                        Value::String("subscriber limit reached".into()),
-                    )),
-                    Err(msg) => RequestAction::Reply(error_reply(CommandError::command(msg))),
-                    Ok(None) => on_request(req, &mut emitted),
-                }
-            });
+        let outcome = self.server.service_peer_budgeted_with_capacity(
+            id,
+            now,
+            budget,
+            has_room,
+            &mut |req| match SubscribeRequest::from_request(&req) {
+                Ok(Some(sub)) if has_room => RequestAction::Subscribe(sub),
+                Ok(Some(_)) => RequestAction::Reply(Reply(
+                    Status::CommandError,
+                    Value::String("subscriber limit reached".into()),
+                )),
+                Err(msg) => RequestAction::Reply(error_reply(CommandError::command(msg))),
+                Ok(None) => on_request(req, &mut emitted),
+            },
+        );
         match outcome {
             PeerOutcome::Interest(mut next) => {
                 if next == PeerInterest::Wait {
@@ -373,7 +380,12 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
             }
             PeerOutcome::Subscribe(stream, sub) => {
                 self.remove_peer(id);
-                if let Ok(sub_id) = self.hub.add_subscriber(stream, sub.events) {
+                let added = if sub.is_framed() {
+                    self.hub.add_framed_subscriber(stream, sub.events)
+                } else {
+                    self.hub.add_subscriber(stream, sub.events)
+                };
+                if let Ok(sub_id) = added {
                     self.flush_budgeted(sub_id)?;
                 }
             }
@@ -391,12 +403,68 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
         self.sync_subscriber(id, state)
     }
 
-    fn service_subscribers(&mut self, ready: BTreeSet<SubscriberId>) -> Result<(), Box<dyn Error>> {
+    fn service_subscribers(
+        &mut self,
+        ready: BTreeSet<SubscriberId>,
+        mut on_request: Option<&mut RequestCb<'_>>,
+    ) -> Result<(), Box<dyn Error>> {
         for id in ready {
             let Some(fd) = self.hub.subscriber_fd(id) else {
                 self.remove_subscriber(id);
                 continue;
             };
+            if self.hub.is_framed(id) {
+                if let Some(req_cb) = on_request.as_deref_mut() {
+                    // Process at most one framed message per turn so pipelined commands publish
+                    // events before a trailing unsubscribe and share turns fairly.
+                    let left = self.turn_budgets.entry(id).or_insert(self.tick_budget);
+                    if *left > 0 {
+                        let mut emitted = Vec::new();
+                        match self.hub.read_subscriber(id, left) {
+                            SubscriberRead::Pending | SubscriberRead::Eof => {}
+                            SubscriberRead::Error => {
+                                self.remove_subscriber(id);
+                                continue;
+                            }
+                            SubscriberRead::Frame(bytes) => {
+                                let reply = handle_subscriber_frame(
+                                    &mut self.hub,
+                                    id,
+                                    &bytes,
+                                    req_cb,
+                                    &mut emitted,
+                                );
+                                if !self.hub.enqueue_framed_reply(id, &reply) {
+                                    self.remove_subscriber(id);
+                                    continue;
+                                }
+                            }
+                        }
+                        if !emitted.is_empty() {
+                            self.publish(emitted)?;
+                        }
+                    }
+                }
+                if self.hub.subscriber_fd(id).is_none() {
+                    self.remove_subscriber(id);
+                    continue;
+                }
+                if self.hub.wants_write(id) {
+                    self.flush_budgeted(id)?;
+                }
+                if self.hub.is_read_closed(id) && !self.hub.wants_write(id) {
+                    self.hub.remove_subscriber(id);
+                    self.remove_subscriber(id);
+                } else {
+                    let state = if self.hub.wants_write(id) {
+                        SubscriberState::Writable
+                    } else {
+                        SubscriberState::Idle
+                    };
+                    self.sync_subscriber(id, state)?;
+                }
+                continue;
+            }
             if is_hung_up(fd) {
                 self.hub.remove_subscriber(id);
                 self.remove_subscriber(id);
@@ -439,24 +507,27 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
         id: SubscriberId,
         next: SubscriberState,
     ) -> Result<(), Box<dyn Error>> {
-        // Peers half-closed write, so EPOLLIN would spin; Linux epoll still reports HUP/ERR on EMPTY.
+        // Legacy peers half-closed write, so EPOLLIN would spin; framed peers keep READ armed.
         // shortcut: slow subscribers drop on queue overflow without a write-stall timer, add a deadline in phase 2.
-        let (writable, interest) = match next {
-            SubscriberState::Idle => (false, Interest::EMPTY),
-            SubscriberState::Writable => (true, Interest::WRITE),
+        let want_read = self.hub.wants_read(id);
+        let (state, interest) = match next {
+            SubscriberState::Idle if want_read => ((true, false), Interest::READ),
+            SubscriberState::Idle => ((false, false), Interest::EMPTY),
+            SubscriberState::Writable if want_read => ((true, true), Interest::BOTH),
+            SubscriberState::Writable => ((false, true), Interest::WRITE),
             SubscriberState::Dropped => {
                 self.remove_subscriber(id);
                 return Ok(());
             }
         };
         if let Some(watch) = self.subscribers.get_mut(&id) {
-            return Ok(update_watch(&self.handle, watch, writable, interest)?);
+            return Ok(update_watch(&self.handle, watch, state, interest)?);
         }
         let Some(fd) = self.hub.subscriber_fd(id) else {
             return Ok(());
         };
         let wake = Rc::clone(&self.pending);
-        let watch = match register_watch(&self.handle, fd, writable, interest, move || {
+        let watch = match register_watch(&self.handle, fd, state, interest, move || {
             wake.borrow_mut().subscribers.insert(id);
         }) {
             Ok(watch) => watch,
@@ -522,6 +593,48 @@ fn to_target_step(selector: TargetSelector) -> TargetStep {
         })),
         TargetSelector::Window(id) => TargetStep::Window(id.map(WindowId)),
         TargetSelector::Screen(idx) => TargetStep::Screen(idx),
+    }
+}
+
+fn handle_subscriber_frame(
+    hub: &mut SubscriberHub,
+    id: SubscriberId,
+    bytes: &[u8],
+    on_request: &mut RequestCb<'_>,
+    emitted: &mut Vec<LiveEvent>,
+) -> Reply {
+    let mut update = |filter, add| {
+        let event_list = |events: Vec<EventKind>| {
+            Value::Array(
+                events
+                    .into_iter()
+                    .map(|e| Value::String(e.as_str().to_owned()))
+                    .collect(),
+            )
+        };
+        match hub.update_subscription(id, &filter, add) {
+            Some(active) => Reply(Status::Success, event_list(active)),
+            None => Reply(
+                Status::CommandError,
+                Value::String("subscriber closed".into()),
+            ),
+        }
+    };
+    match decode_framed_message(bytes) {
+        Ok(FramedMessage::EventsSubscribe(filter)) => update(filter, true),
+        Ok(FramedMessage::EventsUnsubscribe(filter)) => update(filter, false),
+        Ok(FramedMessage::Command(req)) => match on_request(req, emitted) {
+            RequestAction::Reply(reply) => reply,
+            RequestAction::Subscribe(_) => Reply(
+                Status::CommandError,
+                Value::String("use events_subscribe on framed IPC connections".into()),
+            ),
+            RequestAction::Defer => Reply(
+                Status::CommandError,
+                Value::String("reload_config is not supported on an event stream".into()),
+            ),
+        },
+        Err(reply) => reply,
     }
 }
 
@@ -1491,13 +1604,13 @@ mod tests {
             let deadline = Instant::now() + WAIT;
             while !job.is_finished()
                 || ipc.subscribers.len() != 1
-                || ipc.subscribers.values().any(|w| w.interest)
+                || ipc.subscribers.values().any(|w| w.interest.1)
             {
                 assert!(Instant::now() < deadline, "subscribe timed out");
                 pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
                 saw_writable |= ipc.subscribers.values().any(|w| {
                     let armed = w.dispatcher.as_source_ref().interest;
-                    w.interest && armed.writable && !armed.readable
+                    w.interest.1 && armed.writable && !armed.readable
                 });
             }
             Ok(job.join().map_err(|_| "subscriber panicked")??)
@@ -1510,7 +1623,7 @@ mod tests {
         raw.write_all(br#"[[],"subscribe",["client_focus"],{},true]"#)?;
         raw.shutdown(Shutdown::Write)?;
         let deadline = Instant::now() + WAIT;
-        while ipc.subscribers.len() != 2 || ipc.subscribers.values().any(|w| w.interest) {
+        while ipc.subscribers.len() != 2 || ipc.subscribers.values().any(|w| w.interest.1) {
             assert!(Instant::now() < deadline, "raw subscribe timed out");
             pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
         }
@@ -1591,7 +1704,7 @@ mod tests {
         b.sync(&mut display, &mut state)?;
         ipc.publish(state.events.drain(..))?;
         let deadline = Instant::now() + WAIT;
-        while ipc.subscribers.values().any(|w| w.interest) {
+        while ipc.subscribers.values().any(|w| w.interest.1) {
             assert!(Instant::now() < deadline, "event flush timed out");
             pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
         }
@@ -1733,7 +1846,7 @@ mod tests {
             )?;
             assert_eq!(st, Status::Success);
             sent += 1;
-            if !saw_backpressure && ipc.subscribers.get(&slow_id).is_some_and(|w| w.interest) {
+            if !saw_backpressure && ipc.subscribers.get(&slow_id).is_some_and(|w| w.interest.1) {
                 saw_backpressure = true;
                 // While slow is stalled with queued data, status and frames keep moving.
                 assert_eq!(
@@ -1825,7 +1938,7 @@ mod tests {
         );
         sent += 1;
         let deadline = Instant::now() + WAIT;
-        while ipc.subscribers.values().any(|w| w.interest) {
+        while ipc.subscribers.values().any(|w| w.interest.1) {
             assert!(Instant::now() < deadline, "final event flush timed out");
             pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
         }
@@ -1867,7 +1980,7 @@ mod tests {
         client.write_all(br#"[[],"subscribe",["client_focus"],{},true]"#)?;
         client.shutdown(Shutdown::Write)?;
         let deadline = Instant::now() + WAIT;
-        while ipc.subscribers.is_empty() || ipc.subscribers.values().any(|w| w.interest) {
+        while ipc.subscribers.is_empty() || ipc.subscribers.values().any(|w| w.interest.1) {
             assert!(Instant::now() < deadline, "subscribe timed out");
             events.dispatch(Some(WAIT), &mut ())?;
             ipc.poll(|_, _| RequestAction::Reply(Reply(Status::Success, Value::Null)))?;
@@ -1886,7 +1999,7 @@ mod tests {
             group: None,
             layout: None,
         }))?;
-        assert!(ipc.subscribers.values().all(|w| w.interest));
+        assert!(ipc.subscribers.values().all(|w| w.interest.1));
         client.set_nonblocking(true)?;
         let mut buf = [0u8; 256];
         assert_eq!(client.read(&mut buf)?, 60);
@@ -1974,12 +2087,12 @@ mod tests {
         }
         let mut received = Vec::new();
         assert_eq!(read_ready(&mut sub, &mut received)?, 160);
-        assert!(ipc.subscribers.values().all(|w| w.interest));
+        assert!(ipc.subscribers.values().all(|w| w.interest.1));
 
         // Next turn drains the 24-byte tail and shares the remaining 136 bytes with publish.
         events.dispatch(Some(WAIT), &mut ())?;
         assert!(!ipc.service(&mut state)?);
-        assert!(ipc.subscribers.values().all(|w| !w.interest));
+        assert!(ipc.subscribers.values().all(|w| !w.interest.1));
         ipc.publish([LiveEvent {
             kind: EventKind::LayoutChange,
             window_id: None,
@@ -1987,12 +2100,12 @@ mod tests {
             layout: Some("max".into()),
         }])?;
         assert_eq!(read_ready(&mut sub, &mut received)?, 160);
-        assert!(ipc.subscribers.values().all(|w| w.interest));
+        assert!(ipc.subscribers.values().all(|w| w.interest.1));
 
         // A third turn resets the budget again and drains the final 14 bytes cleanly.
         events.dispatch(Some(WAIT), &mut ())?;
         assert!(!ipc.service(&mut state)?);
-        assert!(ipc.subscribers.values().all(|w| !w.interest));
+        assert!(ipc.subscribers.values().all(|w| !w.interest.1));
         assert_eq!(read_ready(&mut sub, &mut received)?, 14);
         let seqs: Vec<u64> = std::str::from_utf8(&received)?
             .lines()
@@ -2551,6 +2664,203 @@ mod tests {
         );
         assert!(ipc.peers.is_empty() && ipc.reload_waiter.is_none());
         assert_eq!(ipc.subscribers.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn framed_6080_enforces_lock_gate_and_live_unsubscribe() -> Result<(), Box<dyn Error>> {
+        use qtile_core::{Event, LockState};
+        use qtile_ipc::{
+            client::{call_envelope, call_framed, subscribe_events},
+            envelope::{REPL_UNSUPPORTED, RawEnvelope, ReplyContent},
+            frame,
+        };
+
+        let size = OutputSize::new(40, 20).unwrap();
+        let (mut display, mut state) = setup_with(two_group_core(size), None);
+        let tmp = TempDir::new()?;
+        let sock = tmp.0.join("qtilesocket.r31");
+        let mut events = EventLoop::<()>::try_new()?;
+        let mut ipc = bind_locked(
+            sock.clone(),
+            ServerConfig::default(),
+            SubscriberHub::new(),
+            &events.handle(),
+        )?;
+
+        let framed_cmd = |sel: Vec<(String, Option<qtile_ipc::Selector>)>,
+                          name: &str,
+                          events: &mut EventLoop<'_, ()>,
+                          ipc: &mut IpcRuntime<'_, ()>,
+                          state: &mut State|
+         -> Result<Reply, Box<dyn Error>> {
+            let req = Request(sel, name.into(), vec![], Default::default(), true);
+            std::thread::scope(|s| {
+                let job = s.spawn(|| -> io::Result<Reply> {
+                    call_framed(&UnixStream::connect(&sock)?, &req, WAIT)
+                });
+                let deadline = Instant::now() + WAIT;
+                while !job.is_finished() {
+                    assert!(Instant::now() < deadline, "framed RPC timed out");
+                    pump_state(events, ipc, state, Duration::from_millis(5))?;
+                }
+                Ok(job.join().map_err(|_| "client panicked")??)
+            })
+        };
+
+        // Unlocked command and REPL rejection over framed IPC.
+        let r = framed_cmd(vec![], "status", &mut events, &mut ipc, &mut state)?;
+        assert_eq!((r.0, r.1), (Status::Success, json!("OK")));
+        let repl_reply = std::thread::scope(|s| -> Result<ReplyContent, Box<dyn Error>> {
+            let job = s.spawn(|| -> io::Result<RawEnvelope> {
+                let env = RawEnvelope {
+                    message_type: "repl_start".into(),
+                    content: Value::Null,
+                };
+                call_envelope(&UnixStream::connect(&sock)?, &env, WAIT)
+            });
+            let deadline = Instant::now() + WAIT;
+            while !job.is_finished() {
+                assert!(Instant::now() < deadline);
+                pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+            }
+            Ok(serde_json::from_value(
+                job.join().map_err(|_| "client panicked")??.content,
+            )?)
+        })?;
+        assert_eq!(repl_reply.status, Status::CommandError);
+        assert_eq!(repl_reply.data, json!(REPL_UNSUPPORTED));
+
+        // Lock session: blocked commands return status 1; allow_when_locked commands succeed.
+        // TargetStep::Core IPC selector wiring lands with session-lock IPC (R19).
+        state.core.handle(Event::SessionLock(LockState::Locked));
+        let blocked = framed_cmd(vec![], "status", &mut events, &mut ipc, &mut state)?;
+        assert_eq!(blocked.0, Status::CommandError);
+        assert!(
+            blocked
+                .1
+                .as_str()
+                .is_some_and(|m| m.contains("session is locked")),
+            "{:?}",
+            blocked.1
+        );
+        let cmds = framed_cmd(vec![], "commands", &mut events, &mut ipc, &mut state)?;
+        assert_eq!(cmds.0, Status::Success);
+        state.core.handle(Event::SessionLock(LockState::Unlocked));
+
+        // Subscribe to all hooks, emit layout_change, unsubscribe, and confirm silence.
+        let mut sub = std::thread::scope(|s| -> Result<_, Box<dyn Error>> {
+            let job = s.spawn(|| subscribe_events(UnixStream::connect(&sock)?, &[], WAIT));
+            let deadline = Instant::now() + WAIT;
+            while !job.is_finished() {
+                assert!(Instant::now() < deadline);
+                pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+            }
+            Ok(job.join().map_err(|_| "sub panicked")??)
+        })?;
+        assert_eq!(sub.events().len(), EventKind::ALL.len());
+        let next = framed_cmd(vec![], "next_layout", &mut events, &mut ipc, &mut state)?;
+        assert_eq!(next.0, Status::Success);
+        let deadline = Instant::now() + WAIT;
+        while ipc.subscribers.values().any(|w| w.interest.1) {
+            assert!(Instant::now() < deadline);
+            pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+        }
+        let ev = sub.next_event()?.ok_or("missing events_notify")?;
+        assert_eq!(ev.event_name, "layout_change");
+        let unsub = std::thread::scope(|s| -> Result<ReplyContent, Box<dyn Error>> {
+            let job = s.spawn(|| sub.unsubscribe(&[], WAIT));
+            let deadline = Instant::now() + WAIT;
+            while !job.is_finished() {
+                assert!(Instant::now() < deadline);
+                pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+            }
+            Ok(job.join().map_err(|_| "unsub panicked")??)
+        })?;
+        assert_eq!((unsub.status, unsub.data), (Status::Success, json!([])));
+        assert!(sub.events().is_empty());
+
+        // Pipelined command + unsubscribe([]) must deliver the emitted event before replying [].
+        let res = std::thread::scope(|s| -> Result<_, Box<dyn Error>> {
+            let job = s.spawn(|| -> io::Result<Vec<RawEnvelope>> {
+                let mut stream = UnixStream::connect(&sock)?;
+                stream.set_read_timeout(Some(WAIT))?;
+                stream.write_all(&RawEnvelope::events_subscribe(&[]).encode_frame()?)?;
+                let ack = frame::read_frame(&stream, Some(Instant::now() + WAIT))?
+                    .ok_or_else(|| io::Error::other("missing pipeline ack"))?;
+                assert_eq!(
+                    RawEnvelope::decode_frame(&ack)
+                        .map_err(io::Error::other)?
+                        .message_type,
+                    "reply"
+                );
+                let mut both = RawEnvelope::command(&Request(
+                    vec![],
+                    "next_layout".into(),
+                    vec![],
+                    Default::default(),
+                    true,
+                ))?
+                .encode_frame()?;
+                both.extend_from_slice(&RawEnvelope::events_unsubscribe(&[]).encode_frame()?);
+                stream.write_all(&both)?;
+                stream.shutdown(Shutdown::Write)?;
+                let mut got = Vec::new();
+                while let Some(raw) = frame::read_frame(&stream, Some(Instant::now() + WAIT))? {
+                    got.push(RawEnvelope::decode_frame(&raw).map_err(io::Error::other)?);
+                }
+                Ok(got)
+            });
+            let deadline = Instant::now() + WAIT;
+            while !job.is_finished() {
+                assert!(Instant::now() < deadline, "pipeline test timed out");
+                pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+            }
+            Ok(job.join().map_err(|_| "pipeline client panicked")??)
+        })?;
+        let types: Vec<&str> = res.iter().map(|e| e.message_type.as_str()).collect();
+        assert_eq!(types, ["reply", "events_notify", "reply"]);
+        assert_eq!(
+            res.get(1).and_then(|e| e.content.get("event_name")),
+            Some(&json!("layout_change"))
+        );
+        assert_eq!(
+            res.get(2).and_then(|e| e.content.get("data")),
+            Some(&json!([]))
+        );
+        let _ = framed_cmd(vec![], "next_layout", &mut events, &mut ipc, &mut state)?;
+        assert_eq!(
+            pump_rpc(
+                &sock,
+                json!([[], "status", [], {}, true]),
+                &mut events,
+                &mut ipc,
+                &mut display,
+                &mut state,
+            )?,
+            (Status::Success, json!("OK"))
+        );
+        // Oversized !L frame length is rejected with a framed error.
+        let mut big = UnixStream::connect(&sock)?;
+        big.write_all(&((frame::MAX_FRAME_BYTES as u32) + 1).to_be_bytes())?;
+        let raw = std::thread::scope(|s| -> Result<Vec<u8>, Box<dyn Error>> {
+            let job = s.spawn(move || -> io::Result<Option<Vec<u8>>> {
+                frame::read_frame(&big, Some(Instant::now() + WAIT))
+            });
+            let deadline = Instant::now() + WAIT;
+            while !job.is_finished() {
+                assert!(Instant::now() < deadline);
+                pump_state(&mut events, &mut ipc, &mut state, Duration::from_millis(5))?;
+            }
+            Ok(job
+                .join()
+                .map_err(|_| "oversized reader panicked")??
+                .ok_or("missing error")?)
+        })?;
+        let env = RawEnvelope::decode_frame(&raw)?;
+        assert_eq!(env.message_type, "reply");
+        let rc: ReplyContent = serde_json::from_value(env.content)?;
+        assert_eq!(rc.status, Status::Exception);
         Ok(())
     }
 }
