@@ -154,6 +154,9 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
     if focus_changed {
         crate::proto::foreign_toplevel::sync_focus(state);
     }
+    if state.core.is_locked() {
+        return;
+    }
     let mut target = target;
     let keep_exclusive = crate::proto::layer_shell::exclusive_focus_surface(state);
     if let Some(layer_wl) = keep_exclusive {

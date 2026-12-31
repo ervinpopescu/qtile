@@ -112,12 +112,12 @@ pub fn run(
         if !state.loop_state.stop && ipc.service(&mut state)? {
             display.flush_clients()?;
         }
-        if !state.loop_state.stop && !state.events.is_empty() {
-            ipc.publish(state.events.drain(..))?;
-        }
         if !state.loop_state.stop {
             device::post_dispatch(&mut state, &handle);
             display.flush_clients()?;
+        }
+        if !state.loop_state.stop && !state.events.is_empty() {
+            ipc.publish(state.events.drain(..))?;
         }
     }
     Ok(())

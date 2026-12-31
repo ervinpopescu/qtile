@@ -1292,14 +1292,20 @@ mod tests {
             assert_eq!(st.core.layout_index(), 0);
         }
         c.sync(&mut d, &mut st)?;
-        assert_eq!(c.cli.events.len(), 4);
+        // Locked/crashed sessions without lock surfaces drop non-release gestures.
+        assert!(c.cli.events.is_empty());
 
-        let (_d, mut st, _c) = setup("[[swipe]]\nfingers=4\nstart={cmd='root.next_layout'}\n")?;
+        let (mut d, mut st, mut c) =
+            setup("[[swipe]]\nfingers=4\nstart={cmd='root.next_layout'}\n")?;
         st.seat.gestures.pointer_constrained = true;
         assert!(is_suppressed(&st));
         handle_event(
             &mut st,
             InputEvent::<FakeIn>::GestureSwipeBegin { event: Begin(4) },
+        );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeIn>::GestureSwipeEnd { event: End(false) },
         );
         assert_eq!(st.core.layout_index(), 0);
         st.seat.gestures.pointer_constrained = false;
@@ -1309,7 +1315,13 @@ mod tests {
             &mut st,
             InputEvent::<FakeIn>::GestureSwipeBegin { event: Begin(4) },
         );
+        handle_event(
+            &mut st,
+            InputEvent::<FakeIn>::GestureSwipeEnd { event: End(false) },
+        );
         assert_eq!(st.core.layout_index(), 0);
+        c.sync(&mut d, &mut st)?;
+        assert_eq!(c.cli.events.len(), 4);
         Ok(())
     }
 }

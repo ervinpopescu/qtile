@@ -258,6 +258,7 @@ impl Backend for FakeBackend {
             &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
             smithay::utils::Point<f64, smithay::utils::Logical>,
         )>,
+        lock: Option<crate::render::LockView<'_>>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
         let size = {
             let mut s = self.shared.lock().unwrap();
@@ -280,6 +281,7 @@ impl Backend for FakeBackend {
             &[],
             cursor,
             drag_icon,
+            lock,
             |_, _| true,
         )?)
     }

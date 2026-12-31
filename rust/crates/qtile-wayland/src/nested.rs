@@ -2,8 +2,8 @@
 use crate::{
     cursor::CursorState,
     display::{self, BoundSocket, LoopState, PendingInput, State},
-    input, ipc,
-    render::{self, Scene},
+    input, ipc, proto,
+    render::{self, LockView, Scene},
     seat::{self, SeatEvent},
     shm,
     spawn::ChildEnv,
@@ -48,6 +48,7 @@ trait Backend {
     fn window_size(&self) -> (i32, i32);
     fn shm_formats(&mut self) -> Vec<wl_shm::Format>;
     fn buffer_age(&self) -> usize;
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
         scene: &mut Scene,
@@ -55,6 +56,7 @@ trait Backend {
         windows: &Windows,
         cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
         drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
+        lock: Option<LockView<'_>>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>>;
     fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>>;
     fn request_redraw(&self);
@@ -84,6 +86,7 @@ impl Backend for WinitGraphicsBackend<GlesRenderer> {
         windows: &Windows,
         cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
         drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
+        lock: Option<LockView<'_>>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
         let (renderer, mut target) = self.bind()?;
         Ok(scene.render_with_x11(
@@ -94,6 +97,7 @@ impl Backend for WinitGraphicsBackend<GlesRenderer> {
             &[],
             cursor,
             drag_icon,
+            lock,
             |_, _| true,
         )?)
     }
@@ -299,7 +303,8 @@ impl Presenter {
         } else {
             0
         };
-        if let Some(id) = state.outputs.primary_id() {
+        let primary_id = state.outputs.primary_id();
+        if let Some(id) = primary_id {
             let layers = crate::proto::layer_shell::render_items(state, id);
             self.scene.set_layers(layers);
         }
@@ -309,8 +314,22 @@ impl Presenter {
             .drag_icon(state.core.is_locked())
             .zip(pointer_pos);
         let cursor = pointer_pos.map(|pos| (&mut state.cursor, pos));
-        let (damaged, shown) =
-            backend.draw(&mut self.scene, age, &state.windows, cursor, drag_icon)?;
+        let lock = primary_id.and_then(|id| {
+            proto::session_lock::lock_view(state.core.lock_state(), &state.proto.session_lock, id)
+        });
+        let is_locked = lock.is_some();
+        let lock_surface = match lock {
+            Some(LockView::Locked(s)) => s.cloned(),
+            _ => None,
+        };
+        let (damaged, shown) = backend.draw(
+            &mut self.scene,
+            age,
+            &state.windows,
+            cursor,
+            drag_icon,
+            lock,
+        )?;
         if damaged {
             // Submit only after render() ran so the EGL window surface is current.
             backend.submit(self.scene.damage())?;
@@ -323,8 +342,20 @@ impl Presenter {
         }
         self.has_frame = true;
         let elapsed = self.start.elapsed();
-        render::send_frames(&state.windows, state.cursor.live_surface(), &shown, elapsed);
-        render::send_layer_frames(self.scene.layers(), &shown, elapsed);
+        if is_locked {
+            if let Some(id) = primary_id {
+                proto::session_lock::mark_presented(state, id);
+            }
+            if let Some(surface) = lock_surface {
+                render::send_lock_frames(&surface, &shown, elapsed);
+            }
+            if let Some(root) = state.cursor.live_surface() {
+                render::send_lock_frames(root, &shown, elapsed);
+            }
+        } else {
+            render::send_frames(&state.windows, state.cursor.live_surface(), &shown, elapsed);
+            render::send_layer_frames(self.scene.layers(), &shown, elapsed);
+        }
         Ok(damaged)
     }
 }
