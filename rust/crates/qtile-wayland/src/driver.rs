@@ -32,7 +32,7 @@ impl Driver {
             pointer_grab: false,
             clear_focus: true,
             output_control: drm,
-            session_lock: false,
+            session_lock: true,
             vt_switch: drm,
             workspace_export: true,
         }

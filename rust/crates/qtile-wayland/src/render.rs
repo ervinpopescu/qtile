@@ -173,6 +173,11 @@ pub(crate) struct LayerItem {
     pub(crate) origin: (i32, i32),
 }
 
+pub(crate) enum LockView<'a> {
+    Locked(Option<&'a WlSurface>),
+    Crashed,
+}
+
 pub(crate) struct Scene {
     size: OutputSize,
     origin: (i32, i32),
@@ -181,6 +186,7 @@ pub(crate) struct Scene {
     tracker: OutputDamageTracker,
     borders: BTreeMap<WindowId, [SolidColorBuffer; 4]>,
     layers: Vec<LayerItem>,
+    blanking: SolidColorBuffer,
     damage: Vec<Rect>,
 }
 
@@ -224,6 +230,7 @@ impl Scene {
             tracker: OutputDamageTracker::new(size.dimensions(), scale, transform),
             borders: BTreeMap::new(),
             layers: Vec::new(),
+            blanking: SolidColorBuffer::default(),
             damage: Vec::new(),
         }
     }
@@ -268,19 +275,20 @@ impl Scene {
         &self.damage
     }
 
-    /// Build front-to-back render elements for the output scene without running a damage tracker.
+    /// Build front-to-back render elements and clear color for the output scene.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub(crate) fn build_elements<R>(
         &mut self,
         renderer: &mut R,
         windows: &Windows,
+        lock: Option<LockView<'_>>,
         allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
-    ) -> Vec<SceneElement<R>>
+    ) -> (Vec<SceneElement<R>>, Color32F)
     where
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
     {
-        self.build_elements_with_x11(renderer, windows, &[], None, None, allow)
+        self.build_elements_with_x11(renderer, windows, &[], None, None, lock, allow)
     }
 
     /// Render visible windows front-to-back; return damage flag and element states.
@@ -298,7 +306,17 @@ impl Scene {
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
     {
-        self.render_with_x11(renderer, target, age, windows, &[], cursor, None, allow)
+        self.render_with_x11(
+            renderer,
+            target,
+            age,
+            windows,
+            &[],
+            cursor,
+            None,
+            None,
+            allow,
+        )
     }
 
     /// Render visible windows plus an optional drag icon on `Layer::DragIcon`.
@@ -316,7 +334,17 @@ impl Scene {
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
     {
-        self.render_with_x11(renderer, target, age, windows, &[], None, drag_icon, allow)
+        self.render_with_x11(
+            renderer,
+            target,
+            age,
+            windows,
+            &[],
+            None,
+            drag_icon,
+            None,
+            allow,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,18 +357,19 @@ impl Scene {
         x11: &[X11SceneWindow<'_>],
         cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
         drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
+        lock: Option<LockView<'_>>,
         allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
     ) -> Result<(bool, RenderElementStates), damage::Error<R::Error>>
     where
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
     {
-        let elements =
-            self.build_elements_with_x11(renderer, windows, x11, cursor, drag_icon, allow);
+        let (elements, clear_color) =
+            self.build_elements_with_x11(renderer, windows, x11, cursor, drag_icon, lock, allow);
         self.damage.clear();
         let result = self
             .tracker
-            .render_output(renderer, target, age, &elements, BACKGROUND)?;
+            .render_output(renderer, target, age, &elements, clear_color)?;
         if let Some(damage) = result.damage {
             self.damage.extend_from_slice(damage);
             return Ok((true, result.states));
@@ -356,8 +385,9 @@ impl Scene {
         x11: &[X11SceneWindow<'_>],
         cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
         drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
+        lock: Option<LockView<'_>>,
         allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
-    ) -> Vec<SceneElement<R>>
+    ) -> (Vec<SceneElement<R>>, Color32F)
     where
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
@@ -365,6 +395,56 @@ impl Scene {
         let bounds = crate::outputs::logical_size(self.size, self.scale, self.transform)
             .unwrap_or(self.size)
             .dimensions();
+        let mut layers: [Vec<SceneElement<R>>; Layer::COUNT] = array::from_fn(|_| Vec::new());
+        let scale = self.scale;
+        let out_scale = Scale::from(scale);
+        let origin = self.origin;
+        if let Some(lock_view) = lock {
+            self.borders.clear();
+            let (color, lock_surface, draw_cursor) = match lock_view {
+                LockView::Locked(surface) => {
+                    (crate::proto::session_lock::LOCKED_COLOR, surface, cursor)
+                }
+                LockView::Crashed => (crate::proto::session_lock::CRASHED_COLOR, None, None),
+            };
+            if let Some(slot) = layers.get_mut(Layer::Lock as usize) {
+                if let Some(surface) = lock_surface {
+                    let clip =
+                        to_physical_rect(Rectangle::new((0, 0).into(), bounds.into()), scale);
+                    let tree: Vec<WaylandSurfaceRenderElement<R>> =
+                        render_elements_from_surface_tree(
+                            renderer,
+                            surface,
+                            (0, 0),
+                            scale,
+                            1.0,
+                            Kind::Unspecified,
+                        );
+                    for elem in tree {
+                        if let Some(cropped) = CropRenderElement::from_element(elem, scale, clip)
+                            && allow(&cropped, out_scale)
+                        {
+                            slot.push(cropped.into());
+                        }
+                    }
+                }
+                self.blanking.update(bounds, color);
+                slot.push(
+                    SolidColorRenderElement::from_buffer(
+                        &self.blanking,
+                        (0, 0),
+                        scale,
+                        1.0,
+                        Kind::Unspecified,
+                    )
+                    .into(),
+                );
+            }
+            return (
+                Self::assemble_elements(renderer, layers, draw_cursor, origin, scale, bounds),
+                color,
+            );
+        }
         let visible: Vec<SceneWindow<'_>> = windows.visible_top_down().collect();
         self.borders.retain(|id, _| {
             visible
@@ -383,10 +463,6 @@ impl Scene {
                     }
                 }
         });
-        let mut layers: [Vec<SceneElement<R>>; Layer::COUNT] = array::from_fn(|_| Vec::new());
-        let scale = self.scale;
-        let out_scale = Scale::from(scale);
-        let origin = self.origin;
         let out_phys = to_physical_rect(Rectangle::from_size(bounds.into()), scale);
         // Push layer popups before layer surfaces within each slot so popups stay on top.
         // Popups on Background/Bottom render on Top, matching baseline qw/layer-view.c.
@@ -527,6 +603,24 @@ impl Scene {
                 }
             }
         }
+        (
+            Self::assemble_elements(renderer, layers, cursor, origin, scale, bounds),
+            BACKGROUND,
+        )
+    }
+
+    fn assemble_elements<R>(
+        renderer: &mut R,
+        layers: [Vec<SceneElement<R>>; Layer::COUNT],
+        cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
+        origin: (i32, i32),
+        scale: f64,
+        bounds: (i32, i32),
+    ) -> Vec<SceneElement<R>>
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
+    {
         let mut elements: Vec<SceneElement<R>> = Vec::new();
         if let Some((cursor, pointer_pos)) = cursor {
             for elem in cursor.render_elements(renderer, pointer_pos, origin, scale, bounds) {
@@ -677,6 +771,15 @@ fn send_surface_frames(surface: &WlSurface, shown: &RenderElementStates, millis:
         },
         |_, _, &()| true,
     );
+}
+
+/// Deliver pending frame callbacks to a presented lock surface tree.
+pub(crate) fn send_lock_frames(
+    surface: &WlSurface,
+    shown: &RenderElementStates,
+    elapsed: Duration,
+) {
+    send_surface_frames(surface, shown, elapsed.as_millis() as u32);
 }
 
 #[cfg(test)]

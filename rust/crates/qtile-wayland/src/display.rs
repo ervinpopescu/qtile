@@ -130,6 +130,7 @@ pub(crate) struct State {
     pub(crate) outputs: Outputs,
     pub(crate) loop_state: LoopState,
     pub(crate) dirty: bool,
+    pub(crate) headless: Option<Headless>,
     dead_clients: DeadClients,
     pub(crate) log: Option<Box<dyn Write>>,
 }
@@ -234,12 +235,61 @@ impl State {
             outputs,
             loop_state: LoopState::default(),
             dirty: true,
+            headless: None,
             dead_clients: Arc::default(),
             log,
         };
         state.core.set_capabilities(state.driver.capabilities());
         state.sync_outputs();
         Ok(state)
+    }
+
+    pub(crate) fn present_headless(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some(mut backend) = self.headless.take() else {
+            return Ok(false);
+        };
+        let res = backend.present(self);
+        self.headless = Some(backend);
+        res
+    }
+
+    fn schedule_headless(&mut self, handle: &LoopHandle<'_, Self>) -> Result<bool, calloop::Error> {
+        let Some(mut backend) = self.headless.take() else {
+            return Ok(false);
+        };
+        let res = backend.schedule(handle, self.dirty, |state| state.loop_state.tick = true);
+        if res.is_ok()
+            && !self.dirty
+            && let Some(delay) = self.seat.seat.get_pointer().and_then(|p| {
+                self.cursor
+                    .next_frame_delay(p.current_location(), &self.outputs)
+            })
+        {
+            let anim =
+                backend.schedule_after(handle, delay, |state| state.loop_state.anim_tick = true);
+            self.headless = Some(backend);
+            return anim;
+        }
+        self.headless = Some(backend);
+        res
+    }
+
+    fn on_headless_tick(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some(mut backend) = self.headless.take() else {
+            return Ok(false);
+        };
+        let res = backend.on_tick(self);
+        self.headless = Some(backend);
+        res
+    }
+
+    fn on_headless_anim_tick(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some(mut backend) = self.headless.take() else {
+            return Ok(false);
+        };
+        let res = backend.on_anim_tick(self);
+        self.headless = Some(backend);
+        res
     }
 
     pub(crate) fn display_name(&self) -> &str {
@@ -256,6 +306,7 @@ impl State {
         xdg::apply(self, &effects);
         self.sync_surface_outputs();
         self.sync_workspaces();
+        crate::proto::session_lock::on_outputs_changed(self);
         input::apply_effects(self, &effects);
         crate::proto::pointer_constraints::sync_active(self);
         crate::proto::layer_shell::on_outputs_changed(self);
@@ -886,6 +937,7 @@ impl CompositorHandler for State {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         drain_cached_buffers(surface, false);
+        crate::proto::session_lock::on_surface_destroyed(self, surface);
         if self.cursor.on_surface_destroyed(surface)
             || self.proto.on_surface_destroyed(surface)
             || self.windows.has_visible()
@@ -1337,25 +1389,16 @@ pub fn run(
     }
     #[cfg(not(feature = "xwayland"))]
     let _ = wayland;
-    let mut backend = Headless::new_for(&state.outputs)?;
+    state.headless = Some(Headless::new_for(&state.outputs)?);
     attach_display(&handle, listener, &display, &state)?;
     #[cfg(feature = "test-input")]
     attach_test_input(&handle)?;
     // Clear and sample the initial frame before readiness so it precedes any client map.
-    backend.present(&mut state)?;
+    state.present_headless()?;
     writeln!(ready, "{name}")?;
     ready.flush()?;
     while !state.loop_state.stop {
-        backend.schedule(&handle, state.dirty, |state| state.loop_state.tick = true)?;
-        if !state.dirty
-            && let Some(delay) = state.seat.seat.get_pointer().and_then(|p| {
-                state
-                    .cursor
-                    .next_frame_delay(p.current_location(), &state.outputs)
-            })
-        {
-            backend.schedule_after(&handle, delay, |state| state.loop_state.anim_tick = true)?;
-        }
+        state.schedule_headless(&handle)?;
         events.dispatch(None, &mut state)?;
         step(&mut display, &mut state)?;
         if !state.loop_state.stop
@@ -1385,10 +1428,10 @@ pub fn run(
         let anim_tick = mem::take(&mut state.loop_state.anim_tick);
         if !state.loop_state.stop && (tick || anim_tick) {
             if anim_tick {
-                backend.on_anim_tick(&mut state)?;
+                state.on_headless_anim_tick()?;
             }
             if tick {
-                backend.on_tick(&mut state)?;
+                state.on_headless_tick()?;
             }
             // Flush frame callbacks and reap any client killed by a bad SHM map during render.
             step(&mut display, &mut state)?;
@@ -1396,6 +1439,9 @@ pub fn run(
         } else if ipc_handled {
             // Flush configures and focus events without waiting for the next frame tick.
             display.flush_clients()?;
+        }
+        if !state.loop_state.stop && !state.events.is_empty() {
+            ipc.publish(state.events.drain(..))?;
         }
     }
     #[cfg(feature = "xwayland")]

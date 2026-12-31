@@ -32,6 +32,8 @@ pub enum EventKind {
     ClientKilled,
     LayoutChange,
     SystemBell,
+    Locked,
+    Unlocked,
 }
 
 impl EventKind {
@@ -49,6 +51,8 @@ impl EventKind {
             Self::ClientKilled => "client_killed",
             Self::LayoutChange => "layout_change",
             Self::SystemBell => "system_bell",
+            Self::Locked => "locked",
+            Self::Unlocked => "unlocked",
         }
     }
 }
@@ -64,6 +68,8 @@ pub fn parse_event_kind(name: &str) -> Result<EventKind, String> {
         "client_killed" => Ok(EventKind::ClientKilled),
         "layout_change" => Ok(EventKind::LayoutChange),
         "system_bell" => Ok(EventKind::SystemBell),
+        "locked" => Ok(EventKind::Locked),
+        "unlocked" => Ok(EventKind::Unlocked),
         _ => Err(format!("unknown event: {name}")),
     }
 }

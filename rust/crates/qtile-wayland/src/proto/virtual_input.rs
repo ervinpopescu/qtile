@@ -54,9 +54,9 @@ pub(crate) fn allow_all_clients(_client: &Client) -> bool {
     true
 }
 
-// Drop virtual injection while locked until session-lock routes input to lock surfaces.
+// Allow virtual injection while unlocked, or while locked with active lock surfaces.
 fn allow_virtual_input(state: &State) -> bool {
-    !state.core.is_locked()
+    !state.core.is_locked() || state.proto.session_lock.has_surfaces()
 }
 
 pub(crate) struct VirtualPointerGlobalData {
@@ -479,19 +479,27 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Self>> for State {
                 group,
             } => {
                 let allowed = allow_virtual_input(state);
-                let Some(entry) = vk_entry_with_keymap(
+                if vk_entry_with_keymap(
                     &mut state.proto.virtual_input.keyboards,
                     vk,
                     "modifiers sent before keymap",
-                ) else {
+                )
+                .is_none()
+                {
+                    return;
+                }
+                if !allowed
+                    || (state.core.is_locked()
+                        && !crate::proto::session_lock::guard_keyboard_focus(state))
+                {
+                    return;
+                }
+                let Some(entry) = state.proto.virtual_input.keyboards.get_mut(&vk.id()) else {
                     return;
                 };
                 let Some(xkb_state) = entry.xkb_state.as_mut() else {
                     return;
                 };
-                if !allowed {
-                    return;
-                }
                 xkb_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 let mut mods = ModifiersState::default();
                 mods.update_with(xkb_state);

@@ -6,7 +6,7 @@ use crate::{
 };
 use qtile_core::{
     Core,
-    command::Map,
+    command::{Map, ObjectKind, Target},
     keys::{KeyAction, KeyDecision, KeyMatcher, Modifiers},
     layout::Layout,
 };
@@ -51,6 +51,8 @@ pub(crate) struct SeatGlobals {
     pub(crate) exclusive_layer: bool,
     pub(crate) last_time: u32,
     touch_devices: BTreeSet<String>,
+    #[cfg(test)]
+    pub(crate) last_ok_command: Option<String>,
 }
 
 impl SeatGlobals {
@@ -81,6 +83,8 @@ impl SeatGlobals {
             exclusive_layer: false,
             last_time: 0,
             touch_devices: BTreeSet::new(),
+            #[cfg(test)]
+            last_ok_command: None,
         })
     }
 
@@ -196,6 +200,25 @@ pub(crate) fn handle_event(state: &mut State, event: SeatEvent) {
     }
 }
 
+fn object_kind(target: &Target) -> ObjectKind {
+    match target {
+        Target::Core => ObjectKind::Core,
+        Target::Root => ObjectKind::Root,
+        Target::Group(_) => ObjectKind::Group,
+        Target::Layout { .. } => ObjectKind::Layout,
+        Target::Window(_) => ObjectKind::Window,
+        Target::Screen(_) => ObjectKind::Screen,
+    }
+}
+
+fn is_allowed_when_locked(action: &KeyAction) -> bool {
+    matches!(
+        action,
+        KeyAction::Command { target, name, .. }
+            if qtile_core::command::is_allowed_when_locked(object_kind(target), name)
+    )
+}
+
 /// Route one XKB-offset key event through Smithay, consuming bound press/release pairs.
 pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyState, time: u32) {
     let raw = keycode.raw();
@@ -204,6 +227,8 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
         return;
     }
     clear_dead_focus(state);
+    let locked = state.core.is_locked();
+    let has_lock_focus = !locked || crate::proto::session_lock::guard_keyboard_focus(state);
     let Some(keyboard) = state.seat.seat.get_keyboard() else {
         return;
     };
@@ -233,7 +258,7 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
         time,
         |state, mods, handle| match key_state {
             KeyState::Released => {
-                if state.seat.keys.on_release(raw) {
+                if state.seat.keys.on_release(raw) || (locked && !has_lock_focus) {
                     FilterResult::Intercept((Modifiers::EMPTY, Vec::new()))
                 } else {
                     FilterResult::Forward
@@ -244,9 +269,10 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
                 let syms = handle.raw_syms();
                 saw_non_mod_press =
                     syms.is_empty() || syms.iter().any(|s| !keyboard::is_modifier_keysym(s.raw()));
-                if state.seat.exclusive_layer
-                    || crate::proto::layer_shell::has_exclusive_keyboard(state)
-                    || shortcuts_inhibit::is_inhibited(state)
+                if !locked
+                    && (state.seat.exclusive_layer
+                        || crate::proto::layer_shell::has_exclusive_keyboard(state)
+                        || shortcuts_inhibit::is_inhibited(state))
                 {
                     return FilterResult::Forward;
                 }
@@ -258,18 +284,30 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
                 for sym in syms {
                     let name = xkb::keysym_get_name(sym);
                     if let KeyDecision::Consume(actions) =
-                        state
-                            .seat
-                            .keys
-                            .on_press_if(raw, mods, &name, false, |a| a.matches_layout(layout))
+                        state.seat.keys.on_press_if(raw, mods, &name, false, |a| {
+                            a.matches_layout(layout) && (!locked || is_allowed_when_locked(a))
+                        })
                     {
+                        if locked
+                            && !actions
+                                .iter()
+                                .filter(|a| a.matches_layout(layout))
+                                .all(|a| is_allowed_when_locked(a))
+                        {
+                            state.seat.keys.on_release(raw);
+                            continue;
+                        }
                         return FilterResult::Intercept((
                             mods,
                             actions.into_iter().cloned().collect(),
                         ));
                     }
                 }
-                FilterResult::Forward
+                if locked && !has_lock_focus {
+                    FilterResult::Intercept((Modifiers::EMPTY, Vec::new()))
+                } else {
+                    FilterResult::Forward
+                }
             }
         },
     );
@@ -346,8 +384,12 @@ pub(crate) fn focus_lost(state: &mut State) {
 
 pub(crate) fn run_actions(state: &mut State, actions: Vec<KeyAction>) {
     let kwargs = Map::new();
+    let locked = state.core.is_locked();
     for action in actions {
         if !action.matches_layout(active_layout(&state.core)) {
+            continue;
+        }
+        if locked && !is_allowed_when_locked(&action) {
             continue;
         }
         match action {
@@ -355,6 +397,10 @@ pub(crate) fn run_actions(state: &mut State, actions: Vec<KeyAction>) {
                 target, name, args, ..
             } => match state.dispatch_command(&target, &name, &args, &kwargs, false) {
                 Ok((_, reload)) => {
+                    #[cfg(test)]
+                    {
+                        state.seat.last_ok_command = Some(name.clone());
+                    }
                     if reload && let Err(err) = state.request_reload() {
                         state.log_reload_error(&err);
                     }

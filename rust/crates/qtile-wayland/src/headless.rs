@@ -2,6 +2,7 @@
 use crate::{
     display::State,
     outputs::Outputs,
+    proto,
     render::{self, Scene},
 };
 use calloop::{
@@ -188,11 +189,6 @@ impl Headless {
         self.sync_targets(&state.outputs)?;
         let elapsed = self.start.elapsed();
         let mut any_damaged = false;
-        let drag_icon = state
-            .proto
-            .selection
-            .drag_icon(state.core.is_locked())
-            .zip(state.seat.seat.get_pointer().map(|p| p.current_location()));
         for (idx, out) in self.targets.iter_mut().enumerate() {
             if !state.outputs.is_powered(out.id) {
                 continue;
@@ -206,6 +202,21 @@ impl Headless {
             #[cfg(not(feature = "xwayland"))]
             let x11 = Vec::new();
             let cursor = pointer_pos.map(|pos| (&mut state.cursor, pos));
+            let drag_icon = state
+                .proto
+                .selection
+                .drag_icon(state.core.is_locked())
+                .zip(pointer_pos);
+            let lock = proto::session_lock::lock_view(
+                state.core.lock_state(),
+                &state.proto.session_lock,
+                out.id,
+            );
+            let is_locked = lock.is_some();
+            let lock_surface = match lock {
+                Some(render::LockView::Locked(s)) => s.cloned(),
+                _ => None,
+            };
             let (damaged, shown) = match out.scene.render_with_x11(
                 &mut self.renderer,
                 &mut target,
@@ -214,6 +225,7 @@ impl Headless {
                 &x11,
                 cursor,
                 drag_icon,
+                lock,
                 fits_pixman,
             ) {
                 Ok(res) => res,
@@ -250,10 +262,20 @@ impl Headless {
                 }
             }
             drop(target);
-            render::send_frames(&state.windows, state.cursor.live_surface(), &shown, elapsed);
-            render::send_layer_frames(out.scene.layers(), &shown, elapsed);
-            #[cfg(feature = "xwayland")]
-            render::send_x11_frames(&x11, &shown, elapsed);
+            if is_locked {
+                proto::session_lock::mark_presented(state, out.id);
+                if let Some(surface) = lock_surface {
+                    render::send_lock_frames(&surface, &shown, elapsed);
+                }
+                if let Some(root) = state.cursor.live_surface() {
+                    render::send_lock_frames(root, &shown, elapsed);
+                }
+            } else {
+                render::send_frames(&state.windows, state.cursor.live_surface(), &shown, elapsed);
+                render::send_layer_frames(out.scene.layers(), &shown, elapsed);
+                #[cfg(feature = "xwayland")]
+                render::send_x11_frames(&x11, &shown, elapsed);
+            }
         }
         Ok(any_damaged)
     }

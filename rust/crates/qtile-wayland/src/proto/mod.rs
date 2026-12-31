@@ -14,6 +14,7 @@ pub(crate) mod pointer_constraints;
 mod pointer_gestures;
 pub(crate) mod popup;
 pub(crate) mod selection;
+pub(crate) mod session_lock;
 pub(crate) mod shortcuts_inhibit;
 mod virtual_input;
 pub(crate) mod workspace;
@@ -45,6 +46,7 @@ pub(crate) struct Protocols {
     pub(crate) shortcuts_inhibit: KeyboardShortcutsInhibitState,
     #[allow(dead_code)] // Keeps the registered wp_cursor_shape_manager_v1 v2 global handle.
     pub(crate) cursor_shape: CursorShapeManagerState,
+    pub(crate) session_lock: session_lock::SessionLock,
     pub(crate) virtual_input: virtual_input::VirtualInputState,
     pub(crate) popups: popup::PopupState,
     pub(crate) decoration: decoration::DecorationState,
@@ -71,6 +73,7 @@ impl Protocols {
             active_constraint: None,
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<State>(display),
             cursor_shape: CursorShapeManagerState::new::<State>(display),
+            session_lock: session_lock::SessionLock::new(display),
             virtual_input: virtual_input::VirtualInputState::new(
                 display,
                 virtual_input::allow_all_clients,
@@ -93,7 +96,8 @@ impl Protocols {
 
     /// Hook called from `CompositorHandler::commit` after buffer and shell commit handling.
     pub(crate) fn on_commit(&mut self, surface: &WlSurface) -> bool {
-        self.selection.on_commit(surface)
+        let selection_dirty = self.selection.on_commit(surface);
+        selection_dirty || self.session_lock.is_lock_surface(surface)
     }
 
     /// Hook called from `CompositorHandler::destroyed`.

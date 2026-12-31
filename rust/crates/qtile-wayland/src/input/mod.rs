@@ -249,7 +249,7 @@ pub(crate) fn hit_test(
     location: Point<f64, Logical>,
 ) -> (Option<Hit>, Option<WindowId>) {
     if state.core.is_locked() {
-        return (None, None);
+        return (crate::proto::session_lock::hit_test(state, location), None);
     }
     let outputs = output_rects(state);
     if !outputs.is_empty() && !outputs.iter().any(|&r| contains_point(r, location)) {
@@ -385,6 +385,9 @@ pub(crate) fn on_pointer_press(state: &mut State, location: Point<f64, Logical>)
 
 /// Focus a window in `Core` without warping, optionally raising it on click.
 pub(crate) fn focus_window(state: &mut State, id: WindowId, raise: bool) {
+    if state.core.is_locked() {
+        return;
+    }
     if raise {
         xdg::apply(state, &[Effect::Raise(id)]);
     }
@@ -436,11 +439,15 @@ pub(crate) fn apply_effects(state: &mut State, effects: &[Effect]) {
 /// Generic `InputBackend` dispatcher shared by winit and future libinput backends.
 pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent<B>) {
     use smithay::backend::input::Event as _;
+    let drop_non_release = state.core.is_locked() && !state.proto.session_lock.has_surfaces();
     match event {
         InputEvent::DeviceAdded { device } => {
             keyboard::record_device(state, &device);
             if device.has_capability(DeviceCapability::Touch) {
                 state.seat.add_touch_device(device.id());
+            }
+            if device.has_capability(DeviceCapability::Keyboard) && state.core.is_locked() {
+                crate::proto::session_lock::guard_keyboard_focus(state);
             }
         }
         InputEvent::DeviceRemoved { device } => {
@@ -456,19 +463,21 @@ pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent
             on_activity(state);
             seat::handle_key(state, event.key_code(), event.state(), event.time_msec());
         }
-        InputEvent::PointerMotion { event } => {
+        InputEvent::PointerMotion { event } if !drop_non_release => {
             on_activity(state);
             if !gesture::drag_motion(state, event.delta(), event.time_msec()) {
                 pointer::motion::<B>(state, event);
             }
         }
-        InputEvent::PointerMotionAbsolute { event } => {
+        InputEvent::PointerMotionAbsolute { event } if !drop_non_release => {
             on_activity(state);
             if !gesture::drag_motion_abs::<B>(state, &event) {
                 pointer::motion_absolute::<B>(state, event);
             }
         }
-        InputEvent::PointerButton { event } => {
+        InputEvent::PointerButton { event }
+            if !drop_non_release || event.state() == ButtonState::Released =>
+        {
             on_activity(state);
             let consumed = match event.state() {
                 ButtonState::Pressed => {
@@ -482,34 +491,34 @@ pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent
                 pointer::button::<B>(state, event);
             }
         }
-        InputEvent::PointerAxis { event } => {
+        InputEvent::PointerAxis { event } if !drop_non_release => {
             on_activity(state);
             pointer::axis::<B>(state, event);
         }
-        InputEvent::GestureSwipeBegin { event } => {
+        InputEvent::GestureSwipeBegin { event } if !drop_non_release => {
             on_activity(state);
             gesture::swipe_begin::<B>(state, event);
         }
-        InputEvent::GestureSwipeUpdate { event } => {
+        InputEvent::GestureSwipeUpdate { event } if !drop_non_release => {
             on_activity(state);
             gesture::swipe_update::<B>(state, event);
         }
         InputEvent::GestureSwipeEnd { event } => gesture::swipe_end::<B>(state, event),
-        InputEvent::GesturePinchBegin { event } => {
+        InputEvent::GesturePinchBegin { event } if !drop_non_release => {
             on_activity(state);
             gesture::pinch_begin::<B>(state, event);
         }
-        InputEvent::GesturePinchUpdate { event } => {
+        InputEvent::GesturePinchUpdate { event } if !drop_non_release => {
             on_activity(state);
             gesture::pinch_update::<B>(state, event);
         }
         InputEvent::GesturePinchEnd { event } => gesture::pinch_end::<B>(state, event),
-        InputEvent::GestureHoldBegin { event } => {
+        InputEvent::GestureHoldBegin { event } if !drop_non_release => {
             on_activity(state);
             gesture::hold_begin::<B>(state, event);
         }
         InputEvent::GestureHoldEnd { event } => gesture::hold_end::<B>(state, event),
-        InputEvent::TouchDown { event } => {
+        InputEvent::TouchDown { event } if !drop_non_release => {
             on_activity(state);
             touch::down::<B>(state, event);
         }
@@ -517,7 +526,7 @@ pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent
             on_activity(state);
             touch::up::<B>(state, event);
         }
-        InputEvent::TouchMotion { event } => {
+        InputEvent::TouchMotion { event } if !drop_non_release => {
             on_activity(state);
             touch::motion::<B>(state, event);
         }

@@ -7,13 +7,14 @@ use crate::{
         session::DrmSession,
     },
     outputs::{OutputSpec, Outputs},
+    proto::session_lock::{self, SessionLock},
     render::{self, Scene, SceneElement},
     windows::Windows,
 };
 use calloop::{LoopHandle, RegistrationToken};
 use libc::dev_t;
 use qtile_config::ScreenConfig;
-use qtile_core::{BackendError, OutputId, OutputInfo, OutputSize};
+use qtile_core::{BackendError, LockState, OutputId, OutputInfo, OutputSize};
 use rustix::fs::OFlags;
 use smithay::{
     backend::{
@@ -40,7 +41,7 @@ use smithay::{
     output::{Output, Scale},
     reexports::{
         drm::control::{Device as ControlDevice, Mode, ModeTypeFlags, connector as drm_conn, crtc},
-        wayland_server::DisplayHandle,
+        wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
     },
     utils::{DeviceFd, Transform},
 };
@@ -81,6 +82,7 @@ struct LiveOutput {
     pending_flip: bool,
     needs_render: bool,
     last_states: Option<RenderElementStates>,
+    last_locked: Option<Option<WlSurface>>,
 }
 
 struct GpuDevice {
@@ -97,6 +99,8 @@ struct DrmDevices {
     gpus: BTreeMap<dev_t, GpuDevice>,
 }
 
+const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Combined `libseat` session, output control state, and optional live DRM/GBM/GLES devices.
 pub(crate) struct DrmDriver {
     pub(crate) session: DrmSession,
@@ -105,6 +109,7 @@ pub(crate) struct DrmDriver {
     screen_configs: Vec<ScreenConfig>,
     debounce: HotplugDebounce,
     needs_rescan: bool,
+    lock_retry_at: Option<Instant>,
     start: Instant,
 }
 
@@ -127,6 +132,7 @@ impl DrmDriver {
             screen_configs: Vec::new(),
             debounce: HotplugDebounce::default(),
             needs_rescan: false,
+            lock_retry_at: None,
             start: Instant::now(),
         }
     }
@@ -243,10 +249,16 @@ impl DrmDriver {
     }
 
     pub(crate) fn hotplug_timeout(&self) -> Option<std::time::Duration> {
-        self.session
-            .is_active()
-            .then(|| self.debounce.next_timeout(Instant::now()))
-            .flatten()
+        if !self.session.is_active() {
+            return None;
+        }
+        let now = Instant::now();
+        let debounce = self.debounce.next_timeout(now);
+        let lock_retry = self.lock_retry_at.map(|t| t.saturating_duration_since(now));
+        match (debounce, lock_retry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn drain_hotplug_if_active(&mut self, now: Instant) -> Option<connector::HotplugBatch> {
@@ -716,6 +728,7 @@ impl DrmDriver {
                     pending_flip: false,
                     needs_render: true,
                     last_states: None,
+                    last_locked: None,
                 },
             );
             changed = true;
@@ -723,55 +736,86 @@ impl DrmDriver {
         (changed, removed)
     }
 
-    pub(crate) fn on_vblank(&mut self, dev_id: dev_t, crtc: crtc::Handle, windows: &Windows) {
-        let Some(live) = self.live.as_mut() else {
-            return;
-        };
-        let Some(gpu) = live.gpus.get_mut(&dev_id) else {
-            return;
-        };
-        let Some(&out_id) = gpu.crtc_to_output.get(&crtc) else {
-            return;
-        };
-        let Some(out) = gpu.outputs.get_mut(&out_id) else {
-            return;
-        };
+    pub(crate) fn on_vblank(
+        &mut self,
+        dev_id: dev_t,
+        crtc: crtc::Handle,
+        windows: &Windows,
+        currently_locked: bool,
+    ) -> Option<OutputId> {
+        let live = self.live.as_mut()?;
+        let gpu = live.gpus.get_mut(&dev_id)?;
+        let &out_id = gpu.crtc_to_output.get(&crtc)?;
+        let out = gpu.outputs.get_mut(&out_id)?;
         match out.drm_output.frame_submitted() {
             Ok(_) => {
                 out.pending_flip = false;
+                let locked = out.last_locked.take();
                 if let Some(shown) = out.last_states.take() {
-                    render::send_frames(windows, None, &shown, self.start.elapsed());
+                    if let Some(lock_surface) = locked {
+                        if let Some(surf) = lock_surface {
+                            render::send_lock_frames(&surf, &shown, self.start.elapsed());
+                        }
+                        return Some(out_id);
+                    }
+                    if !currently_locked {
+                        render::send_frames(windows, None, &shown, self.start.elapsed());
+                    }
                 }
+                None
             }
             Err(FrameError::DrmError(DrmError::DeviceInactive)) => {
                 out.pending_flip = false;
+                out.last_locked = None;
                 out.needs_render = true;
+                None
             }
             Err(err) => {
                 eprintln!("qtile: DRM vblank error on {crtc:?}: {err}");
                 out.pending_flip = false;
+                out.last_locked = None;
                 out.drm_output.reset_buffers();
                 out.needs_render = true;
+                if currently_locked {
+                    self.lock_retry_at = Some(Instant::now() + LOCK_RETRY_DELAY);
+                }
+                None
             }
         }
     }
 
-    pub(crate) fn render_dirty(&mut self, outputs: &Outputs, windows: &Windows, dirty: &mut bool) {
+    pub(crate) fn render_dirty(
+        &mut self,
+        outputs: &Outputs,
+        windows: &Windows,
+        lock_state: LockState,
+        session_lock: &SessionLock,
+        dirty: &mut bool,
+    ) -> Vec<OutputId> {
+        let mut presented = Vec::new();
         if !self.session.is_active() {
-            return;
+            return presented;
         }
         let Some(live) = self.live.as_mut() else {
-            return;
+            self.lock_retry_at = None;
+            return presented;
         };
         let global_dirty = std::mem::take(dirty);
         let elapsed = self.start.elapsed();
+        let mut retry_lock = false;
         for gpu in live.gpus.values_mut() {
             for (&out_id, out) in &mut gpu.outputs {
                 if global_dirty {
                     out.needs_render = true;
                 }
                 let powered = self.controls.get(&out_id).is_some_and(|c| c.powered);
-                if !powered || out.pending_flip || !out.needs_render {
+                if !powered {
+                    if lock_state == LockState::Locked {
+                        presented.push(out_id);
+                    }
+                    continue;
+                }
+                if out.pending_flip || !out.needs_render {
                     continue;
                 }
                 let Some(entry) = outputs.entries().iter().find(|e| e.id == out_id) else {
@@ -792,16 +836,26 @@ impl DrmDriver {
                     Ok(r) => r,
                     Err(err) => {
                         eprintln!("qtile: DRM renderer error: {err}");
+                        if lock_state != LockState::Unlocked {
+                            out.needs_render = true;
+                            retry_lock = true;
+                        }
                         continue;
                     }
                 };
-                let elements = out
-                    .scene
-                    .build_elements(&mut renderer, windows, |_, _| true);
+                let lock = session_lock::lock_view(lock_state, session_lock, out_id);
+                let is_locked = lock.is_some();
+                let lock_surface = match lock {
+                    Some(render::LockView::Locked(s)) => s.cloned(),
+                    _ => None,
+                };
+                let (elements, clear_color) =
+                    out.scene
+                        .build_elements(&mut renderer, windows, lock, |_, _| true);
                 let result = out.drm_output.render_frame(
                     &mut renderer,
                     &elements,
-                    render::BACKGROUND,
+                    clear_color,
                     FrameFlags::DEFAULT,
                 );
                 let (is_empty, states) = match result {
@@ -818,6 +872,9 @@ impl DrmDriver {
                     }
                     Err(RenderFrameError::PrepareFrame(FrameError::EmptyFrame)) => {
                         out.needs_render = false;
+                        if is_locked {
+                            presented.push(out_id);
+                        }
                         continue;
                     }
                     Err(RenderFrameError::PrepareFrame(FrameError::DrmError(
@@ -825,14 +882,24 @@ impl DrmDriver {
                     ))) => continue,
                     Err(err) => {
                         eprintln!("qtile: DRM render error on {:?}: {err}", out.crtc);
-                        out.needs_render = false;
+                        out.needs_render = is_locked;
+                        if is_locked {
+                            retry_lock = true;
+                        }
                         out.drm_output.reset_buffers();
                         continue;
                     }
                 };
                 if is_empty {
                     out.needs_render = false;
-                    render::send_frames(windows, None, &states, elapsed);
+                    if is_locked {
+                        presented.push(out_id);
+                        if let Some(surf) = lock_surface {
+                            render::send_lock_frames(&surf, &states, elapsed);
+                        }
+                    } else {
+                        render::send_frames(windows, None, &states, elapsed);
+                    }
                     continue;
                 }
                 match out.drm_output.queue_frame(()) {
@@ -840,10 +907,18 @@ impl DrmDriver {
                         out.pending_flip = true;
                         out.needs_render = false;
                         out.last_states = Some(states);
+                        out.last_locked = is_locked.then_some(lock_surface);
                     }
                     Err(FrameError::EmptyFrame) => {
                         out.needs_render = false;
-                        render::send_frames(windows, None, &states, elapsed);
+                        if is_locked {
+                            presented.push(out_id);
+                            if let Some(surf) = lock_surface {
+                                render::send_lock_frames(&surf, &states, elapsed);
+                            }
+                        } else {
+                            render::send_frames(windows, None, &states, elapsed);
+                        }
                     }
                     Err(FrameError::DrmError(DrmError::DeviceInactive)) => {
                         out.pending_flip = false;
@@ -851,20 +926,31 @@ impl DrmDriver {
                     Err(err) => {
                         eprintln!("qtile: DRM queue error on {:?}: {err}", out.crtc);
                         out.pending_flip = false;
-                        out.needs_render = false;
+                        out.needs_render = is_locked;
+                        if is_locked {
+                            retry_lock = true;
+                        }
                         out.drm_output.reset_buffers();
                     }
                 }
             }
         }
+        self.lock_retry_at = retry_lock.then(|| Instant::now() + LOCK_RETRY_DELAY);
+        presented
     }
 }
 
 fn handle_drm_event(state: &mut State, dev_id: dev_t, event: DrmEvent) {
     match event {
         DrmEvent::VBlank(crtc) => {
-            if let crate::driver::Driver::Drm(drm) = &mut state.driver {
-                drm.on_vblank(dev_id, crtc, &state.windows);
+            let currently_locked = state.core.is_locked();
+            let locked_out = if let crate::driver::Driver::Drm(drm) = &mut state.driver {
+                drm.on_vblank(dev_id, crtc, &state.windows, currently_locked)
+            } else {
+                None
+            };
+            if let Some(out_id) = locked_out {
+                session_lock::mark_presented(state, out_id);
             }
         }
         DrmEvent::Error(DrmError::DeviceInactive) => {}
@@ -931,8 +1017,19 @@ pub(crate) fn post_dispatch(state: &mut State, handle: &LoopHandle<'static, Stat
     if sync {
         state.sync_outputs();
     }
-    if let crate::driver::Driver::Drm(drm) = &mut state.driver {
-        drm.render_dirty(&state.outputs, &state.windows, &mut state.dirty);
+    let presented = if let crate::driver::Driver::Drm(drm) = &mut state.driver {
+        drm.render_dirty(
+            &state.outputs,
+            &state.windows,
+            state.core.lock_state(),
+            &state.proto.session_lock,
+            &mut state.dirty,
+        )
+    } else {
+        Vec::new()
+    };
+    for out_id in presented {
+        session_lock::mark_presented(state, out_id);
     }
 }
 
@@ -1053,5 +1150,14 @@ mod tests {
         assert_eq!(batch.added, vec![(42, path)]);
         assert!(batch.removed.is_empty() && batch.changed.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn schedules_bounded_lock_retry_timeout_only_while_active() {
+        let mut drm = DrmDriver::new(DrmSession::stub_for_test(false));
+        drm.lock_retry_at = Some(Instant::now() + LOCK_RETRY_DELAY);
+        assert_eq!(drm.hotplug_timeout(), None);
+        drm.set_session_active(true);
+        assert!(drm.hotplug_timeout().is_some_and(|d| d <= LOCK_RETRY_DELAY));
     }
 }
