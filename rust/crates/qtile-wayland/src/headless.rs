@@ -194,6 +194,8 @@ impl Headless {
             }
             let age = usize::from(out.has_frame);
             let mut target = self.renderer.bind(&mut out.buffer)?;
+            let layers = crate::proto::layer_shell::render_items(state, out.id);
+            out.scene.set_layers(layers);
             #[cfg(feature = "xwayland")]
             let x11 = state.xwayland.windows.scene_windows();
             #[cfg(not(feature = "xwayland"))]
@@ -243,6 +245,7 @@ impl Headless {
             }
             drop(target);
             render::send_frames(&state.windows, state.cursor.live_surface(), &shown, elapsed);
+            render::send_layer_frames(out.scene.layers(), &shown, elapsed);
             #[cfg(feature = "xwayland")]
             render::send_x11_frames(&x11, &shown, elapsed);
         }

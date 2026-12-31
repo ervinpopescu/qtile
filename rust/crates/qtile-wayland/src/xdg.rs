@@ -154,6 +154,11 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
     if focus_changed {
         crate::proto::foreign_toplevel::sync_focus(state);
     }
+    let mut target = target;
+    let keep_exclusive = crate::proto::layer_shell::exclusive_focus_surface(state);
+    if let Some(layer_wl) = keep_exclusive {
+        target = Some(FocusTarget::Wayland(layer_wl));
+    }
     crate::proto::popup::dismiss_for_focus_change(state, target.as_ref().map(|t| t.surface()));
     let clear = target.is_none();
     if let Some(keyboard) = state.seat.seat.get_keyboard() {

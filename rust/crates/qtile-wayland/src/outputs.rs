@@ -1,11 +1,13 @@
 //! Smithay `Output` (v4) management, logical geometry, and surface enter/leave tracking.
 
 use crate::display::State;
-use qtile_core::{OutputId, OutputInfo, OutputSize, Rect, Struts, layout::Placement};
+use qtile_core::{OutputId, OutputInfo, OutputSize, Rect, ScreenId, Struts, layout::Placement};
 use smithay::{
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::wayland_server::{
-        DisplayHandle, backend::GlobalId, protocol::wl_surface::WlSurface,
+        DisplayHandle,
+        backend::GlobalId,
+        protocol::{wl_output::WlOutput, wl_surface::WlSurface},
     },
     utils::{Size, Transform},
     wayland::compositor::{self, TraversalAction},
@@ -208,6 +210,31 @@ impl Outputs {
             entry.powered = on;
             entry.disabled_by_opm = !on && by_opm;
         }
+    }
+
+    pub(crate) fn screen_id_for(&self, id: OutputId) -> Option<ScreenId> {
+        let idx = self
+            .entries
+            .iter()
+            .filter(|e| e.logical_rect().is_some())
+            .position(|e| e.id == id)?;
+        Some(ScreenId(u32::try_from(idx).ok()?))
+    }
+
+    pub(crate) fn output_for_screen(&self, screen: ScreenId) -> Option<(OutputId, Output)> {
+        self.entries
+            .iter()
+            .filter(|e| e.logical_rect().is_some())
+            .nth(screen.0 as usize)
+            .map(|e| (e.id, e.output.clone()))
+    }
+
+    pub(crate) fn output_by_resource(&self, wl: &WlOutput) -> Option<(OutputId, Output)> {
+        let target = Output::from_resource(wl)?;
+        self.entries
+            .iter()
+            .find(|e| e.output == target)
+            .map(|e| (e.id, e.output.clone()))
     }
 
     /// Replace the active mode of `id`, dropping the prior mode so late binders stay concise.
