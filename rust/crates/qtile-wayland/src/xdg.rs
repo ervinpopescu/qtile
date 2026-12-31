@@ -62,6 +62,7 @@ pub(crate) fn commit(state: &mut State, surface: &WlSurface) {
             }
         }
         Commit::Unmap(id) => {
+            crate::proto::popup::dismiss_for_parent(state, surface);
             reparent_children(state, surface);
             reset_role(surface);
             retire(state, id);
@@ -72,8 +73,10 @@ pub(crate) fn commit(state: &mut State, surface: &WlSurface) {
 pub(crate) fn reap_dead(state: &mut State) {
     let (dead, retired) = state.windows.drain_dead();
     for surface in &dead {
+        crate::proto::popup::dismiss_for_parent(state, surface);
         reparent_children(state, surface);
     }
+    crate::proto::popup::cleanup(state);
     for id in retired {
         retire(state, id);
     }
@@ -117,6 +120,20 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
             state.emit(EventKind::ClientFocus, target.map(|id| id.0), None, None);
         }
     }
+    let hiding: Vec<WlSurface> = effects
+        .iter()
+        .filter_map(|e| match *e {
+            Effect::Hide(id) => state
+                .windows
+                .visible_top_down()
+                .find(|w| w.id == id)
+                .map(|w| w.surface.clone()),
+            _ => None,
+        })
+        .collect();
+    for surface in &hiding {
+        crate::proto::popup::dismiss_for_parent(state, surface);
+    }
     let wl_target = state.windows.apply(effects);
     #[cfg(feature = "xwayland")]
     let x11_target = crate::xwayland::wm::apply(state, effects);
@@ -137,6 +154,7 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
     if focus_changed {
         crate::proto::foreign_toplevel::sync_focus(state);
     }
+    crate::proto::popup::dismiss_for_focus_change(state, target.as_ref().map(|t| t.surface()));
     let clear = target.is_none();
     if let Some(keyboard) = state.seat.seat.get_keyboard() {
         keyboard.set_focus(state, target, SERIAL_COUNTER.next_serial());
@@ -248,14 +266,21 @@ impl XdgShellHandler for State {
         self.windows.insert(surface, xdg, String::new());
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        // shortcut: dismiss all popups and clamp positioners, add popup placement and grabs in phase 2.
-        surface.send_popup_done();
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        crate::proto::popup::new_popup(self, surface, positioner);
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
+        crate::proto::popup::grab(self, surface, seat, serial);
+    }
 
-    fn reposition_request(&mut self, _surface: PopupSurface, _pos: PositionerState, _token: u32) {}
+    fn reposition_request(&mut self, surface: PopupSurface, pos: PositionerState, token: u32) {
+        crate::proto::popup::reposition(self, surface, pos, token);
+    }
+
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        crate::proto::popup::cleanup(self);
+    }
 
     // Override Smithay defaults so client requests stay bounded and wait for initial commit.
     fn maximize_request(&mut self, surface: ToplevelSurface) {
@@ -315,6 +340,7 @@ impl XdgShellHandler for State {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        crate::proto::popup::dismiss_for_parent(self, surface.wl_surface());
         reparent_children(self, surface.wl_surface());
         if let Some(id) = self.windows.remove(&surface) {
             retire(self, id);
@@ -324,7 +350,7 @@ impl XdgShellHandler for State {
 
 // Wrap XdgWmBase, XdgPositioner and XdgSurface (like shm.rs) to guard Smithay 0.7.1 gaps:
 // duplicate xdg_surface, unchecked i32 math in get_geometry(), hidden XdgSurface handle, and
-// missing or mismatched protocol errors (see new_popup shortcut for positioner clamping).
+// missing or mismatched protocol errors.
 impl Dispatch<XdgWmBase, XdgWmBaseUserData> for State {
     fn request(
         state: &mut Self,

@@ -11,7 +11,7 @@ use smithay::{
         Device, DeviceCapability, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
     },
     desktop::{
-        WindowSurfaceType,
+        PopupManager, WindowSurfaceType,
         utils::{bbox_from_surface_tree, under_from_surface_tree},
     },
     input::{
@@ -46,6 +46,22 @@ impl FocusTarget {
 impl smithay::wayland::seat::WaylandFocus for FocusTarget {
     fn wl_surface(&self) -> Option<std::borrow::Cow<'_, WlSurface>> {
         Some(std::borrow::Cow::Borrowed(self.surface()))
+    }
+}
+
+impl From<FocusTarget> for WlSurface {
+    fn from(target: FocusTarget) -> Self {
+        match target {
+            FocusTarget::Wayland(surface) => surface,
+            #[cfg(feature = "xwayland")]
+            FocusTarget::X11 { wl, .. } => wl,
+        }
+    }
+}
+
+impl From<smithay::desktop::PopupKind> for FocusTarget {
+    fn from(popup: smithay::desktop::PopupKind) -> Self {
+        Self::Wayland(popup.wl_surface().clone())
     }
 }
 
@@ -187,6 +203,29 @@ pub(crate) fn hit_test(
     if !outputs.is_empty() && !outputs.iter().any(|&r| contains_point(r, location)) {
         return (None, None);
     }
+    for win in state.windows.visible_top_down() {
+        for (popup, rel) in PopupManager::popups_for_surface(win.surface) {
+            let Some((px, py)) =
+                crate::proto::popup::popup_origin(win.placement, rel, popup.geometry().loc)
+            else {
+                continue;
+            };
+            if let Some((surface, origin)) = under_from_surface_tree(
+                popup.wl_surface(),
+                location,
+                (px, py),
+                WindowSurfaceType::ALL,
+            ) {
+                return (
+                    Some(Hit {
+                        target: FocusTarget::Wayland(surface),
+                        origin: origin.to_f64(),
+                    }),
+                    Some(win.id),
+                );
+            }
+        }
+    }
     // shortcut: hit-tests X11 before Wayland in Layer::Layout, unify with Core Z-order when Phase 3 floating windows land.
     #[cfg(feature = "xwayland")]
     for layer in [
@@ -238,6 +277,7 @@ pub(crate) fn focus_window(state: &mut State, id: WindowId, raise: bool) {
 
 /// Cancel active pointer and touch grabs on host focus loss, lock, or popup teardown.
 pub(crate) fn cancel_grabs(state: &mut State) {
+    crate::proto::popup::dismiss_all(state);
     crate::proto::pointer_constraints::deactivate_active(state, true);
     keyboard::cancel_repeat(state);
     if let Some(pointer) = state.seat.seat.get_pointer()

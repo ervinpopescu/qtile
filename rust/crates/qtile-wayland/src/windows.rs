@@ -130,6 +130,14 @@ impl Windows {
             .is_some_and(|e| e.is_alive() && matches!(e.phase, Phase::Mapped(_)))
     }
 
+    pub(crate) fn id_for(&self, surface: &WlSurface) -> Option<WindowId> {
+        let entry = self.entries.get(&surface.id())?;
+        match entry.phase {
+            Phase::Mapped(id) if entry.is_alive() => Some(id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn contains_id(&self, id: WindowId) -> bool {
         self.by_id.contains_key(&id)
     }

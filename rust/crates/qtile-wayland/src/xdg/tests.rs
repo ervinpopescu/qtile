@@ -562,7 +562,7 @@ fn popup_dismissal_duplicate_destroy_and_abrupt_disconnect() -> Result<(), Box<d
     let mut a = Harness::connect(&mut display, &mut state)?;
     let wa = Win::map(&mut a, &mut display, &mut state, "a")?;
 
-    // Extreme positioners clamp without i32 overflow; popups dismiss once after grab/reposition.
+    // Extreme positioners clamp without i32 overflow; popups survive grab/reposition until destroyed.
     use xdg_positioner::{Anchor as A, Gravity as G};
     let new_pos = |h: &Harness| {
         h.probe
@@ -593,7 +593,7 @@ fn popup_dismissal_duplicate_destroy_and_abrupt_disconnect() -> Result<(), Box<d
         p_wl.destroy();
     }
     pos.destroy();
-    assert_eq!(a.probe.popup_done, 2);
+    assert_eq!(a.probe.popup_done, 0);
     assert_eq!(state.core.members(), [WindowId(1)]);
 
     // Non-positive positioner sizes still raise InvalidInput.

@@ -276,6 +276,24 @@ impl State {
                 .find(|(id, _)| *id == surface.id())
                 .map(|(_, p)| *p);
             self.outputs.sync_surface_tree(surface, placement);
+            for (popup, rel) in smithay::desktop::PopupManager::popups_for_surface(surface) {
+                let geo = popup.geometry();
+                let pop_place = placement.map(|p| {
+                    let loc = crate::proto::popup::popup_origin(p, rel, geo.loc);
+                    let size = OutputSize::new(geo.size.w, geo.size.h);
+                    match (loc, size) {
+                        (Some((x, y)), Some(size)) => qtile_core::layout::Placement {
+                            x,
+                            y,
+                            border: 0,
+                            size,
+                        },
+                        _ => p,
+                    }
+                });
+                self.outputs
+                    .sync_surface_tree(popup.wl_surface(), pop_place);
+            }
         }
         #[cfg(feature = "xwayland")]
         for (surface, placement) in self.xwayland.windows.mapped_surfaces() {
@@ -843,7 +861,7 @@ impl CompositorHandler for State {
         drain_cached_buffers(surface, true);
         on_commit_buffer_handler::<Self>(surface);
         xdg::commit(self, surface);
-        self.proto.on_commit(surface);
+        crate::proto::on_commit(self, surface);
         crate::proto::pointer_constraints::on_commit(self, surface);
         self.sync_surface_outputs();
         #[cfg(feature = "xwayland")]

@@ -4,9 +4,13 @@
 //! `init`, `on_commit`, and `on_output_removed` hooks so parallel feature tracks
 //! keep edits to `display.rs` minimal.
 
+pub(crate) mod activation;
+pub(crate) mod bell;
+pub(crate) mod decoration;
 pub(crate) mod foreign_toplevel;
 pub(crate) mod output_power;
 pub(crate) mod pointer_constraints;
+pub(crate) mod popup;
 pub(crate) mod shortcuts_inhibit;
 mod virtual_input;
 pub(crate) mod workspace;
@@ -39,6 +43,11 @@ pub(crate) struct Protocols {
     #[allow(dead_code)] // Keeps the registered wp_cursor_shape_manager_v1 v2 global handle.
     pub(crate) cursor_shape: CursorShapeManagerState,
     pub(crate) virtual_input: virtual_input::VirtualInputState,
+    pub(crate) popups: popup::PopupState,
+    pub(crate) decoration: decoration::DecorationState,
+    pub(crate) activation: activation::ActivationState,
+    #[allow(dead_code)] // Keeps the registered xdg_system_bell_v1 global handle.
+    pub(crate) bell: bell::BellState,
 }
 
 impl Protocols {
@@ -59,17 +68,23 @@ impl Protocols {
                 display,
                 virtual_input::allow_all_clients,
             ),
+            popups: popup::PopupState::default(),
+            decoration: decoration::DecorationState::new(display),
+            activation: activation::ActivationState::new(display),
+            bell: bell::BellState::new(display),
         }
     }
-
-    /// Hook called from `CompositorHandler::commit` after buffer and shell commit handling.
-    pub(crate) fn on_commit(&mut self, _surface: &WlSurface) {}
 
     /// Hook called when an output is removed from the compositor.
     #[allow(dead_code)] // Called by output hotplug removal in DRM track and unit tests.
     pub(crate) fn on_output_removed(&mut self, id: OutputId) {
         self.output_power.on_output_removed(id);
     }
+}
+
+/// Hook called from `CompositorHandler::commit` after buffer and shell commit handling.
+pub(crate) fn on_commit(state: &mut State, surface: &WlSurface) {
+    popup::on_commit(state, surface);
 }
 
 delegate_cursor_shape!(State);
