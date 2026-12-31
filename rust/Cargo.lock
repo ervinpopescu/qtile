@@ -1324,6 +1324,7 @@ dependencies = [
  "serde_json",
  "smithay",
  "wayland-client",
+ "xcursor",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ use calloop::{
 };
 use qtile_core::{
     WindowId,
-    command::{CommandError, ErrorKind, LayoutKey, TargetStep},
+    command::{CommandError, ErrorKind, LayoutKey, Target, TargetStep},
 };
 use qtile_ipc::{
     Reply, Request, Status,
@@ -584,8 +584,25 @@ impl<'l, D: 'l> IpcRuntime<'l, D> {
     }
 }
 
+fn resolve_ipc_target(state: &State, parsed: Vec<TargetSelector>) -> Result<Target, CommandError> {
+    if parsed.as_slice() == [TargetSelector::Core] {
+        return Ok(Target::Core);
+    }
+    let mut steps = Vec::with_capacity(parsed.len());
+    for selector in parsed {
+        match selector {
+            TargetSelector::Core => {
+                return Err(CommandError::command("invalid selector chain"));
+            }
+            other => steps.push(to_target_step(other)),
+        }
+    }
+    state.core.resolve_target(&steps)
+}
+
 fn to_target_step(selector: TargetSelector) -> TargetStep {
     match selector {
+        TargetSelector::Core => unreachable!("handled in resolve_ipc_target"),
         TargetSelector::Group(name) => TargetStep::Group(name),
         TargetSelector::Layout(key) => TargetStep::Layout(key.map(|k| match k {
             LayoutSelector::Index(i) => LayoutKey::Index(i),
@@ -755,10 +772,7 @@ pub(crate) fn dispatch(state: &mut State, request: Request) -> RequestAction {
         Ok(parsed) => parsed,
         Err(message) => return RequestAction::Reply(error_reply(CommandError::command(message))),
     };
-    let steps: Vec<TargetStep> = parsed.into_iter().map(to_target_step).collect();
-    match state
-        .core
-        .resolve_target(&steps)
+    match resolve_ipc_target(state, parsed)
         .and_then(|target| state.dispatch_command(&target, &name, &args, &kwargs, lifted))
     {
         Ok((_, true)) => match state.request_reload() {
@@ -2829,7 +2843,6 @@ mod tests {
         assert_eq!(repl_reply.data, json!(REPL_UNSUPPORTED));
 
         // Lock session: blocked commands return status 1; allow_when_locked commands succeed.
-        // TargetStep::Core IPC selector wiring lands with session-lock IPC (R19).
         state.core.handle(Event::SessionLock(LockState::Locked));
         let blocked = framed_cmd(vec![], "status", &mut events, &mut ipc, &mut state)?;
         assert_eq!(blocked.0, Status::CommandError);
@@ -2958,6 +2971,110 @@ mod tests {
         assert_eq!(env.message_type, "reply");
         let rc: ReplyContent = serde_json::from_value(env.content)?;
         assert_eq!(rc.status, Status::Exception);
+        Ok(())
+    }
+
+    #[test]
+    fn core_cursor_commands_validate_selectors_and_respect_lock() -> Result<(), Box<dyn Error>> {
+        use qtile_ipc::Selector;
+        use serde_json::Map;
+        let size = OutputSize::new(800, 600).ok_or("bad size")?;
+        let (_display, mut state) = setup_with(Core::new(size), None);
+        let run = |st: &mut State, req: Request| match dispatch(st, req) {
+            RequestAction::Reply(reply) => reply,
+            RequestAction::Defer | RequestAction::Subscribe(_) => {
+                Reply(Status::Exception, Value::Null)
+            }
+        };
+        let req = |sels: Vec<(&str, Option<Selector>)>, cmd: &str| {
+            Request(
+                sels.into_iter().map(|(o, s)| (o.into(), s)).collect(),
+                cmd.into(),
+                vec![],
+                Map::new(),
+                false,
+            )
+        };
+        let Reply(st, cmds) = run(&mut state, req(vec![("core", None)], "commands"));
+        assert_eq!(st, Status::Success);
+        let list = cmds.as_array().ok_or("commands not array")?;
+        for name in ["get_cursor_shape_v1", "hide_cursor", "unhide_cursor"] {
+            assert!(list.iter().any(|v| v.as_str() == Some(name)), "{name}");
+        }
+        assert_eq!(
+            run(&mut state, req(vec![("core", None)], "get_cursor_shape_v1")).1,
+            json!("default")
+        );
+        assert!(
+            state
+                .cursor
+                .set_status(smithay::input::pointer::CursorImageStatus::Named(
+                    smithay::input::pointer::CursorIcon::Crosshair
+                ))
+        );
+        assert_eq!(
+            run(&mut state, req(vec![("core", None)], "get_cursor_shape_v1")).1,
+            json!("crosshair")
+        );
+        state.dirty = false;
+        assert_eq!(
+            run(&mut state, req(vec![("core", None)], "hide_cursor")).0,
+            Status::Success
+        );
+        assert!(state.cursor.is_hidden() && state.dirty);
+        state.dirty = false;
+        assert_eq!(
+            run(&mut state, req(vec![("core", None)], "unhide_cursor")).0,
+            Status::Success
+        );
+        assert!(!state.cursor.is_hidden() && state.dirty);
+        assert_eq!(
+            run(
+                &mut state,
+                req(
+                    vec![("core", Some(Selector::Name("x".into())))],
+                    "get_cursor_shape_v1"
+                )
+            )
+            .0,
+            Status::CommandError
+        );
+        assert_eq!(
+            run(
+                &mut state,
+                req(vec![("core", None), ("group", None)], "commands")
+            )
+            .0,
+            Status::CommandError
+        );
+        assert_eq!(
+            run(
+                &mut state,
+                Request(
+                    vec![("core".into(), None)],
+                    "hide_cursor".into(),
+                    vec![json!(1)],
+                    Map::new(),
+                    false
+                )
+            )
+            .0,
+            Status::Exception
+        );
+        state.core.handle(qtile_core::Event::SessionLock(
+            qtile_core::LockState::Locked,
+        ));
+        for cmd in ["get_cursor_shape_v1", "hide_cursor", "unhide_cursor"] {
+            assert_eq!(
+                run(&mut state, req(vec![("core", None)], cmd)).0,
+                Status::CommandError,
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            run(&mut state, req(vec![("core", None)], "commands")).0,
+            Status::Success
+        );
         Ok(())
     }
 }

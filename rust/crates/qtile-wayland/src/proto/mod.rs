@@ -14,8 +14,10 @@ pub(crate) mod workspace;
 use crate::display::State;
 use qtile_core::OutputId;
 use smithay::{
+    delegate_cursor_shape,
     reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
     wayland::{
+        cursor_shape::CursorShapeManagerState,
         keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState, output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         relative_pointer::RelativePointerManagerState,
@@ -34,6 +36,8 @@ pub(crate) struct Protocols {
     constraints: PointerConstraintsState,
     pub(crate) active_constraint: Option<pointer_constraints::ActiveConstraint>,
     pub(crate) shortcuts_inhibit: KeyboardShortcutsInhibitState,
+    #[allow(dead_code)] // Keeps the registered wp_cursor_shape_manager_v1 v2 global handle.
+    pub(crate) cursor_shape: CursorShapeManagerState,
     pub(crate) virtual_input: virtual_input::VirtualInputState,
 }
 
@@ -50,6 +54,7 @@ impl Protocols {
             constraints,
             active_constraint: None,
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<State>(display),
+            cursor_shape: CursorShapeManagerState::new::<State>(display),
             virtual_input: virtual_input::VirtualInputState::new(
                 display,
                 virtual_input::allow_all_clients,
@@ -66,3 +71,5 @@ impl Protocols {
         self.output_power.on_output_removed(id);
     }
 }
+
+delegate_cursor_shape!(State);

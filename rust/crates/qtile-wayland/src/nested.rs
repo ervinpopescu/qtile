@@ -1,5 +1,6 @@
 //! Nested winit + GLES backend presenting the shared scene on a parent Wayland display.
 use crate::{
+    cursor::CursorState,
     display::{self, BoundSocket, LoopState, PendingInput, State},
     input, ipc,
     render::{self, Scene},
@@ -8,8 +9,11 @@ use crate::{
     spawn::ChildEnv,
     windows::Windows,
 };
-use calloop::{EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
-use qtile_config::{GeneralConfig, InputConfig};
+use calloop::{
+    EventLoop, EventSource, Poll, PostAction, Readiness, RegistrationToken, Token, TokenFactory,
+    timer::{TimeoutAction, Timer},
+};
+use qtile_config::{GeneralConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
@@ -24,7 +28,7 @@ use smithay::{
         wayland_server::{Display, protocol::wl_shm},
         winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::Window},
     },
-    utils::{Physical, Rectangle, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Transform},
 };
 use std::{
     collections::BTreeMap,
@@ -48,6 +52,7 @@ trait Backend {
         scene: &mut Scene,
         age: usize,
         windows: &Windows,
+        cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>>;
     fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>>;
     fn request_redraw(&self);
@@ -75,9 +80,10 @@ impl Backend for WinitGraphicsBackend<GlesRenderer> {
         scene: &mut Scene,
         age: usize,
         windows: &Windows,
+        cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
         let (renderer, mut target) = self.bind()?;
-        Ok(scene.render(renderer, &mut target, age, windows, |_, _| true)?)
+        Ok(scene.render(renderer, &mut target, age, windows, cursor, |_, _| true)?)
     }
 
     fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>> {
@@ -215,6 +221,7 @@ struct Presenter {
     paused: bool,
     has_frame: bool,
     redraw_armed: bool,
+    cursor_timer: Option<RegistrationToken>,
     seq: u64,
 }
 
@@ -227,6 +234,7 @@ impl Presenter {
             paused: false,
             has_frame: false,
             redraw_armed: false,
+            cursor_timer: None,
             seq: 0,
         }
     }
@@ -266,7 +274,10 @@ impl Presenter {
         if self.paused {
             return Ok(false);
         }
-        let was_dirty = mem::take(&mut state.dirty);
+        let pointer_pos = state.seat.seat.get_pointer().map(|p| p.current_location());
+        let anim_dirty =
+            pointer_pos.is_some_and(|pos| state.cursor.advance_animation(pos, &state.outputs));
+        let was_dirty = mem::take(&mut state.dirty) || anim_dirty;
         if !was_dirty && !force {
             return Ok(false);
         }
@@ -276,7 +287,8 @@ impl Presenter {
         } else {
             0
         };
-        let (damaged, shown) = backend.draw(&mut self.scene, age, &state.windows)?;
+        let cursor = pointer_pos.map(|pos| (&mut state.cursor, pos));
+        let (damaged, shown) = backend.draw(&mut self.scene, age, &state.windows, cursor)?;
         if damaged {
             // Submit only after render() ran so the EGL window surface is current.
             backend.submit(self.scene.damage())?;
@@ -288,7 +300,12 @@ impl Presenter {
             }
         }
         self.has_frame = true;
-        render::send_frames(&state.windows, &shown, self.start.elapsed());
+        render::send_frames(
+            &state.windows,
+            state.cursor.live_surface(),
+            &shown,
+            self.start.elapsed(),
+        );
         Ok(damaged)
     }
 }
@@ -329,6 +346,7 @@ struct Session {
     keys: KeyMatcher<KeyAction>,
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
+    wayland: WaylandConfig,
     child_env: ChildEnv,
     config_path: Option<PathBuf>,
     log: Option<Box<dyn Write>>,
@@ -366,6 +384,7 @@ fn run_loop<B: Backend>(
     if let Err(err) = input::keyboard::apply_rules(&mut state, session.inputs) {
         eprintln!("qtile: {err}");
     }
+    state.cursor.configure(&session.wayland);
     if let Some(path) = session.config_path {
         state.attach_reload(&handle, path, |state| state.loop_state.reload = true)?;
     }
@@ -383,8 +402,36 @@ fn run_loop<B: Backend>(
         if state.dirty && !presenter.paused && !presenter.redraw_armed {
             backend.request_redraw();
             presenter.redraw_armed = true;
+        } else if !presenter.paused
+            && !presenter.redraw_armed
+            && presenter.cursor_timer.is_none()
+            && let Some(delay) = state.seat.seat.get_pointer().and_then(|p| {
+                state
+                    .cursor
+                    .next_frame_delay(p.current_location(), &state.outputs)
+            })
+        {
+            let token = handle
+                .insert_source(Timer::from_duration(delay), |_, _, state| {
+                    state.loop_state.anim_tick = true;
+                    TimeoutAction::Drop
+                })
+                .map_err(|err| err.error)?;
+            presenter.cursor_timer = Some(token);
         }
         events.dispatch(None, &mut state)?;
+        if mem::take(&mut state.loop_state.anim_tick) {
+            presenter.cursor_timer = None;
+            if state.seat.seat.get_pointer().is_some_and(|p| {
+                state
+                    .cursor
+                    .next_frame_delay(p.current_location(), &state.outputs)
+                    .is_some()
+            }) {
+                state.loop_state.redraw = true;
+                state.dirty = true;
+            }
+        }
         if state.loop_state.stop {
             break;
         }
@@ -412,6 +459,9 @@ fn run_loop<B: Backend>(
         }
         let ipc_handled = ipc.service(&mut state)?;
         if mem::take(&mut state.loop_state.redraw) {
+            if let Some(token) = presenter.cursor_timer.take() {
+                handle.remove(token);
+            }
             let was_armed = mem::take(&mut presenter.redraw_armed);
             let force = resized || !was_armed || !state.dirty;
             let damaged = presenter.present(&mut backend, &mut state, force)?;
@@ -431,12 +481,14 @@ fn run_loop<B: Backend>(
 }
 
 /// Open a nested Wayland window on the parent display and announce the child socket name.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     size: OutputSize,
     core: Core,
     keys: KeyMatcher<KeyAction>,
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
+    wayland: WaylandConfig,
     config_path: PathBuf,
     ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -485,6 +537,7 @@ pub fn run(
             keys,
             general,
             inputs,
+            wayland,
             child_env,
             config_path: Some(config_path),
             log: display::debug_log(),

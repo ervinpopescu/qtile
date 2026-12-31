@@ -1,12 +1,16 @@
 //! Renderer-agnostic scene composition, borders, clipping and frame callbacks.
-use crate::windows::{SceneWindow, Windows};
+use crate::{
+    cursor::{CursorElement, CursorState},
+    windows::{SceneWindow, Windows},
+};
 use qtile_core::{OutputSize, WindowId, layout::Placement};
 use smithay::{
     backend::renderer::{
-        Color32F, ImportAll, Renderer,
+        Color32F, ImportAll, ImportMem, Renderer,
         damage::{self, OutputDamageTracker},
         element::{
             Kind, RenderElementStates,
+            memory::MemoryRenderBufferRenderElement,
             solid::{SolidColorBuffer, SolidColorRenderElement},
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
             utils::CropRenderElement,
@@ -99,9 +103,11 @@ const BORDER_FOCUS: Color32F = argb_to_color(BORDER_FOCUS_ARGB);
 const BORDER_NORMAL: Color32F = argb_to_color(BORDER_NORMAL_ARGB);
 
 render_elements! {
-    SceneElement<R> where R: ImportAll;
+    SceneElement<R> where R: ImportAll + ImportMem;
     Surface = CropRenderElement<WaylandSurfaceRenderElement<R>>,
     Border = SolidColorRenderElement,
+    Cursor = MemoryRenderBufferRenderElement<R>,
+    CursorSurface = WaylandSurfaceRenderElement<R>,
 }
 
 fn clip_rect(x: i64, y: i64, w: i64, h: i64, bounds: (i32, i32)) -> Option<Rect> {
@@ -252,15 +258,17 @@ impl Scene {
         target: &mut R::Framebuffer<'_>,
         age: usize,
         windows: &Windows,
+        cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
         allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
     ) -> Result<(bool, RenderElementStates), damage::Error<R::Error>>
     where
-        R: Renderer + ImportAll,
-        R::TextureId: Clone + 'static,
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
     {
-        self.render_with_x11(renderer, target, age, windows, &[], allow)
+        self.render_with_x11(renderer, target, age, windows, &[], cursor, allow)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_with_x11<R>(
         &mut self,
         renderer: &mut R,
@@ -268,11 +276,12 @@ impl Scene {
         age: usize,
         windows: &Windows,
         x11: &[X11SceneWindow<'_>],
+        cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
         allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
     ) -> Result<(bool, RenderElementStates), damage::Error<R::Error>>
     where
-        R: Renderer + ImportAll,
-        R::TextureId: Clone + 'static,
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
     {
         let bounds = crate::outputs::logical_size(self.size, self.scale, self.transform)
             .unwrap_or(self.size)
@@ -332,11 +341,16 @@ impl Scene {
                 allow,
             );
         }
-        let elements: Vec<SceneElement<R>> = layers
-            .into_iter()
-            .rev()
-            .flat_map(IntoIterator::into_iter)
-            .collect();
+        let mut elements: Vec<SceneElement<R>> = Vec::new();
+        if let Some((cursor, pointer_pos)) = cursor {
+            for elem in cursor.render_elements(renderer, pointer_pos, origin, self.scale, bounds) {
+                match elem {
+                    CursorElement::Buffer(e) => elements.push(e.into()),
+                    CursorElement::Surface(e) => elements.push(e.into()),
+                }
+            }
+        }
+        elements.extend(layers.into_iter().rev().flat_map(IntoIterator::into_iter));
         self.damage.clear();
         let result = self
             .tracker
@@ -424,10 +438,19 @@ impl Scene {
 }
 
 /// Deliver pending frame callbacks to surfaces presented in the last frame.
-pub(crate) fn send_frames(windows: &Windows, shown: &RenderElementStates, elapsed: Duration) {
+pub(crate) fn send_frames(
+    windows: &Windows,
+    cursor_surface: Option<&WlSurface>,
+    shown: &RenderElementStates,
+    elapsed: Duration,
+) {
     let millis = elapsed.as_millis() as u32;
-    for win in windows.visible_top_down() {
-        send_surface_frames(win.surface, shown, millis);
+    let surfaces = windows
+        .visible_top_down()
+        .map(|w| w.surface)
+        .chain(cursor_surface);
+    for root in surfaces {
+        send_surface_frames(root, shown, millis);
     }
 }
 

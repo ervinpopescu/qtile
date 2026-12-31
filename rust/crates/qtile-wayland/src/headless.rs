@@ -5,7 +5,7 @@ use crate::{
     render::{self, Scene},
 };
 use calloop::{
-    LoopHandle,
+    LoopHandle, RegistrationToken,
     timer::{TimeoutAction, Timer},
 };
 use qtile_core::{OutputId, OutputSize};
@@ -44,6 +44,7 @@ pub(crate) struct Headless {
     targets: Vec<OutputTarget>,
     start: Instant,
     armed: bool,
+    anim_timer: Option<RegistrationToken>,
     seq: u64,
 }
 
@@ -64,6 +65,7 @@ impl Headless {
             }],
             start: Instant::now(),
             armed: false,
+            anim_timer: None,
             seq: 0,
         })
     }
@@ -74,6 +76,7 @@ impl Headless {
             targets: Vec::new(),
             start: Instant::now(),
             armed: false,
+            anim_timer: None,
             seq: 0,
         };
         headless.sync_targets(outputs)?;
@@ -144,14 +147,42 @@ impl Headless {
         Ok(true)
     }
 
+    /// Arm at most one cursor animation timer independently from `schedule`.
+    pub(crate) fn schedule_after<D: 'static>(
+        &mut self,
+        handle: &LoopHandle<'_, D>,
+        delay: Duration,
+        mut on_fire: impl FnMut(&mut D) + 'static,
+    ) -> Result<bool, calloop::Error> {
+        if self.anim_timer.is_some() {
+            return Ok(false);
+        }
+        let token = handle
+            .insert_source(Timer::from_duration(delay), move |_, _, data| {
+                on_fire(data);
+                TimeoutAction::Drop
+            })
+            .map_err(|err| err.error)?;
+        self.anim_timer = Some(token);
+        Ok(true)
+    }
+
     pub(crate) fn on_tick(&mut self, state: &mut State) -> Result<bool, Box<dyn Error>> {
         self.armed = false;
         self.present(state)
     }
 
+    pub(crate) fn on_anim_tick(&mut self, state: &mut State) -> Result<bool, Box<dyn Error>> {
+        self.anim_timer = None;
+        self.present(state)
+    }
+
     /// Render pending damage across all outputs, log primary debug samples, and send frame callbacks.
     pub(crate) fn present(&mut self, state: &mut State) -> Result<bool, Box<dyn Error>> {
-        if !mem::take(&mut state.dirty) {
+        let pointer_pos = state.seat.seat.get_pointer().map(|p| p.current_location());
+        let anim_dirty =
+            pointer_pos.is_some_and(|pos| state.cursor.advance_animation(pos, &state.outputs));
+        if !mem::take(&mut state.dirty) && !anim_dirty {
             return Ok(false);
         }
         self.sync_targets(&state.outputs)?;
@@ -167,12 +198,14 @@ impl Headless {
             let x11 = state.xwayland.windows.scene_windows();
             #[cfg(not(feature = "xwayland"))]
             let x11 = Vec::new();
+            let cursor = pointer_pos.map(|pos| (&mut state.cursor, pos));
             let (damaged, shown) = match out.scene.render_with_x11(
                 &mut self.renderer,
                 &mut target,
                 age,
                 &state.windows,
                 &x11,
+                cursor,
                 fits_pixman,
             ) {
                 Ok(res) => res,
@@ -209,7 +242,7 @@ impl Headless {
                 }
             }
             drop(target);
-            render::send_frames(&state.windows, &shown, elapsed);
+            render::send_frames(&state.windows, state.cursor.live_surface(), &shown, elapsed);
             #[cfg(feature = "xwayland")]
             render::send_x11_frames(&x11, &shown, elapsed);
         }
