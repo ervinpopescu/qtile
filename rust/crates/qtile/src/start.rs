@@ -19,6 +19,7 @@ type SessionBundle = (
     Vec<OutputSize>,
     Core,
     KeyMatcher<KeyAction>,
+    Vec<qtile_wayland::reload::RuntimeGesture>,
     GeneralConfig,
     BTreeMap<String, InputConfig>,
     WaylandConfig,
@@ -35,6 +36,7 @@ fn build_session(config: Config, root: Option<&Path>) -> Result<SessionBundle, S
         screens,
         core,
         prepared.keys,
+        prepared.gestures,
         prepared.general,
         prepared.inputs,
         prepared.wayland,
@@ -61,7 +63,7 @@ fn load_session(
 pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
     let fallback =
         OutputSize::new(FALLBACK_WIDTH, FALLBACK_HEIGHT).ok_or("invalid fallback screen")?;
-    let ((screens, core, keys, general, inputs, wayland), startup_err) =
+    let ((screens, core, keys, gestures, general, inputs, wayland), startup_err) =
         load_session(path, fallback)?;
     if let Some(err) = startup_err {
         qtile_wayland::reload::log_startup_error(&err);
@@ -75,6 +77,7 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
                 primary,
                 core,
                 keys,
+                gestures,
                 general,
                 inputs,
                 wayland,
@@ -86,6 +89,7 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
             &screens,
             core,
             keys,
+            gestures,
             general,
             wayland,
             inputs,
@@ -95,11 +99,29 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
         Backend::Drm => {
             #[cfg(feature = "drm")]
             {
-                qtile_wayland::drm::run(core, keys, general, inputs, wayland, config_path, ready)
+                qtile_wayland::drm::run(
+                    core,
+                    keys,
+                    gestures,
+                    general,
+                    inputs,
+                    wayland,
+                    config_path,
+                    ready,
+                )
             }
             #[cfg(not(feature = "drm"))]
             {
-                let _ = (core, keys, general, inputs, wayland, config_path, ready);
+                let _ = (
+                    core,
+                    keys,
+                    gestures,
+                    general,
+                    inputs,
+                    wayland,
+                    config_path,
+                    ready,
+                );
                 Err("DRM backend is not enabled in this build (rebuild with --features drm)".into())
             }
         }
@@ -126,7 +148,7 @@ mod tests {
         )?;
         let fallback =
             OutputSize::new(FALLBACK_WIDTH, FALLBACK_HEIGHT).ok_or("invalid fallback screen")?;
-        let ((_, _, _, _, _, wayland), err) = load_session(&path, fallback)?;
+        let ((_, _, _, _, _, _, wayland), err) = load_session(&path, fallback)?;
         assert!(err.is_some());
         assert!(wayland.xwayland);
         Ok(())

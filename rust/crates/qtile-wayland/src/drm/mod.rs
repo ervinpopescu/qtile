@@ -19,9 +19,11 @@ use smithay::{backend::udev::UdevBackend, reexports::wayland_server::Display};
 use std::{collections::BTreeMap, error::Error, io::Write, mem, path::PathBuf};
 
 /// Open a `libseat` session, attach `udev` and `libinput`, and run the DRM session loop.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     core: Core,
     keys: KeyMatcher<KeyAction>,
+    gestures: Vec<crate::input::gesture::RuntimeGesture>,
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
     wayland: WaylandConfig,
@@ -80,6 +82,7 @@ pub fn run(
     }
     state.sync_outputs();
     state.configure_input(keys, display::child_env(&name, &runtime));
+    state.seat.gestures.replace_bindings(gestures);
     state.seat.general = general;
     input::keyboard::set_loop_handle(&mut state, handle.clone());
     if let Err(err) = input::keyboard::apply_rules(&mut state, inputs) {

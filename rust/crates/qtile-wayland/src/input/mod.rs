@@ -1,5 +1,6 @@
 //! Shared input dispatcher, hit-testing, focus, and grab hooks across backends.
 
+pub(crate) mod gesture;
 pub(crate) mod keyboard;
 pub(crate) mod pointer;
 pub(crate) mod touch;
@@ -8,7 +9,8 @@ use crate::{display::State, seat, xdg};
 use qtile_core::{Effect, Event, Rect, WindowId};
 use smithay::{
     backend::input::{
-        Device, DeviceCapability, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
+        ButtonState, Device, DeviceCapability, InputBackend, InputEvent, KeyState,
+        KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
     },
     desktop::{
         PopupManager, WindowSurfaceType,
@@ -395,11 +397,12 @@ pub(crate) fn focus_window(state: &mut State, id: WindowId, raise: bool) {
     }
 }
 
-/// Cancel active pointer and touch grabs on host focus loss, lock, or popup teardown.
+/// Cancel active pointer, touch, and gesture grabs on host focus loss, lock, or popup teardown.
 pub(crate) fn cancel_grabs(state: &mut State) {
     crate::proto::popup::dismiss_all(state);
     crate::proto::pointer_constraints::deactivate_active(state, true);
     keyboard::cancel_repeat(state);
+    gesture::cancel(state);
     if let Some(pointer) = state.seat.seat.get_pointer()
         && pointer.is_grabbed()
     {
@@ -455,20 +458,57 @@ pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent
         }
         InputEvent::PointerMotion { event } => {
             on_activity(state);
-            pointer::motion::<B>(state, event);
+            if !gesture::drag_motion(state, event.delta(), event.time_msec()) {
+                pointer::motion::<B>(state, event);
+            }
         }
         InputEvent::PointerMotionAbsolute { event } => {
             on_activity(state);
-            pointer::motion_absolute::<B>(state, event);
+            if !gesture::drag_motion_abs::<B>(state, &event) {
+                pointer::motion_absolute::<B>(state, event);
+            }
         }
         InputEvent::PointerButton { event } => {
             on_activity(state);
-            pointer::button::<B>(state, event);
+            let consumed = match event.state() {
+                ButtonState::Pressed => {
+                    gesture::drag_begin(state, event.button_code(), event.time_msec())
+                }
+                ButtonState::Released => {
+                    gesture::drag_end(state, event.button_code(), event.time_msec())
+                }
+            };
+            if !consumed {
+                pointer::button::<B>(state, event);
+            }
         }
         InputEvent::PointerAxis { event } => {
             on_activity(state);
             pointer::axis::<B>(state, event);
         }
+        InputEvent::GestureSwipeBegin { event } => {
+            on_activity(state);
+            gesture::swipe_begin::<B>(state, event);
+        }
+        InputEvent::GestureSwipeUpdate { event } => {
+            on_activity(state);
+            gesture::swipe_update::<B>(state, event);
+        }
+        InputEvent::GestureSwipeEnd { event } => gesture::swipe_end::<B>(state, event),
+        InputEvent::GesturePinchBegin { event } => {
+            on_activity(state);
+            gesture::pinch_begin::<B>(state, event);
+        }
+        InputEvent::GesturePinchUpdate { event } => {
+            on_activity(state);
+            gesture::pinch_update::<B>(state, event);
+        }
+        InputEvent::GesturePinchEnd { event } => gesture::pinch_end::<B>(state, event),
+        InputEvent::GestureHoldBegin { event } => {
+            on_activity(state);
+            gesture::hold_begin::<B>(state, event);
+        }
+        InputEvent::GestureHoldEnd { event } => gesture::hold_end::<B>(state, event),
         InputEvent::TouchDown { event } => {
             on_activity(state);
             touch::down::<B>(state, event);

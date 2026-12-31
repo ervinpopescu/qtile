@@ -1,8 +1,10 @@
 //! Off-event-loop asynchronous config reload worker.
 
+pub use crate::input::gesture::RuntimeGesture;
 use calloop::ping::{self, Ping, PingSource};
 use qtile_config::{
-    Config, GeneralConfig, InputConfig, KeyBinding, Layout as ConfigLayout, WaylandConfig,
+    Config, GeneralConfig, GestureBinding, InputConfig, KeyBinding, Layout as ConfigLayout,
+    WaylandConfig,
 };
 use qtile_core::{
     OutputSize,
@@ -144,6 +146,7 @@ pub struct PreparedConfig {
     pub screen: OutputSize,
     pub groups: Vec<(String, Vec<Layout>, usize)>,
     pub keys: KeyMatcher<KeyAction>,
+    pub gestures: Vec<RuntimeGesture>,
     pub general: GeneralConfig,
     pub wayland: WaylandConfig,
     pub inputs: BTreeMap<String, InputConfig>,
@@ -194,6 +197,27 @@ pub fn validate_keys(
     Ok(bindings)
 }
 
+fn build_gestures(
+    gestures: &[GestureBinding],
+    root: Option<&Path>,
+) -> Result<Vec<RuntimeGesture>, String> {
+    let mut out = Vec::with_capacity(gestures.len());
+    for binding in gestures {
+        let (start, run) = binding
+            .build_actions()
+            .map_err(|err| binding.format_error(&err, root))?;
+        out.push(RuntimeGesture {
+            kind: binding.kind,
+            trigger: binding.fingers.or(binding.button).unwrap_or(0),
+            modifiers: binding.modifier_mask(),
+            start,
+            run,
+            warp_pointer: binding.warp_pointer,
+        });
+    }
+    Ok(out)
+}
+
 /// Validate portable session rules and Linux XKB keysyms, then build the runtime bundle.
 ///
 /// Portable checks live in [`Config::validate_session`] so `qtile-rs check`, `start`,
@@ -204,6 +228,7 @@ pub fn prepare(cfg: Config, root: Option<&Path>) -> ReloadResult {
         None => err,
     })?;
     let bindings = validate_keys(&cfg.keys, root)?;
+    let gestures = build_gestures(&cfg.gestures, root)?;
     let groups = cfg
         .groups
         .into_iter()
@@ -216,6 +241,7 @@ pub fn prepare(cfg: Config, root: Option<&Path>) -> ReloadResult {
         screen,
         groups,
         keys: KeyMatcher::new(bindings),
+        gestures,
         general: cfg.general,
         wayland: cfg.wayland,
         inputs: cfg.inputs,
