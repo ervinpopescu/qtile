@@ -158,6 +158,9 @@ impl Headless {
         let elapsed = self.start.elapsed();
         let mut any_damaged = false;
         for (idx, out) in self.targets.iter_mut().enumerate() {
+            if !state.outputs.is_powered(out.id) {
+                continue;
+            }
             let age = usize::from(out.has_frame);
             let mut target = self.renderer.bind(&mut out.buffer)?;
             let (damaged, shown) = match out.scene.render(

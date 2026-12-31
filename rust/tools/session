@@ -4008,8 +4008,8 @@ if __name__ == "__main__":
         key, inspect_seconds = parse_cli_args(sys.argv[1:], cases)
     except ValueError:
         sys.exit(
-            "usage: session headless registry|globals|outputs|map|pixels|ipc|route|keys|events"
-            "|reload|acceptance | nested resize|qticc|keys|reload|acceptance "
+            "usage: session headless registry|globals|outputs|output-power|map|pixels|ipc|route"
+            "|keys|events|reload|acceptance | nested resize|qticc|keys|reload|acceptance "
             "[--inspect-seconds SECONDS]"
         )
     features = ("test-input",) if key in {("headless", "keys"), ("headless", "reload")} else ()

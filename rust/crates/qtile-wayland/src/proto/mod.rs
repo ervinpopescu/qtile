@@ -5,11 +5,13 @@
 //! keep edits to `display.rs` minimal.
 
 pub(crate) mod foreign_toplevel;
+pub(crate) mod output_power;
 pub(crate) mod pointer_constraints;
 mod virtual_input;
 pub(crate) mod workspace;
 
 use crate::display::State;
+use qtile_core::OutputId;
 use smithay::{
     reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
     wayland::{
@@ -22,6 +24,7 @@ pub(crate) struct Protocols {
     #[allow(dead_code)] // Keeps the registered zxdg_output_manager_v1 global handle.
     pub(crate) output_manager: OutputManagerState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
+    pub(crate) output_power: output_power::OutputPowerState,
     pub(crate) workspace: workspace::WorkspaceManagerState,
     #[allow(dead_code)] // Keeps the registered zwp_relative_pointer_manager_v1 global handle.
     relative_pointer: RelativePointerManagerState,
@@ -38,6 +41,7 @@ impl Protocols {
         Self {
             output_manager: OutputManagerState::new_with_xdg_output::<State>(display),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::new(display),
+            output_power: output_power::OutputPowerState::new(display),
             workspace: workspace::WorkspaceManagerState::new(display),
             relative_pointer,
             constraints,
@@ -51,4 +55,10 @@ impl Protocols {
 
     /// Hook called from `CompositorHandler::commit` after buffer and shell commit handling.
     pub(crate) fn on_commit(&mut self, _surface: &WlSurface) {}
+
+    /// Hook called when an output is removed from the compositor.
+    #[allow(dead_code)] // Called by output hotplug removal in DRM track and unit tests.
+    pub(crate) fn on_output_removed(&mut self, id: OutputId) {
+        self.output_power.on_output_removed(id);
+    }
 }

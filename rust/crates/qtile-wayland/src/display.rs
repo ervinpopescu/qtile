@@ -294,6 +294,7 @@ impl State {
                 |_, _, &()| true,
             );
         }
+        self.proto.on_output_removed(id);
         self.sync_outputs();
         true
     }
