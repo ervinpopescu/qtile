@@ -8,7 +8,7 @@ use crate::{
     input, ipc,
 };
 use calloop::EventLoop;
-use qtile_config::{GeneralConfig, InputConfig};
+use qtile_config::{GeneralConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core,
     keys::{KeyAction, KeyMatcher},
@@ -22,6 +22,7 @@ pub fn run(
     keys: KeyMatcher<KeyAction>,
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
+    wayland: WaylandConfig,
     config_path: PathBuf,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -68,6 +69,7 @@ pub fn run(
     if let Err(err) = input::keyboard::apply_rules(&mut state, inputs) {
         eprintln!("qtile: {err}");
     }
+    state.cursor.configure(&wayland);
     state.attach_reload(&handle, config_path, |state| {
         state.loop_state.reload = true;
     })?;

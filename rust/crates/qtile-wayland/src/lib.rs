@@ -3,6 +3,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("qtile-wayland requires Linux");
 
+mod cursor;
 pub mod display;
 mod driver;
 #[cfg(feature = "drm")]

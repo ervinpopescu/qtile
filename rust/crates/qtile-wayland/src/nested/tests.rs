@@ -250,6 +250,10 @@ impl Backend for FakeBackend {
         scene: &mut Scene,
         age: usize,
         windows: &Windows,
+        cursor: Option<(
+            &mut crate::cursor::CursorState,
+            smithay::utils::Point<f64, smithay::utils::Logical>,
+        )>,
     ) -> Result<(bool, RenderElementStates), Box<dyn Error>> {
         let size = {
             let mut s = self.shared.lock().unwrap();
@@ -264,7 +268,14 @@ impl Backend for FakeBackend {
             self.buf_size = size;
         }
         let mut target = self.renderer.bind(&mut self.buffer)?;
-        Ok(scene.render(&mut self.renderer, &mut target, age, windows, |_, _| true)?)
+        Ok(scene.render(
+            &mut self.renderer,
+            &mut target,
+            age,
+            windows,
+            cursor,
+            |_, _| true,
+        )?)
     }
 
     fn submit(&mut self, damage: &[Rectangle<i32, Physical>]) -> Result<(), Box<dyn Error>> {
@@ -654,6 +665,7 @@ fn resize_minimize_restore_and_damage_redraw() -> Result<(), Box<dyn Error>> {
             &mut target,
             0,
             &state.windows,
+            None,
             |_, _| true,
         )?;
         assert!(damaged);
@@ -734,6 +746,7 @@ fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(),
                 keys: KeyMatcher::default(),
                 general: qtile_config::GeneralConfig::default(),
                 inputs: BTreeMap::new(),
+                wayland: qtile_config::WaylandConfig::default(),
                 child_env: ChildEnv {
                     wayland_display: "qtile-1".into(),
                     xdg_cache_home: None,
@@ -1094,6 +1107,7 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
             keys: KeyMatcher::default(),
             general: qtile_config::GeneralConfig::default(),
             inputs: BTreeMap::new(),
+            wayland: qtile_config::WaylandConfig::default(),
             child_env: ChildEnv {
                 wayland_display: "qtile-1".into(),
                 xdg_cache_home: None,
@@ -1351,6 +1365,7 @@ fn run_loop_applies_startup_input_rules_and_arms_repeat_timer() -> Result<(), Bo
             keys,
             general: qtile_config::GeneralConfig::default(),
             inputs,
+            wayland: qtile_config::WaylandConfig::default(),
             child_env: ChildEnv {
                 wayland_display: "qtile-1".into(),
                 xdg_cache_home: None,

@@ -40,6 +40,8 @@ fn parse_object(
     let parsed = match name {
         "root" if !has_prefix && sel.is_none() => return Ok(None),
         "root" => return Err(invalid("root takes no prefix or selector")),
+        "core" if !has_prefix && sel.is_none() => None,
+        "core" => return Err(invalid("core takes no prefix or selector")),
         "group" => sel.map(|s| Selector::Name(s.into())),
         "window" => sel
             .map(|s| {

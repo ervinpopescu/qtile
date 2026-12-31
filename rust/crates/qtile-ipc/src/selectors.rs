@@ -8,6 +8,7 @@ pub enum LayoutSelector {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetSelector {
+    Core,
     Group(Option<String>),
     Layout(Option<LayoutSelector>),
     Window(Option<u64>),
@@ -40,6 +41,8 @@ fn display_selector(selector: &Selector) -> String {
 
 fn parse_step(object: &str, selector: Option<&Selector>) -> Result<TargetSelector, String> {
     match (object, selector) {
+        ("core", None) => Ok(TargetSelector::Core),
+        ("core", Some(s)) => Err(format!("invalid core selector: {}", display_selector(s))),
         ("group", None) => Ok(TargetSelector::Group(None)),
         ("group", Some(Selector::Name(name))) => Ok(TargetSelector::Group(Some(name.clone()))),
         ("group", Some(s)) => Err(format!("invalid group selector: {}", display_selector(s))),
@@ -71,6 +74,7 @@ mod tests {
     #[test]
     fn parses_typed_selectors_and_numeric_group_names() -> Result<(), String> {
         let raw = [
+            ("core".into(), None),
             ("group".into(), Some(Selector::Name("1".into()))),
             ("layout".into(), Some(Selector::Integer(1))),
             ("layout".into(), Some(Selector::Name("0".into()))),
@@ -84,6 +88,7 @@ mod tests {
         assert_eq!(
             parse_selectors(&raw)?,
             [
+                TargetSelector::Core,
                 TargetSelector::Group(Some("1".into())),
                 TargetSelector::Layout(Some(LayoutSelector::Index(1))),
                 TargetSelector::Layout(Some(LayoutSelector::Index(0))),
@@ -101,6 +106,8 @@ mod tests {
     #[test]
     fn rejects_invalid_values_and_unknown_objects() {
         for (object, sel, needle) in [
+            ("core", Some(Selector::Name("x".into())), "core"),
+            ("core", Some(Selector::Integer(0)), "core"),
             ("group", Some(Selector::Integer(1)), "group"),
             ("group", Some(Selector::Unsigned(2)), "group"),
             ("group", Some(Selector::Integer(-1)), "group"),

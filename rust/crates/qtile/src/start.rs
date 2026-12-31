@@ -71,8 +71,16 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
     match backend {
         Backend::Nested => {
             let primary = *screens.first().ok_or("missing screen")?;
-            let _ = wayland;
-            qtile_wayland::nested::run(primary, core, keys, general, inputs, config_path, ready)
+            qtile_wayland::nested::run(
+                primary,
+                core,
+                keys,
+                general,
+                inputs,
+                wayland,
+                config_path,
+                ready,
+            )
         }
         Backend::Headless => qtile_wayland::display::run(
             &screens,
@@ -87,8 +95,7 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
         Backend::Drm => {
             #[cfg(feature = "drm")]
             {
-                let _ = wayland;
-                qtile_wayland::drm::run(core, keys, general, inputs, config_path, ready)
+                qtile_wayland::drm::run(core, keys, general, inputs, wayland, config_path, ready)
             }
             #[cfg(not(feature = "drm"))]
             {

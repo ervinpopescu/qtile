@@ -1,5 +1,6 @@
 //! Shared Wayland display, core terminal globals and headless event loop.
 use crate::{
+    cursor::CursorState,
     driver::Driver,
     headless::Headless,
     input, ipc,
@@ -19,7 +20,7 @@ use calloop::{
 use qtile_config::{GeneralConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core, Effect, Event, GroupId, OutputSize,
-    command::{CommandError, Target},
+    command::{CommandError, ObjectKind, Target},
     keys::{KeyAction, KeyMatcher},
     layout::Layout,
 };
@@ -99,6 +100,7 @@ pub(crate) enum PendingInput {
 pub(crate) struct LoopState {
     pub(crate) stop: bool,
     pub(crate) tick: bool,
+    pub(crate) anim_tick: bool,
     pub(crate) reload: bool,
     pub(crate) redraw: bool,
     pub(crate) resize: Option<(i32, i32)>,
@@ -118,6 +120,7 @@ pub(crate) struct State {
     pub(crate) proto: Protocols,
     #[cfg(feature = "xwayland")]
     pub(crate) xwayland: crate::xwayland::XwaylandState,
+    pub(crate) cursor: CursorState,
     pub(crate) core: Core,
     pub(crate) windows: Windows,
     pub(crate) events: Vec<ipc::LiveEvent>,
@@ -217,6 +220,7 @@ impl State {
             proto: Protocols::new(display),
             #[cfg(feature = "xwayland")]
             xwayland: crate::xwayland::XwaylandState::new(display),
+            cursor: CursorState::from_config(&WaylandConfig::default()),
             core,
             windows: Windows::default(),
             events: Vec::new(),
@@ -333,10 +337,56 @@ impl State {
         kwargs: &Map<String, Value>,
         lifted: bool,
     ) -> Result<(Value, bool), CommandError> {
-        if target == &Target::Core
-            && let Some(res) = ipc::dispatch_core(self, name, args, kwargs, lifted)
-        {
-            return res.map(|v| (v, false));
+        if matches!(target, Target::Core) {
+            if let Some(res) = ipc::dispatch_core(self, name, args, kwargs, lifted) {
+                return res.map(|v| (v, false));
+            }
+            match name {
+                "get_cursor_shape_v1" | "hide_cursor" | "unhide_cursor" => {
+                    self.core.check_locked(ObjectKind::Core, name)?;
+                    if !args.is_empty() {
+                        return Err(CommandError::exception(format!(
+                            "{name} takes at most 0 positional arguments"
+                        )));
+                    }
+                    if let Some((k, _)) = kwargs.iter().next() {
+                        return Err(CommandError::exception(format!(
+                            "unexpected keyword argument: {k}"
+                        )));
+                    }
+                    let value = match name {
+                        "get_cursor_shape_v1" => Value::String(self.cursor.shape_name().to_owned()),
+                        "hide_cursor" => {
+                            self.dirty |= self.cursor.set_hidden(true);
+                            Value::Null
+                        }
+                        _ => {
+                            self.dirty |= self.cursor.set_hidden(false);
+                            Value::Null
+                        }
+                    };
+                    return Ok((value, false));
+                }
+                "commands" => {
+                    let mut output = self.core.dispatch(target, name, args, kwargs, lifted)?;
+                    if let Value::Array(ref mut names) = output.value {
+                        for extra in [
+                            "get_cursor_shape_v1",
+                            "get_inputs",
+                            "hide_cursor",
+                            "set_keymap",
+                            "unhide_cursor",
+                        ] {
+                            if !names.iter().any(|v| v.as_str() == Some(extra)) {
+                                names.push(Value::String(extra.to_owned()));
+                            }
+                        }
+                        names.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                    }
+                    return Ok((output.value, false));
+                }
+                _ => {}
+            }
         }
         let read_only = matches!(
             name,
@@ -489,6 +539,8 @@ impl State {
                 if let Err(err) = input::keyboard::apply_rules(self, prepared.inputs) {
                     self.log_reload_error(&err);
                 }
+                self.cursor.configure(&prepared.wayland);
+                self.dirty = true;
                 xdg::apply(self, &effects);
                 self.sync_surface_outputs();
                 self.sync_workspaces();
@@ -798,14 +850,18 @@ impl CompositorHandler for State {
         let x11_visible = crate::xwayland::is_visible_tree(self, surface);
         #[cfg(not(feature = "xwayland"))]
         let x11_visible = false;
-        if !is_sync_subsurface(surface) && (self.windows.is_visible_tree(surface) || x11_visible) {
+        if !is_sync_subsurface(surface)
+            && (self.windows.is_visible_tree(surface)
+                || x11_visible
+                || self.cursor.is_live_surface_tree(surface))
+        {
             self.dirty = true;
         }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
         drain_cached_buffers(surface, false);
-        if self.windows.has_visible() {
+        if self.cursor.on_surface_destroyed(surface) || self.windows.has_visible() {
             self.dirty = true;
         }
     }
@@ -1067,6 +1123,9 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
         state.sync_surface_outputs();
         crate::proto::pointer_constraints::sync_active(state);
         seat::clear_dead_focus(state);
+        if state.cursor.sync_pointer(&state.seat.seat) {
+            state.dirty = true;
+        }
         reap_children(state);
         state.outputs.cleanup();
         display.flush_clients()?;
@@ -1235,6 +1294,7 @@ pub fn run(
     if let Err(err) = input::keyboard::apply_rules(&mut state, inputs) {
         eprintln!("qtile: {err}");
     }
+    state.cursor.configure(&wayland);
     state.attach_reload(&handle, config_path, |state| {
         state.loop_state.reload = true;
     })?;
@@ -1254,6 +1314,15 @@ pub fn run(
     ready.flush()?;
     while !state.loop_state.stop {
         backend.schedule(&handle, state.dirty, |state| state.loop_state.tick = true)?;
+        if !state.dirty
+            && let Some(delay) = state.seat.seat.get_pointer().and_then(|p| {
+                state
+                    .cursor
+                    .next_frame_delay(p.current_location(), &state.outputs)
+            })
+        {
+            backend.schedule_after(&handle, delay, |state| state.loop_state.anim_tick = true)?;
+        }
         events.dispatch(None, &mut state)?;
         step(&mut display, &mut state)?;
         if !state.loop_state.stop
@@ -1279,8 +1348,15 @@ pub fn run(
         } else {
             false
         };
-        if !state.loop_state.stop && mem::take(&mut state.loop_state.tick) {
-            backend.on_tick(&mut state)?;
+        let tick = mem::take(&mut state.loop_state.tick);
+        let anim_tick = mem::take(&mut state.loop_state.anim_tick);
+        if !state.loop_state.stop && (tick || anim_tick) {
+            if anim_tick {
+                backend.on_anim_tick(&mut state)?;
+            }
+            if tick {
+                backend.on_tick(&mut state)?;
+            }
             // Flush frame callbacks and reap any client killed by a bad SHM map during render.
             step(&mut display, &mut state)?;
             ipc.publish(state.events.drain(..))?;

@@ -19,6 +19,7 @@ use smithay::{
             FilterResult, KeyboardHandle, KeyboardTarget, Keycode, Layout as XkbLayout,
             ModifiersState, XkbConfig, xkb,
         },
+        pointer::CursorImageStatus,
         touch::TouchHandle,
     },
     reexports::wayland_server::{
@@ -178,7 +179,7 @@ impl SeatGlobals {
     }
 }
 
-fn is_surface_alive(surface: &WlSurface) -> bool {
+pub(crate) fn is_surface_alive(surface: &WlSurface) -> bool {
     surface.is_alive()
         && !surface
             .client()
@@ -491,7 +492,15 @@ impl SeatHandler for State {
         });
         self.seat.set_clipboard_focus(&self.display, focus);
     }
+
+    fn cursor_image(&mut self, _: &Seat<Self>, image: CursorImageStatus) {
+        if self.cursor.set_status(image) {
+            self.dirty = true;
+        }
+    }
 }
+
+impl smithay::wayland::tablet_manager::TabletSeatHandler for State {}
 
 // shortcut: default selection and disabled drag, implement clipboard and DnD policy in Phase 2 protocol parity.
 impl GlobalDispatch<WlDataDeviceManager, ()> for State {

@@ -574,6 +574,32 @@ fn idle_and_timer_prevent_redraws_and_callback_storms() -> Result<(), Box<dyn Er
 }
 
 #[test]
+fn cursor_animation_timer_does_not_block_frame_schedule() -> Result<(), Box<dyn Error>> {
+    let (_display, mut state, mut backend, _log) = setup(8, 8, false);
+    assert!(backend.present(&mut state)?);
+    let mut events = EventLoop::<(bool, bool)>::try_new()?;
+    let handle = events.handle();
+    let mut fired = (false, false);
+
+    assert!(backend.schedule_after(&handle, Duration::from_millis(500), |f| f.1 = true)?);
+    assert!(!backend.schedule_after(&handle, Duration::from_millis(500), |f| f.1 = true)?);
+    assert!(backend.schedule(&handle, true, |f| f.0 = true)?);
+    assert!(!backend.schedule(&handle, true, |f| f.0 = true)?);
+
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !fired.0 && Instant::now() < deadline {
+        events.dispatch(Some(Duration::from_millis(20)), &mut fired)?;
+    }
+    assert!(fired.0 && !fired.1);
+    assert!(!backend.on_tick(&mut state)?);
+    // Normal tick must not clear the still-pending cursor animation timer.
+    assert!(!backend.schedule_after(&handle, Duration::from_millis(500), |f| f.1 = true)?);
+    assert!(!backend.on_anim_tick(&mut state)?);
+    assert!(backend.schedule_after(&handle, Duration::from_millis(500), |f| f.1 = true)?);
+    Ok(())
+}
+
+#[test]
 fn multi_output_headless_renders_each_output_locally() -> Result<(), Box<dyn Error>> {
     let size = OutputSize::new(8, 8).unwrap();
     let mut display = Display::<State>::new()?;
