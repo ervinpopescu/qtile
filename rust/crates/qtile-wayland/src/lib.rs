@@ -5,6 +5,8 @@ compile_error!("qtile-wayland requires Linux");
 
 pub mod display;
 mod driver;
+#[cfg(feature = "drm")]
+pub mod drm;
 mod headless;
 mod input;
 mod ipc;

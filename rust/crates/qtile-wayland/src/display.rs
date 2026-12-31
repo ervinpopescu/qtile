@@ -172,6 +172,25 @@ impl State {
         Self::with_outputs(display, name, Driver::Nested, specs, core, shm, log)
     }
 
+    #[cfg(feature = "drm")]
+    pub(crate) fn new_drm(
+        display: &DisplayHandle,
+        name: String,
+        session: crate::drm::session::DrmSession,
+        core: Core,
+        log: Option<Box<dyn Write>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::with_outputs(
+            display,
+            name,
+            Driver::Drm(session),
+            Vec::new(),
+            core,
+            shm::init(display)?,
+            log,
+        )
+    }
+
     fn with_outputs(
         display: &DisplayHandle,
         display_name: String,
@@ -220,6 +239,9 @@ impl State {
     }
 
     pub(crate) fn sync_outputs(&mut self) {
+        if !self.driver.session_active() {
+            return;
+        }
         let effects = self.core.handle(Event::SyncOutputs(self.outputs.infos()));
         xdg::apply(self, &effects);
         self.sync_surface_outputs();
@@ -316,6 +338,7 @@ impl State {
         });
         let output = self.core.dispatch(target, name, args, kwargs, lifted)?;
         let reload = output.effects.contains(&Effect::ReloadConfig);
+        let mut value = output.value;
         if !output.effects.is_empty() {
             xdg::apply(self, &output.effects);
             self.sync_surface_outputs();
@@ -324,6 +347,14 @@ impl State {
             }
             input::apply_effects(self, &output.effects);
             crate::proto::pointer_constraints::sync_active(self);
+            for effect in &output.effects {
+                if let Effect::ChangeVt(vt) = *effect
+                    && let Err(err) = self.driver.change_vt(vt)
+                {
+                    eprintln!("qtile: could not change VT to {vt}: {err}");
+                    value = Value::Bool(false);
+                }
+            }
         }
         if let Some((prev_active, prev_layouts)) = before {
             let active = self.core.active_group_id();
@@ -353,7 +384,7 @@ impl State {
                 );
             }
         }
-        Ok((output.value, reload))
+        Ok((value, reload))
     }
 
     pub(crate) fn configure_input(&mut self, keys: KeyMatcher<KeyAction>, child_env: ChildEnv) {
