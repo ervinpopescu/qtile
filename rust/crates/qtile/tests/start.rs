@@ -362,13 +362,25 @@ fn invalid_config_starts_with_safe_defaults_and_logs_diagnostic() -> io::Result<
             let _ = child.kill();
         }
         let out = child.wait_with_output()?;
-        assert!(
-            out.stderr.len() <= 4096,
-            "{}: stderr {} bytes exceeds 4 KiB",
-            path.display(),
-            out.stderr.len()
-        );
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let xwayland_bytes: usize = stderr
+            .lines()
+            .filter(|line| line.starts_with("qtile: failed to set up xwayland"))
+            .map(|line| line.len() + 1)
+            .sum();
+        let diag_bytes = out.stderr.len().saturating_sub(xwayland_bytes);
+        assert!(
+            diag_bytes <= 4096,
+            "{}: config diagnostic {} bytes exceeds 4 KiB",
+            path.display(),
+            diag_bytes
+        );
+        assert!(
+            xwayland_bytes <= 256,
+            "{}: xwayland stderr {} bytes exceeds 256 B",
+            path.display(),
+            xwayland_bytes
+        );
         assert_eq!(ready.trim(), "qtile-1", "{}: {stderr}", path.display());
         assert!(out.status.success(), "{}: {stderr}", path.display());
         assert!(

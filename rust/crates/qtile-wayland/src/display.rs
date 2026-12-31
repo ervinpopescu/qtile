@@ -16,7 +16,7 @@ use calloop::{
     generic::Generic,
     signals::{Signal, Signals},
 };
-use qtile_config::GeneralConfig;
+use qtile_config::{GeneralConfig, WaylandConfig};
 use qtile_core::{
     Core, Effect, Event, GroupId, OutputSize,
     command::{CommandError, Target},
@@ -116,6 +116,8 @@ pub(crate) struct State {
     pub(crate) seat: seat::SeatGlobals,
     pub(crate) xdg: XdgShellState,
     pub(crate) proto: Protocols,
+    #[cfg(feature = "xwayland")]
+    pub(crate) xwayland: crate::xwayland::XwaylandState,
     pub(crate) core: Core,
     pub(crate) windows: Windows,
     pub(crate) events: Vec<ipc::LiveEvent>,
@@ -213,6 +215,8 @@ impl State {
             seat: seat::SeatGlobals::new(display)?,
             xdg: XdgShellState::new_with_capabilities::<Self>(display, []),
             proto: Protocols::new(display),
+            #[cfg(feature = "xwayland")]
+            xwayland: crate::xwayland::XwaylandState::new(display),
             core,
             windows: Windows::default(),
             events: Vec::new(),
@@ -267,6 +271,10 @@ impl State {
                 .iter()
                 .find(|(id, _)| *id == surface.id())
                 .map(|(_, p)| *p);
+            self.outputs.sync_surface_tree(surface, placement);
+        }
+        #[cfg(feature = "xwayland")]
+        for (surface, placement) in self.xwayland.windows.mapped_surfaces() {
             self.outputs.sync_surface_tree(surface, placement);
         }
         crate::proto::foreign_toplevel::sync_outputs(self);
@@ -390,7 +398,9 @@ impl State {
 
     pub(crate) fn configure_input(&mut self, keys: KeyMatcher<KeyAction>, child_env: ChildEnv) {
         self.seat.keys = keys;
+        let display = self.spawner.display().map(str::to_owned);
         self.spawner = Spawner::new(child_env);
+        self.spawner.set_display(display);
     }
 
     pub(crate) fn attach_reload<D: 'static>(
@@ -737,11 +747,15 @@ impl CompositorHandler for State {
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
         static FALLBACK: OnceLock<CompositorClientState> = OnceLock::new();
-        match client.get_data::<Peer>() {
-            Some(peer) => &peer.compositor,
-            // Every client enters with Peer data; avoid panicking if a caller omits it.
-            None => FALLBACK.get_or_init(CompositorClientState::default),
+        if let Some(peer) = client.get_data::<Peer>() {
+            return &peer.compositor;
         }
+        #[cfg(feature = "xwayland")]
+        if let Some(xwl) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &xwl.compositor_state;
+        }
+        // Every client enters with Peer or XWaylandClientData; avoid panicking if a caller omits it.
+        FALLBACK.get_or_init(CompositorClientState::default)
     }
 
     fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
@@ -759,7 +773,11 @@ impl CompositorHandler for State {
         self.proto.on_commit(surface);
         crate::proto::pointer_constraints::on_commit(self, surface);
         self.sync_surface_outputs();
-        if !is_sync_subsurface(surface) && self.windows.is_visible_tree(surface) {
+        #[cfg(feature = "xwayland")]
+        let x11_visible = crate::xwayland::is_visible_tree(self, surface);
+        #[cfg(not(feature = "xwayland"))]
+        let x11_visible = false;
+        if !is_sync_subsurface(surface) && (self.windows.is_visible_tree(surface) || x11_visible) {
             self.dirty = true;
         }
     }
@@ -1171,6 +1189,7 @@ pub fn run(
     core: Core,
     keys: KeyMatcher<KeyAction>,
     general: GeneralConfig,
+    wayland: WaylandConfig,
     config_path: PathBuf,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -1192,6 +1211,12 @@ pub fn run(
     state.attach_reload(&handle, config_path, |state| {
         state.loop_state.reload = true;
     })?;
+    #[cfg(feature = "xwayland")]
+    if wayland.xwayland {
+        state.xwayland.start(&display.handle(), &handle);
+    }
+    #[cfg(not(feature = "xwayland"))]
+    let _ = wayland;
     let mut backend = Headless::new_for(&state.outputs)?;
     attach_display(&handle, listener, &display, &state)?;
     #[cfg(feature = "test-input")]
@@ -1237,6 +1262,8 @@ pub fn run(
             display.flush_clients()?;
         }
     }
+    #[cfg(feature = "xwayland")]
+    crate::xwayland::shutdown_loop(&mut state, &mut display, &mut events);
     #[cfg(feature = "test-input")]
     if let Some(err) = state.loop_state.input_error.take() {
         return Err(err.into());

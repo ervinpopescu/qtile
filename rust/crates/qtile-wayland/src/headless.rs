@@ -163,11 +163,16 @@ impl Headless {
             }
             let age = usize::from(out.has_frame);
             let mut target = self.renderer.bind(&mut out.buffer)?;
-            let (damaged, shown) = match out.scene.render(
+            #[cfg(feature = "xwayland")]
+            let x11 = state.xwayland.windows.scene_windows();
+            #[cfg(not(feature = "xwayland"))]
+            let x11 = Vec::new();
+            let (damaged, shown) = match out.scene.render_with_x11(
                 &mut self.renderer,
                 &mut target,
                 age,
                 &state.windows,
+                &x11,
                 fits_pixman,
             ) {
                 Ok(res) => res,
@@ -205,6 +210,8 @@ impl Headless {
             }
             drop(target);
             render::send_frames(&state.windows, &shown, elapsed);
+            #[cfg(feature = "xwayland")]
+            render::send_x11_frames(&x11, &shown, elapsed);
         }
         Ok(any_damaged)
     }

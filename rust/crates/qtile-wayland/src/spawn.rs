@@ -23,6 +23,7 @@ pub(crate) struct ChildEnv {
 #[derive(Debug)]
 pub(crate) struct Spawner {
     env: ChildEnv,
+    x11_display: Option<String>,
     children: Vec<Child>,
 }
 
@@ -31,8 +32,18 @@ impl Spawner {
     pub(crate) fn new(env: ChildEnv) -> Self {
         Self {
             env,
+            x11_display: None,
             children: Vec::new(),
         }
+    }
+
+    pub(crate) fn display(&self) -> Option<&str> {
+        self.x11_display.as_deref()
+    }
+
+    /// Override `DISPLAY` on spawned children without mutating process-wide env.
+    pub(crate) fn set_display(&mut self, display: Option<String>) {
+        self.x11_display = display;
     }
 
     /// Reap exited children, enforce the tracked cap, spawn `argv` directly, and return its PID.
@@ -54,7 +65,6 @@ impl Spawner {
             // Keep spawned clients off the compositor's stdout readiness pipe.
             .stdout(Stdio::null())
             .env("WAYLAND_DISPLAY", &self.env.wayland_display)
-            .env_remove("DISPLAY")
             .env_remove("WAYLAND_SOCKET")
             .env_remove("WAYLAND_DEBUG")
             .env_remove("SWAYSOCK")
@@ -64,6 +74,11 @@ impl Spawner {
             .env_remove("LISTEN_FDNAMES");
         #[cfg(feature = "test-input")]
         cmd.env_remove("QTILE_TEST_INPUT");
+        if let Some(display) = &self.x11_display {
+            cmd.env("DISPLAY", display);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
         if let Some(cache) = &self.env.xdg_cache_home {
             cmd.env("XDG_CACHE_HOME", cache);
         }

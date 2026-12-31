@@ -81,6 +81,20 @@ const fn argb_to_color(argb: u32) -> Color32F {
 }
 
 const BACKGROUND: Color32F = argb_to_color(BACKGROUND_ARGB);
+
+#[cfg(feature = "xwayland")]
+pub(crate) struct X11SceneWindow<'a> {
+    pub(crate) id: Option<WindowId>,
+    pub(crate) surface: &'a WlSurface,
+    pub(crate) placement: Placement,
+    pub(crate) focused: bool,
+    pub(crate) layer: Layer,
+}
+
+#[cfg(not(feature = "xwayland"))]
+pub(crate) struct X11SceneWindow<'a> {
+    _marker: std::marker::PhantomData<&'a ()>,
+}
 const BORDER_FOCUS: Color32F = argb_to_color(BORDER_FOCUS_ARGB);
 const BORDER_NORMAL: Color32F = argb_to_color(BORDER_NORMAL_ARGB);
 
@@ -244,6 +258,22 @@ impl Scene {
         R: Renderer + ImportAll,
         R::TextureId: Clone + 'static,
     {
+        self.render_with_x11(renderer, target, age, windows, &[], allow)
+    }
+
+    pub(crate) fn render_with_x11<R>(
+        &mut self,
+        renderer: &mut R,
+        target: &mut R::Framebuffer<'_>,
+        age: usize,
+        windows: &Windows,
+        x11: &[X11SceneWindow<'_>],
+        allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
+    ) -> Result<(bool, RenderElementStates), damage::Error<R::Error>>
+    where
+        R: Renderer + ImportAll,
+        R::TextureId: Clone + 'static,
+    {
         let bounds = crate::outputs::logical_size(self.size, self.scale, self.transform)
             .unwrap_or(self.size)
             .dimensions();
@@ -252,67 +282,55 @@ impl Scene {
             visible
                 .iter()
                 .any(|w| w.id == *id && w.placement.border > 0)
+                || {
+                    #[cfg(feature = "xwayland")]
+                    {
+                        x11.iter()
+                            .any(|w| w.id == Some(*id) && w.placement.border > 0)
+                    }
+                    #[cfg(not(feature = "xwayland"))]
+                    {
+                        let _ = x11;
+                        false
+                    }
+                }
         });
         let mut layers: [Vec<SceneElement<R>>; Layer::COUNT] = array::from_fn(|_| Vec::new());
         // Phase 2 layer-shell, popups, drag icon, and session-lock modules insert into their slots.
-        let scale = self.scale;
-        let out_scale = Scale::from(scale);
         let origin = self.origin;
-        for win in &visible {
-            let Some(slot) = layers.get_mut(Layer::Layout as usize) else {
-                continue;
-            };
-            let (content, strips) = window_rects_at(win.placement, origin, bounds);
-            if win.placement.border > 0 {
-                let color = if win.focused {
-                    BORDER_FOCUS
-                } else {
-                    BORDER_NORMAL
-                };
-                let bufs = self.borders.entry(win.id).or_default();
-                for (buf, rect) in bufs.iter_mut().zip(strips) {
-                    if let Some(rect) = rect {
-                        buf.update((rect.size.w, rect.size.h), color);
-                        slot.push(
-                            SolidColorRenderElement::from_buffer(
-                                buf,
-                                to_physical_point((rect.loc.x, rect.loc.y), scale),
-                                scale,
-                                1.0,
-                                Kind::Unspecified,
-                            )
-                            .into(),
-                        );
-                    }
-                }
-            }
-            let Some(content) = content else {
-                continue;
-            };
-            let bbox = || bbox_from_surface_tree(win.surface, (0, 0)).loc.into();
-            let (gx, gy) = win.origin.unwrap_or_else(bbox);
-            let b = i64::from(win.placement.border);
-            let sx = i64::from(win.placement.x) - i64::from(origin.0) + b - i64::from(gx);
-            let sy = i64::from(win.placement.y) - i64::from(origin.1) + b - i64::from(gy);
-            let (Ok(sx), Ok(sy)) = (i32::try_from(sx), i32::try_from(sy)) else {
-                continue;
-            };
-            let tree: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+        // shortcut: draws X11 before Wayland in Layer::Layout, unify with Core Z-order when Phase 3 floating windows land.
+        for win in x11 {
+            #[cfg(feature = "xwayland")]
+            self.push_elem(
+                &mut layers,
+                win.layer,
                 renderer,
+                origin,
+                bounds,
+                win.id,
                 win.surface,
-                to_physical_point((sx, sy), scale),
-                scale,
-                1.0,
-                Kind::Unspecified,
+                win.placement,
+                None,
+                win.focused,
+                allow,
             );
-            let content_phys = to_physical_rect(content, scale);
-            for elem in tree {
-                if let Some(cropped) = CropRenderElement::from_element(elem, scale, content_phys)
-                    && allow(&cropped, out_scale)
-                {
-                    slot.push(cropped.into());
-                }
-            }
+            #[cfg(not(feature = "xwayland"))]
+            let _ = (win, &mut layers);
+        }
+        for win in &visible {
+            self.push_elem(
+                &mut layers,
+                Layer::Layout,
+                renderer,
+                origin,
+                bounds,
+                Some(win.id),
+                win.surface,
+                win.placement,
+                win.origin,
+                win.focused,
+                allow,
+            );
         }
         let elements: Vec<SceneElement<R>> = layers
             .into_iter()
@@ -329,28 +347,118 @@ impl Scene {
         }
         Ok((false, result.states))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_elem<R>(
+        &mut self,
+        layers: &mut [Vec<SceneElement<R>>; Layer::COUNT],
+        layer: Layer,
+        renderer: &mut R,
+        origin: (i32, i32),
+        bounds: (i32, i32),
+        id: Option<WindowId>,
+        surface: &WlSurface,
+        placement: Placement,
+        cached_origin: Option<(i32, i32)>,
+        focused: bool,
+        allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
+    ) where
+        R: Renderer + ImportAll,
+        R::TextureId: Clone + 'static,
+    {
+        let Some(slot) = layers.get_mut(layer as usize) else {
+            return;
+        };
+        let scale = self.scale;
+        let out_scale = Scale::from(scale);
+        let (content, strips) = window_rects_at(placement, origin, bounds);
+        if let Some(id) = id
+            && placement.border > 0
+        {
+            let color = if focused { BORDER_FOCUS } else { BORDER_NORMAL };
+            let bufs = self.borders.entry(id).or_default();
+            for (buf, rect) in bufs.iter_mut().zip(strips) {
+                if let Some(rect) = rect {
+                    buf.update((rect.size.w, rect.size.h), color);
+                    slot.push(
+                        SolidColorRenderElement::from_buffer(
+                            buf,
+                            to_physical_point((rect.loc.x, rect.loc.y), scale),
+                            scale,
+                            1.0,
+                            Kind::Unspecified,
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+        let Some(content) = content else {
+            return;
+        };
+        let (gx, gy) =
+            cached_origin.unwrap_or_else(|| bbox_from_surface_tree(surface, (0, 0)).loc.into());
+        let b = i64::from(placement.border);
+        let sx = i64::from(placement.x) - i64::from(origin.0) + b - i64::from(gx);
+        let sy = i64::from(placement.y) - i64::from(origin.1) + b - i64::from(gy);
+        let (Ok(sx), Ok(sy)) = (i32::try_from(sx), i32::try_from(sy)) else {
+            return;
+        };
+        let tree: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+            renderer,
+            surface,
+            to_physical_point((sx, sy), scale),
+            scale,
+            1.0,
+            Kind::Unspecified,
+        );
+        let content_phys = to_physical_rect(content, scale);
+        for elem in tree {
+            if let Some(cropped) = CropRenderElement::from_element(elem, scale, content_phys)
+                && allow(&cropped, out_scale)
+            {
+                slot.push(cropped.into());
+            }
+        }
+    }
 }
 
 /// Deliver pending frame callbacks to surfaces presented in the last frame.
 pub(crate) fn send_frames(windows: &Windows, shown: &RenderElementStates, elapsed: Duration) {
     let millis = elapsed.as_millis() as u32;
     for win in windows.visible_top_down() {
-        compositor::with_surface_tree_downward(
-            win.surface,
-            (),
-            |_, _, &()| TraversalAction::DoChildren(()),
-            |surface, states, &()| {
-                if !shown.element_was_presented(surface) {
-                    return;
-                }
-                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
-                for callback in attrs.current().frame_callbacks.drain(..) {
-                    callback.done(millis);
-                }
-            },
-            |_, _, &()| true,
-        );
+        send_surface_frames(win.surface, shown, millis);
     }
+}
+
+#[cfg(feature = "xwayland")]
+pub(crate) fn send_x11_frames(
+    x11: &[X11SceneWindow<'_>],
+    shown: &RenderElementStates,
+    elapsed: Duration,
+) {
+    let millis = elapsed.as_millis() as u32;
+    for win in x11 {
+        send_surface_frames(win.surface, shown, millis);
+    }
+}
+
+fn send_surface_frames(surface: &WlSurface, shown: &RenderElementStates, millis: u32) {
+    compositor::with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |surface, states, &()| {
+            if !shown.element_was_presented(surface) {
+                return;
+            }
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            for callback in attrs.current().frame_callbacks.drain(..) {
+                callback.done(millis);
+            }
+        },
+        |_, _, &()| true,
+    );
 }
 
 #[cfg(test)]

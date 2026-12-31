@@ -1,4 +1,4 @@
-use qtile_config::{Config, GeneralConfig, InputConfig};
+use qtile_config::{Config, GeneralConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
@@ -15,15 +15,16 @@ pub enum Backend {
     Drm,
 }
 
-type BuiltSession = (
+type SessionBundle = (
     Vec<OutputSize>,
     Core,
     KeyMatcher<KeyAction>,
     GeneralConfig,
     BTreeMap<String, InputConfig>,
+    WaylandConfig,
 );
 
-fn build_session(config: Config, root: Option<&Path>) -> Result<BuiltSession, String> {
+fn build_session(config: Config, root: Option<&Path>) -> Result<SessionBundle, String> {
     let screens = config.screens.clone();
     let inputs = config.inputs.clone();
     let prepared = qtile_wayland::reload::prepare(config, root)?;
@@ -31,46 +32,90 @@ fn build_session(config: Config, root: Option<&Path>) -> Result<BuiltSession, St
         Some(path) => format!("{}: invalid groups", path.display()),
         None => "invalid groups".to_owned(),
     })?;
-    Ok((screens, core, prepared.keys, prepared.general, inputs))
+    Ok((
+        screens,
+        core,
+        prepared.keys,
+        prepared.general,
+        inputs,
+        prepared.wayland,
+    ))
+}
+
+fn load_session(
+    path: &Path,
+    fallback: OutputSize,
+) -> Result<(SessionBundle, Option<String>), String> {
+    let (config, load_err) = qtile_config::load_or_default(path, fallback);
+    if let Some(err) = load_err {
+        return Ok((build_session(config, None)?, Some(err)));
+    }
+    match build_session(config, Some(path)) {
+        Ok(built) => Ok((built, None)),
+        Err(err) => Ok((
+            build_session(Config::safe_default(fallback), None)?,
+            Some(err),
+        )),
+    }
 }
 
 pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
     let fallback =
         OutputSize::new(FALLBACK_WIDTH, FALLBACK_HEIGHT).ok_or("invalid fallback screen")?;
-    let (config, load_err) = qtile_config::load_or_default(path, fallback);
-    let (screens, core, keys, general, inputs) = match load_err {
-        Some(err) => {
-            qtile_wayland::reload::log_startup_error(&err);
-            build_session(config, None)?
-        }
-        None => match build_session(config, Some(path)) {
-            Ok(built) => built,
-            Err(err) => {
-                qtile_wayland::reload::log_startup_error(&err);
-                build_session(Config::safe_default(fallback), None)?
-            }
-        },
-    };
+    let ((screens, core, keys, general, inputs, wayland), startup_err) =
+        load_session(path, fallback)?;
+    if let Some(err) = startup_err {
+        qtile_wayland::reload::log_startup_error(&err);
+    }
     let config_path = path.to_path_buf();
     let ready = io::stdout().lock();
     match backend {
         Backend::Nested => {
             let primary = *screens.first().ok_or("missing screen")?;
+            let _ = wayland;
             qtile_wayland::nested::run(primary, core, keys, general, config_path, ready)
         }
         Backend::Headless => {
-            qtile_wayland::display::run(&screens, core, keys, general, config_path, ready)
+            qtile_wayland::display::run(&screens, core, keys, general, wayland, config_path, ready)
         }
         Backend::Drm => {
             #[cfg(feature = "drm")]
             {
+                let _ = wayland;
                 qtile_wayland::drm::run(core, keys, general, inputs, config_path, ready)
             }
             #[cfg(not(feature = "drm"))]
             {
-                let _ = (core, keys, general, inputs, config_path, ready);
+                let _ = (core, keys, general, inputs, wayland, config_path, ready);
                 Err("DRM backend is not enabled in this build (rebuild with --features drm)".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn invalid_config_falls_back_to_safe_default_xwayland_true() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bad.toml");
+        // Valid TOML with xwayland = false, but fails validate_keys on the unknown XKB symbol.
+        fs::write(
+            &path,
+            "[[screen]]\nwidth = 800\nheight = 600\n\
+             [[group]]\nname = \"a\"\n\
+             [[layout]]\ntype = \"max\"\n\
+             [wayland]\nxwayland = false\n\
+             [[key]]\nbind = \"mod4+NotARealKey\"\nrun = [{ cmd = \"root.next_layout\" }]\n",
+        )?;
+        let fallback =
+            OutputSize::new(FALLBACK_WIDTH, FALLBACK_HEIGHT).ok_or("invalid fallback screen")?;
+        let ((_, _, _, _, _, wayland), err) = load_session(&path, fallback)?;
+        assert!(err.is_some());
+        assert!(wayland.xwayland);
+        Ok(())
     }
 }

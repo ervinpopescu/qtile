@@ -6,25 +6,112 @@ pub(crate) mod touch;
 use crate::{display::State, seat, xdg};
 use qtile_core::{Effect, Event, Rect, WindowId};
 use smithay::{
-    backend::input::{Device, DeviceCapability, InputBackend, InputEvent, KeyboardKeyEvent},
+    backend::input::{
+        Device, DeviceCapability, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
+    },
     desktop::{
         WindowSurfaceType,
         utils::{bbox_from_surface_tree, under_from_surface_tree},
     },
+    input::{
+        Seat,
+        keyboard::{KeyboardTarget, KeysymHandle, ModifiersState},
+    },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Point, SERIAL_COUNTER},
+    utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial},
 };
 
 /// Focus target abstraction shared across input routing and future shell/lock/X11 tracks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FocusTarget {
     Wayland(WlSurface),
+    #[cfg(feature = "xwayland")]
+    X11 {
+        x11: Box<smithay::xwayland::X11Surface>,
+        wl: WlSurface,
+    },
 }
 
 impl FocusTarget {
     pub(crate) fn surface(&self) -> &WlSurface {
         match self {
             Self::Wayland(surface) => surface,
+            #[cfg(feature = "xwayland")]
+            Self::X11 { wl, .. } => wl,
+        }
+    }
+}
+
+impl smithay::wayland::seat::WaylandFocus for FocusTarget {
+    fn wl_surface(&self) -> Option<std::borrow::Cow<'_, WlSurface>> {
+        Some(std::borrow::Cow::Borrowed(self.surface()))
+    }
+}
+
+impl IsAlive for FocusTarget {
+    fn alive(&self) -> bool {
+        match self {
+            Self::Wayland(surface) => surface.alive(),
+            #[cfg(feature = "xwayland")]
+            Self::X11 { x11, wl } => x11.alive() && wl.alive(),
+        }
+    }
+}
+
+impl KeyboardTarget<State> for FocusTarget {
+    fn enter(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        keys: Vec<KeysymHandle<'_>>,
+        serial: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
+            #[cfg(feature = "xwayland")]
+            Self::X11 { x11, .. } => KeyboardTarget::enter(x11.as_ref(), seat, data, keys, serial),
+        }
+    }
+
+    fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::leave(s, seat, data, serial),
+            #[cfg(feature = "xwayland")]
+            Self::X11 { x11, .. } => KeyboardTarget::leave(x11.as_ref(), seat, data, serial),
+        }
+    }
+
+    fn key(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        key: KeysymHandle<'_>,
+        state: KeyState,
+        serial: Serial,
+        time: u32,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::key(s, seat, data, key, state, serial, time),
+            #[cfg(feature = "xwayland")]
+            Self::X11 { x11, .. } => {
+                KeyboardTarget::key(x11.as_ref(), seat, data, key, state, serial, time)
+            }
+        }
+    }
+
+    fn modifiers(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        modifiers: ModifiersState,
+        serial: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::modifiers(s, seat, data, modifiers, serial),
+            #[cfg(feature = "xwayland")]
+            Self::X11 { x11, .. } => {
+                KeyboardTarget::modifiers(x11.as_ref(), seat, data, modifiers, serial)
+            }
         }
     }
 }
@@ -51,6 +138,42 @@ fn contains_point(r: Rect, p: Point<f64, Logical>) -> bool {
         && p.y < f64::from(r.y) + f64::from(h)
 }
 
+type SurfaceHit = (WlSurface, Point<f64, Logical>);
+
+fn hit_placement(
+    surface: &WlSurface,
+    placement: qtile_core::layout::Placement,
+    cached_origin: Option<(i32, i32)>,
+    location: Point<f64, Logical>,
+) -> Option<Option<SurfaceHit>> {
+    let (pw, ph) = placement.size.dimensions();
+    let b = i64::from(placement.border);
+    let (x0, y0) = (i64::from(placement.x) + b, i64::from(placement.y) + b);
+    let (x1, y1) = (x0 + i64::from(pw), y0 + i64::from(ph));
+    let in_content = location.x >= x0 as f64
+        && location.x < x1 as f64
+        && location.y >= y0 as f64
+        && location.y < y1 as f64;
+    if in_content {
+        let (gx, gy) =
+            cached_origin.unwrap_or_else(|| bbox_from_surface_tree(surface, (0, 0)).loc.into());
+        let (Ok(sx), Ok(sy)) = (
+            i32::try_from(x0 - i64::from(gx)),
+            i32::try_from(y0 - i64::from(gy)),
+        ) else {
+            return None;
+        };
+        return under_from_surface_tree(surface, location, (sx, sy), WindowSurfaceType::ALL)
+            .map(|(s, o)| Some((s, o.to_f64())));
+    }
+    let in_border = b > 0
+        && location.x >= (x0 - b) as f64
+        && location.x < (x1 + b) as f64
+        && location.y >= (y0 - b) as f64
+        && location.y < (y1 + b) as f64;
+    in_border.then_some(None)
+}
+
 /// Hit-test mapped windows in descending Z-order across all outputs.
 ///
 /// Returns `(surface_hit, window_for_click_focus)`, allowing border clicks to focus
@@ -63,45 +186,36 @@ pub(crate) fn hit_test(
     if !outputs.is_empty() && !outputs.iter().any(|&r| contains_point(r, location)) {
         return (None, None);
     }
-    for win in state.windows.visible_top_down() {
-        let (pw, ph) = win.placement.size.dimensions();
-        let b = i64::from(win.placement.border);
-        let x0 = i64::from(win.placement.x) + b;
-        let y0 = i64::from(win.placement.y) + b;
-        let x1 = x0 + i64::from(pw);
-        let y1 = y0 + i64::from(ph);
-        let in_content = location.x >= x0 as f64
-            && location.x < x1 as f64
-            && location.y >= y0 as f64
-            && location.y < y1 as f64;
-        if in_content {
-            let (gx, gy) = win
-                .origin
-                .unwrap_or_else(|| bbox_from_surface_tree(win.surface, (0, 0)).loc.into());
-            let (Ok(sx), Ok(sy)) = (
-                i32::try_from(x0 - i64::from(gx)),
-                i32::try_from(y0 - i64::from(gy)),
-            ) else {
+    // shortcut: hit-tests X11 before Wayland in Layer::Layout, unify with Core Z-order when Phase 3 floating windows land.
+    #[cfg(feature = "xwayland")]
+    for layer in [
+        crate::render::Layer::BringToFront,
+        crate::render::Layer::Layout,
+    ] {
+        let is_override = layer == crate::render::Layer::BringToFront;
+        for win in state.xwayland.windows.scene_windows() {
+            if win.layer != layer {
+                continue;
+            }
+            let Some(hit) = hit_placement(win.surface, win.placement, None, location) else {
                 continue;
             };
-            if let Some((surface, origin)) =
-                under_from_surface_tree(win.surface, location, (sx, sy), WindowSurfaceType::ALL)
-            {
-                return (
-                    Some(Hit {
-                        target: FocusTarget::Wayland(surface),
-                        origin: origin.to_f64(),
-                    }),
-                    Some(win.id),
-                );
-            }
-        } else if location.x >= (x0 - b) as f64
-            && location.x < (x1 + b) as f64
-            && location.y >= (y0 - b) as f64
-            && location.y < (y1 + b) as f64
-        {
-            // Upper window borders are opaque; stop before lower-Z windows.
-            return (None, Some(win.id));
+            let target = hit.and_then(|(s, origin)| {
+                let target = state.xwayland.windows.hit_target(is_override, win.id, &s)?;
+                Some(Hit { target, origin })
+            });
+            return (target, if is_override { None } else { win.id });
+        }
+    }
+    for win in state.windows.visible_top_down() {
+        if let Some(hit) = hit_placement(win.surface, win.placement, win.origin, location) {
+            return (
+                hit.map(|(s, origin)| Hit {
+                    target: FocusTarget::Wayland(s),
+                    origin,
+                }),
+                Some(win.id),
+            );
         }
     }
     (None, None)

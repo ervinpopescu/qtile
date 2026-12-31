@@ -1,5 +1,8 @@
 //! Logical keyboard seat, keybinding dispatch, XKB keymap and data device manager.
-use crate::display::{self, Peer, State};
+use crate::{
+    display::{self, Peer, State},
+    input::FocusTarget,
+};
 use qtile_core::{
     Core,
     command::Map,
@@ -28,7 +31,7 @@ use smithay::{
             wl_surface::WlSurface,
         },
     },
-    utils::SERIAL_COUNTER,
+    utils::{IsAlive, SERIAL_COUNTER},
 };
 use std::{collections::BTreeSet, error::Error, os::fd::AsFd, sync::Mutex};
 
@@ -174,11 +177,15 @@ fn is_surface_alive(surface: &WlSurface) -> bool {
             .unwrap_or(false)
 }
 
+fn is_target_alive(target: &FocusTarget) -> bool {
+    target.alive() && is_surface_alive(target.surface())
+}
+
 pub(crate) fn clear_dead_focus(state: &mut State) {
     if let Some(keyboard) = state.seat.seat.get_keyboard()
         && keyboard
             .current_focus()
-            .is_some_and(|s| !is_surface_alive(&s))
+            .is_some_and(|t| !is_target_alive(&t))
     {
         keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
         // Smithay 0.7.1 skips focus_changed when clearing focus.
@@ -233,7 +240,7 @@ fn active_layout(core: &Core) -> Option<&'static str> {
 }
 
 fn sync_modifiers(state: &mut State, keyboard: &KeyboardHandle<State>) {
-    if let Some(focus) = keyboard.current_focus().filter(is_surface_alive) {
+    if let Some(focus) = keyboard.current_focus().filter(is_target_alive) {
         let seat = state.seat.seat.clone();
         let mods = keyboard.modifier_state();
         focus.modifiers(&seat, state, mods, SERIAL_COUNTER.next_serial());
@@ -434,7 +441,7 @@ pub(crate) fn parse_test_event(line: &str, time: u32) -> Result<SeatEvent, Strin
 }
 
 impl SeatHandler for State {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = FocusTarget;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -442,8 +449,13 @@ impl SeatHandler for State {
         &mut self.seat.state
     }
 
-    fn focus_changed(&mut self, _: &Seat<Self>, focused: Option<&WlSurface>) {
-        let focus = focused.and_then(|s| self.display.get_client(s.id()).ok().map(|c| c.id()));
+    fn focus_changed(&mut self, _: &Seat<Self>, focused: Option<&FocusTarget>) {
+        let focus = focused.and_then(|t| {
+            self.display
+                .get_client(t.surface().id())
+                .ok()
+                .map(|c| c.id())
+        });
         self.seat.set_clipboard_focus(&self.display, focus);
     }
 }
@@ -499,8 +511,9 @@ impl Dispatch<WlDataDevice, ()> for State {
     ) {
         if let wl_data_device::Request::SetSelection { source, .. } = request {
             let focused = state.seat.seat.get_keyboard().is_some_and(|kb| {
-                kb.current_focus()
-                    .is_some_and(|s| s.is_alive() && s.id().same_client_as(&resource.id()))
+                kb.current_focus().is_some_and(|t| {
+                    t.surface().is_alive() && t.surface().id().same_client_as(&resource.id())
+                })
             });
             if focused {
                 state.seat.set_selection(dh, source);
