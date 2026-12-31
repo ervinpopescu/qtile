@@ -6,6 +6,7 @@
 
 pub(crate) mod foreign_toplevel;
 pub(crate) mod pointer_constraints;
+mod virtual_input;
 pub(crate) mod workspace;
 
 use crate::display::State;
@@ -27,6 +28,7 @@ pub(crate) struct Protocols {
     #[allow(dead_code)] // Keeps the registered zwp_pointer_constraints_v1 global handle.
     constraints: PointerConstraintsState,
     pub(crate) active_constraint: Option<pointer_constraints::ActiveConstraint>,
+    pub(crate) virtual_input: virtual_input::VirtualInputState,
 }
 
 impl Protocols {
@@ -40,6 +42,10 @@ impl Protocols {
             relative_pointer,
             constraints,
             active_constraint: None,
+            virtual_input: virtual_input::VirtualInputState::new(
+                display,
+                virtual_input::allow_all_clients,
+            ),
         }
     }
 
