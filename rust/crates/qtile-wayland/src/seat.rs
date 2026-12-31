@@ -317,7 +317,10 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
                 let syms = handle.raw_syms();
                 saw_non_mod_press =
                     syms.is_empty() || syms.iter().any(|s| !keyboard::is_modifier_keysym(s.raw()));
-                if state.seat.exclusive_layer || shortcuts_inhibit::is_inhibited(state) {
+                if state.seat.exclusive_layer
+                    || crate::proto::layer_shell::has_exclusive_keyboard(state)
+                    || shortcuts_inhibit::is_inhibited(state)
+                {
                     return FilterResult::Forward;
                 }
                 let mods = to_modifiers(mods);

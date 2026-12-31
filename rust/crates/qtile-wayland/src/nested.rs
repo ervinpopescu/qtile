@@ -287,6 +287,10 @@ impl Presenter {
         } else {
             0
         };
+        if let Some(id) = state.outputs.primary_id() {
+            let layers = crate::proto::layer_shell::render_items(state, id);
+            self.scene.set_layers(layers);
+        }
         let cursor = pointer_pos.map(|pos| (&mut state.cursor, pos));
         let (damaged, shown) = backend.draw(&mut self.scene, age, &state.windows, cursor)?;
         if damaged {
@@ -300,12 +304,9 @@ impl Presenter {
             }
         }
         self.has_frame = true;
-        render::send_frames(
-            &state.windows,
-            state.cursor.live_surface(),
-            &shown,
-            self.start.elapsed(),
-        );
+        let elapsed = self.start.elapsed();
+        render::send_frames(&state.windows, state.cursor.live_surface(), &shown, elapsed);
+        render::send_layer_frames(self.scene.layers(), &shown, elapsed);
         Ok(damaged)
     }
 }

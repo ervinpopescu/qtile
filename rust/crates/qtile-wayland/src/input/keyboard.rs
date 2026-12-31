@@ -148,6 +148,7 @@ fn repeat_blocked(state: &State) -> bool {
     state.seat.keyboard.rate == 0
         || state.core.is_locked()
         || state.seat.exclusive_layer
+        || crate::proto::layer_shell::has_exclusive_keyboard(state)
         || shortcuts_inhibit::is_inhibited(state)
 }
 

@@ -191,7 +191,54 @@ fn hit_placement(
     in_border.then_some(None)
 }
 
-/// Hit-test mapped windows in descending Z-order across all outputs.
+fn hit_layer_popups(
+    state: &State,
+    layer: crate::render::Layer,
+    location: Point<f64, Logical>,
+) -> Option<Hit> {
+    for (root, (lx, ly)) in crate::proto::layer_shell::hit_targets(state, layer) {
+        for (popup, rel) in PopupManager::popups_for_surface(&root) {
+            let loc = popup.geometry().loc;
+            let px = i64::from(lx) + i64::from(rel.x) - i64::from(loc.x);
+            let py = i64::from(ly) + i64::from(rel.y) - i64::from(loc.y);
+            let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) else {
+                continue;
+            };
+            if let Some((surface, origin)) = under_from_surface_tree(
+                popup.wl_surface(),
+                location,
+                (px, py),
+                WindowSurfaceType::ALL,
+            ) {
+                return Some(Hit {
+                    target: FocusTarget::Wayland(surface),
+                    origin: origin.to_f64(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn hit_layer_surfaces(
+    state: &State,
+    layer: crate::render::Layer,
+    location: Point<f64, Logical>,
+) -> Option<Hit> {
+    for (root, (lx, ly)) in crate::proto::layer_shell::hit_targets(state, layer) {
+        if let Some((surface, origin)) =
+            under_from_surface_tree(&root, location, (lx, ly), WindowSurfaceType::ALL)
+        {
+            return Some(Hit {
+                target: FocusTarget::Wayland(surface),
+                origin: origin.to_f64(),
+            });
+        }
+    }
+    None
+}
+
+/// Hit-test mapped layer surfaces and windows in descending Z-order across all outputs.
 ///
 /// Returns `(surface_hit, window_for_click_focus)`, allowing border clicks to focus
 /// without sending surface-local pointer events outside client content.
@@ -199,9 +246,22 @@ pub(crate) fn hit_test(
     state: &State,
     location: Point<f64, Logical>,
 ) -> (Option<Hit>, Option<WindowId>) {
+    if state.core.is_locked() {
+        return (None, None);
+    }
     let outputs = output_rects(state);
     if !outputs.is_empty() && !outputs.iter().any(|&r| contains_point(r, location)) {
         return (None, None);
+    }
+    // Match render.rs 12-layer Z-order: Overlay -> Top (+ lower-layer popups) -> Windows -> Bottom -> Background.
+    if let Some(hit) = hit_layer_popups(state, crate::render::Layer::Overlay, location)
+        .or_else(|| hit_layer_surfaces(state, crate::render::Layer::Overlay, location))
+        .or_else(|| hit_layer_popups(state, crate::render::Layer::Top, location))
+        .or_else(|| hit_layer_popups(state, crate::render::Layer::Bottom, location))
+        .or_else(|| hit_layer_popups(state, crate::render::Layer::Background, location))
+        .or_else(|| hit_layer_surfaces(state, crate::render::Layer::Top, location))
+    {
+        return (Some(hit), None);
     }
     for win in state.windows.visible_top_down() {
         for (popup, rel) in PopupManager::popups_for_surface(win.surface) {
@@ -258,7 +318,66 @@ pub(crate) fn hit_test(
             );
         }
     }
-    (None, None)
+    let lower = hit_layer_surfaces(state, crate::render::Layer::Bottom, location)
+        .or_else(|| hit_layer_surfaces(state, crate::render::Layer::Background, location));
+    (lower, None)
+}
+
+/// Apply click focus across `OnDemand` layer surfaces and managed windows.
+pub(crate) fn on_pointer_press(state: &mut State, location: Point<f64, Logical>) {
+    if state.core.is_locked() || crate::proto::layer_shell::has_exclusive_keyboard(state) {
+        return;
+    }
+    let (hit, win_id) = hit_test(state, location);
+    if let Some(ref h) = hit
+        && crate::proto::layer_shell::is_on_demand_surface(state, h.target.surface())
+    {
+        let surf = h.target.surface().clone();
+        if let Some(kb) = state.seat.seat.get_keyboard()
+            && kb.current_focus().as_ref().map(|f| f.surface()) != Some(&surf)
+        {
+            crate::proto::popup::dismiss_for_focus_change(state, Some(&surf));
+            kb.set_focus(
+                state,
+                Some(FocusTarget::Wayland(surf)),
+                SERIAL_COUNTER.next_serial(),
+            );
+        }
+        return;
+    }
+    let kb_on_layer = state
+        .seat
+        .seat
+        .get_keyboard()
+        .and_then(|kb| kb.current_focus())
+        .is_some_and(|s| crate::proto::layer_shell::is_on_demand_surface(state, s.surface()));
+    if let Some(id) = win_id {
+        if state.core.focus() != Some(id) {
+            focus_window(state, id, state.seat.general.bring_front_click);
+        } else if kb_on_layer {
+            let win = state
+                .windows
+                .visible_top_down()
+                .find(|w| w.id == id)
+                .map(|w| FocusTarget::Wayland(w.surface.clone()));
+            if let Some(kb) = state.seat.seat.get_keyboard() {
+                kb.set_focus(state, win, SERIAL_COUNTER.next_serial());
+            }
+        }
+    } else if kb_on_layer {
+        let win = state
+            .windows
+            .visible_top_down()
+            .find(|w| w.focused)
+            .map(|w| FocusTarget::Wayland(w.surface.clone()));
+        let clear = win.is_none();
+        if let Some(kb) = state.seat.seat.get_keyboard() {
+            kb.set_focus(state, win, SERIAL_COUNTER.next_serial());
+        }
+        if clear {
+            state.seat.set_clipboard_focus(&state.display, None);
+        }
+    }
 }
 
 /// Focus a window in `Core` without warping, optionally raising it on click.

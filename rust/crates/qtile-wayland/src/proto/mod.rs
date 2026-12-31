@@ -8,6 +8,7 @@ pub(crate) mod activation;
 pub(crate) mod bell;
 pub(crate) mod decoration;
 pub(crate) mod foreign_toplevel;
+pub(crate) mod layer_shell;
 pub(crate) mod output_power;
 pub(crate) mod pointer_constraints;
 pub(crate) mod popup;
@@ -46,6 +47,7 @@ pub(crate) struct Protocols {
     pub(crate) popups: popup::PopupState,
     pub(crate) decoration: decoration::DecorationState,
     pub(crate) activation: activation::ActivationState,
+    pub(crate) layer_shell: layer_shell::LayerShellState,
     #[allow(dead_code)] // Keeps the registered xdg_system_bell_v1 global handle.
     pub(crate) bell: bell::BellState,
 }
@@ -71,6 +73,7 @@ impl Protocols {
             popups: popup::PopupState::default(),
             decoration: decoration::DecorationState::new(display),
             activation: activation::ActivationState::new(display),
+            layer_shell: layer_shell::LayerShellState::new(display),
             bell: bell::BellState::new(display),
         }
     }
@@ -84,6 +87,7 @@ impl Protocols {
 
 /// Hook called from `CompositorHandler::commit` after buffer and shell commit handling.
 pub(crate) fn on_commit(state: &mut State, surface: &WlSurface) {
+    layer_shell::on_commit(state, surface);
     popup::on_commit(state, surface);
 }
 

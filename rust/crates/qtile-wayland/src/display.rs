@@ -256,6 +256,7 @@ impl State {
         self.sync_workspaces();
         input::apply_effects(self, &effects);
         crate::proto::pointer_constraints::sync_active(self);
+        crate::proto::layer_shell::on_outputs_changed(self);
         self.dirty = true;
     }
 
@@ -325,6 +326,7 @@ impl State {
             );
         }
         self.proto.on_output_removed(id);
+        crate::proto::layer_shell::on_output_removed(self, id, &removed);
         self.sync_outputs();
         true
     }
@@ -1138,6 +1140,7 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
     drain_dead_clients(display, state);
     loop {
         xdg::reap_dead(state);
+        crate::proto::layer_shell::cleanup(state);
         state.sync_surface_outputs();
         crate::proto::pointer_constraints::sync_active(state);
         seat::clear_dead_focus(state);

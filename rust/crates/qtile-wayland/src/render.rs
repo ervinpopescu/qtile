@@ -167,6 +167,12 @@ pub(crate) fn clamp_geometry_origin(surface: &WlSurface) -> Option<(i32, i32)> {
     Some(hit.unwrap_or(bbox).loc.into())
 }
 
+pub(crate) struct LayerItem {
+    pub(crate) layer: Layer,
+    pub(crate) surface: WlSurface,
+    pub(crate) origin: (i32, i32),
+}
+
 pub(crate) struct Scene {
     size: OutputSize,
     origin: (i32, i32),
@@ -174,6 +180,7 @@ pub(crate) struct Scene {
     transform: Transform,
     tracker: OutputDamageTracker,
     borders: BTreeMap<WindowId, [SolidColorBuffer; 4]>,
+    layers: Vec<LayerItem>,
     damage: Vec<Rect>,
 }
 
@@ -216,6 +223,7 @@ impl Scene {
             transform,
             tracker: OutputDamageTracker::new(size.dimensions(), scale, transform),
             borders: BTreeMap::new(),
+            layers: Vec::new(),
             damage: Vec::new(),
         }
     }
@@ -244,6 +252,15 @@ impl Scene {
             self.tracker = OutputDamageTracker::new(size.dimensions(), scale, transform);
             self.damage.clear();
         }
+    }
+
+    /// Replace the layer-shell snapshot rendered by the next `render` call.
+    pub(crate) fn set_layers(&mut self, layers: Vec<LayerItem>) {
+        self.layers = layers;
+    }
+
+    pub(crate) fn layers(&self) -> &[LayerItem] {
+        &self.layers
     }
 
     /// Damage rectangles drawn by the most recent `render` call, in top-left physical coords.
@@ -305,11 +322,64 @@ impl Scene {
                 }
         });
         let mut layers: [Vec<SceneElement<R>>; Layer::COUNT] = array::from_fn(|_| Vec::new());
-        // Phase 2 layer-shell, drag icon, and session-lock modules insert into their slots.
         let scale = self.scale;
         let out_scale = Scale::from(scale);
         let origin = self.origin;
         let out_phys = to_physical_rect(Rectangle::from_size(bounds.into()), scale);
+        // Push layer popups before layer surfaces within each slot so popups stay on top.
+        // Popups on Background/Bottom render on Top, matching baseline qw/layer-view.c.
+        for item in &self.layers {
+            let popup_slot = match item.layer {
+                Layer::Background | Layer::Bottom => Layer::Top,
+                other => other,
+            };
+            for (popup, rel) in PopupManager::popups_for_surface(&item.surface) {
+                let loc = popup.geometry().loc;
+                let px = i64::from(item.origin.0) + i64::from(rel.x) - i64::from(loc.x);
+                let py = i64::from(item.origin.1) + i64::from(rel.y) - i64::from(loc.y);
+                let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) else {
+                    continue;
+                };
+                let ptree: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+                    renderer,
+                    popup.wl_surface(),
+                    to_physical_point((px, py), scale),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                );
+                if let Some(pslot) = layers.get_mut(popup_slot as usize) {
+                    for elem in ptree {
+                        if let Some(cropped) =
+                            CropRenderElement::from_element(elem, scale, out_phys)
+                            && allow(&cropped, out_scale)
+                        {
+                            pslot.push(cropped.into());
+                        }
+                    }
+                }
+            }
+        }
+        for item in &self.layers {
+            let Some(slot) = layers.get_mut(item.layer as usize) else {
+                continue;
+            };
+            let tree: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+                renderer,
+                &item.surface,
+                to_physical_point(item.origin, scale),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+            for elem in tree {
+                if let Some(cropped) = CropRenderElement::from_element(elem, scale, out_phys)
+                    && allow(&cropped, out_scale)
+                {
+                    slot.push(cropped.into());
+                }
+            }
+        }
         // shortcut: draws X11 before Wayland in Layer::Layout, unify with Core Z-order when Phase 3 floating windows land.
         for win in x11 {
             #[cfg(feature = "xwayland")]
@@ -484,6 +554,21 @@ pub(crate) fn send_frames(
     }
     if let Some(root) = cursor_surface {
         send_surface_frames(root, shown, millis);
+    }
+}
+
+/// Deliver pending frame callbacks to layer surfaces (and their popups) presented last frame.
+pub(crate) fn send_layer_frames(
+    layers: &[LayerItem],
+    shown: &RenderElementStates,
+    elapsed: Duration,
+) {
+    let millis = elapsed.as_millis() as u32;
+    for item in layers {
+        send_surface_frames(&item.surface, shown, millis);
+        for (popup, _) in PopupManager::popups_for_surface(&item.surface) {
+            send_surface_frames(popup.wl_surface(), shown, millis);
+        }
     }
 }
 

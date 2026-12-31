@@ -1,6 +1,6 @@
 //! Pointer motion clamping, focus policy, implicit grabs, axis scroll, and warping.
 
-use super::{contains_point, focus_window, hit_test, output_rects};
+use super::{contains_point, focus_window, hit_test, on_pointer_press, output_rects};
 use crate::{
     display::State,
     proto::pointer_constraints::{self, MotionClamp},
@@ -255,10 +255,7 @@ pub(crate) fn button<B: InputBackend>(state: &mut State, event: B::PointerButton
     let constrained = pointer_constraints::is_active(state);
     // Skip compositor button grabs and focus changes while a pointer constraint is active.
     if !constrained && btn_state == ButtonState::Pressed && !was_grabbed {
-        let (_, win_id) = hit_test(state, pointer.current_location());
-        if let Some(id) = win_id {
-            focus_window(state, id, state.seat.general.bring_front_click);
-        }
+        on_pointer_press(state, pointer.current_location());
     }
     pointer.button(
         state,

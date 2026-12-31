@@ -827,6 +827,8 @@ mod tests {
         c.sync(&mut d, &mut st)?;
         assert_eq!(c.cs.locked, 2);
         let _ = st.core.handle(Event::SessionLock(LockState::Unlocked));
+        // Locked hit_test clears pointer focus on motion; refresh focus after manual unlock.
+        input::pointer::warp(&mut st, ptr.current_location());
         lock.destroy();
         c.sync(&mut d, &mut st)?;
         let lock2 = c.cs.mgr.as_ref().unwrap().lock_pointer(

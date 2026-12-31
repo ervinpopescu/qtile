@@ -70,21 +70,26 @@ fn output_for_placement(state: &State, p: Placement) -> Option<Rect> {
         .or_else(|| entries.first().and_then(|e| e.logical_rect()))
 }
 
+fn root_bounds(state: &State, root: &WlSurface) -> Option<(Placement, Rect)> {
+    if let Some(win) = find_visible(state, root) {
+        let out = output_for_placement(state, win.placement)?;
+        return Some((win.placement, out));
+    }
+    crate::proto::layer_shell::popup_bounds(state, root)
+}
+
 fn unconstrain(state: &State, popup: &PopupSurface, positioner: PositionerState) {
     let kind = popup.clone().into();
     let Ok(root) = find_popup_root_surface(&kind) else {
         return;
     };
-    let Some(win) = find_visible(state, &root) else {
-        return;
-    };
-    let Some(out) = output_for_placement(state, win.placement) else {
+    let Some((placement, out)) = root_bounds(state, &root) else {
         return;
     };
     let nested = get_popup_toplevel_coords(&kind);
-    let b = i64::from(win.placement.border);
-    let win_x = i64::from(win.placement.x) + b + i64::from(nested.x);
-    let win_y = i64::from(win.placement.y) + b + i64::from(nested.y);
+    let b = i64::from(placement.border);
+    let win_x = i64::from(placement.x) + b + i64::from(nested.x);
+    let win_y = i64::from(placement.y) + b + i64::from(nested.y);
     let (ow, oh) = out.size.dimensions();
     let tx = (i64::from(out.x) - win_x).clamp(-POS_BOUND, POS_BOUND) as i32;
     let ty = (i64::from(out.y) - win_y).clamp(-POS_BOUND, POS_BOUND) as i32;
@@ -102,14 +107,20 @@ fn current_positioner(popup: &PopupSurface) -> Option<PositionerState> {
     pos
 }
 
-/// Register a new popup under its visible toplevel root, or dismiss it if detached.
+/// Register a new popup under a visible toplevel/layer root, or park it for `layer.get_popup`.
 pub(crate) fn new_popup(state: &mut State, surface: PopupSurface, positioner: PositionerState) {
+    surface.with_pending_state(|s| s.positioner = positioner);
     let kind = surface.clone().into();
-    let Ok(root) = find_popup_root_surface(&kind) else {
-        surface.send_popup_done();
-        return;
+    let root = match find_popup_root_surface(&kind) {
+        Ok(root) => root,
+        Err(_) => {
+            if state.proto.popups.manager.track_popup(kind).is_err() {
+                surface.send_popup_done();
+            }
+            return;
+        }
     };
-    if find_visible(state, &root).is_none() {
+    if root_bounds(state, &root).is_none() {
         surface.send_popup_done();
         return;
     }
@@ -117,6 +128,28 @@ pub(crate) fn new_popup(state: &mut State, surface: PopupSurface, positioner: Po
     if state.proto.popups.manager.track_popup(kind).is_err() {
         surface.send_popup_done();
     }
+}
+
+/// Bind a parked parentless popup after `zwlr_layer_surface_v1.get_popup`.
+pub(crate) fn attach_layer_popup(state: &mut State, surface: &PopupSurface) {
+    if let Some(pos) = current_positioner(surface) {
+        unconstrain(state, surface, pos);
+    }
+    state.proto.popups.manager.commit(surface.wl_surface());
+    if state
+        .proto
+        .popups
+        .manager
+        .find_popup(surface.wl_surface())
+        .is_none()
+    {
+        let _ = state
+            .proto
+            .popups
+            .manager
+            .track_popup(surface.clone().into());
+    }
+    state.dirty = true;
 }
 
 /// Grab keyboard and pointer for a popup, dismissing any unrelated active grab.
@@ -134,7 +167,9 @@ pub(crate) fn grab(state: &mut State, surface: PopupSurface, seat_res: WlSeat, _
         surface.send_popup_done();
         return;
     };
-    if find_visible(state, &root).is_none() {
+    if root_bounds(state, &root).is_none()
+        || crate::proto::layer_shell::exclusive_focus_surface(state).is_some_and(|ex| ex != root)
+    {
         surface.send_popup_done();
         return;
     }
@@ -191,7 +226,7 @@ pub(crate) fn reposition(
         surface.send_popup_done();
         return;
     };
-    if find_visible(state, &root).is_none() {
+    if root_bounds(state, &root).is_none() {
         surface.send_popup_done();
         return;
     }
@@ -212,6 +247,10 @@ pub(crate) fn on_commit(state: &mut State, surface: &WlSurface) {
         return;
     };
     if !popup.alive() {
+        return;
+    }
+    if find_popup_root_surface(&popup.clone().into()).is_err() {
+        popup.send_popup_done();
         return;
     }
     if !popup.is_initial_configure_sent() {
@@ -289,7 +328,9 @@ fn dismiss_active_grab(state: &mut State, restore_root: bool) {
         && kb.is_grabbed()
     {
         kb.unset_grab(state);
-        if restore_root && find_visible(state, &root).is_some() {
+        if let Some(ex) = crate::proto::layer_shell::exclusive_focus_surface(state) {
+            kb.set_focus(state, Some(FocusTarget::Wayland(ex)), serial);
+        } else if restore_root && root_bounds(state, &root).is_some() {
             kb.set_focus(state, Some(FocusTarget::Wayland(root)), serial);
         }
     }
@@ -363,14 +404,17 @@ impl PointerGrab<State> for ShellPopupPointerGrab {
             return;
         }
         if event.state == ButtonState::Pressed && !self.same_client(handle) {
-            let (_, win_id) = input::hit_test(data, handle.current_location());
-            self.restore_root = win_id.is_none();
+            let loc = handle.current_location();
+            let (hit, win_id) = input::hit_test(data, loc);
+            let focus_outside = win_id.is_some()
+                || hit.as_ref().is_some_and(|h| {
+                    crate::proto::layer_shell::is_on_demand_surface(data, h.target.surface())
+                });
+            self.restore_root = !focus_outside;
             data.proto.popups.active_grab = None;
             let _ = self.grab.ungrab(PopupUngrabStrategy::All);
             handle.unset_grab(self, data, event.serial, event.time, true);
-            if let Some(id) = win_id {
-                input::focus_window(data, id, data.seat.general.bring_front_click);
-            }
+            input::on_pointer_press(data, loc);
             handle.button(data, event);
             data.dirty = true;
             return;
