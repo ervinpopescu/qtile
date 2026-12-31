@@ -188,7 +188,7 @@ impl State {
         Self::with_outputs(
             display,
             name,
-            Driver::Drm(session),
+            Driver::Drm(Box::new(crate::drm::device::DrmDriver::new(session))),
             Vec::new(),
             core,
             shm::init(display)?,
@@ -250,7 +250,9 @@ impl State {
         if !self.driver.session_active() {
             return;
         }
-        let effects = self.core.handle(Event::SyncOutputs(self.outputs.infos()));
+        let mut infos = self.outputs.infos();
+        self.driver.apply_output_meta(&mut infos);
+        let effects = self.core.handle(Event::SyncOutputs(infos));
         xdg::apply(self, &effects);
         self.sync_surface_outputs();
         self.sync_workspaces();

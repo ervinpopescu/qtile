@@ -11,7 +11,7 @@ pub(crate) enum Driver {
     Headless,
     Nested,
     #[cfg(feature = "drm")]
-    Drm(crate::drm::session::DrmSession),
+    Drm(Box<crate::drm::device::DrmDriver>),
 }
 
 impl Driver {
@@ -42,22 +42,50 @@ impl Driver {
         match self {
             Self::Headless | Self::Nested => true,
             #[cfg(feature = "drm")]
-            Self::Drm(session) => session.is_active(),
+            Self::Drm(drm) => drm.session.is_active(),
         }
     }
 
     #[cfg(feature = "drm")]
     pub(crate) fn set_session_active(&mut self, active: bool) {
-        if let Self::Drm(session) = self {
-            session.set_active(active);
+        if let Self::Drm(drm) = self {
+            drm.set_session_active(active);
         }
     }
 
+    pub(crate) fn apply_output_meta(&self, infos: &mut [OutputInfo]) {
+        #[cfg(feature = "drm")]
+        if let Self::Drm(drm) = self {
+            drm.apply_output_meta(infos);
+        }
+        #[cfg(not(feature = "drm"))]
+        let _ = infos;
+    }
+
+    #[cfg(feature = "drm")]
+    pub(crate) fn hotplug_timeout(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Drm(drm) => drm.hotplug_timeout(),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
+    #[allow(dead_code)] // Hook for output-management and DRM tracks.
+    pub(crate) fn use_vrr(&mut self, output: OutputId, vrr: bool) -> Result<(), BackendError> {
+        match self {
+            Self::Headless | Self::Nested => Err(BackendError::Unsupported),
+            #[cfg(feature = "drm")]
+            Self::Drm(drm) => drm.use_vrr(output, vrr),
+        }
+    }
+
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
     #[allow(dead_code)] // Hook for output-management and DRM tracks.
     pub(crate) fn test_mode(
         &self,
-        _output: OutputId,
-        _size: OutputSize,
+        output: OutputId,
+        size: OutputSize,
         refresh: i32,
     ) -> Result<(), BackendError> {
         match self {
@@ -65,7 +93,7 @@ impl Driver {
             Self::Headless => Err(BackendError::Failed("refresh rate must be positive".into())),
             Self::Nested => Err(BackendError::Unsupported),
             #[cfg(feature = "drm")]
-            Self::Drm(_) => Err(BackendError::Unsupported),
+            Self::Drm(drm) => drm.test_mode(output, size, refresh),
         }
     }
 
@@ -76,23 +104,33 @@ impl Driver {
         size: OutputSize,
         refresh: i32,
     ) -> Result<(), BackendError> {
-        self.test_mode(output, size, refresh)
+        match self {
+            #[cfg(feature = "drm")]
+            Self::Drm(drm) => drm.apply_mode(output, size, refresh, None),
+            _ => self.test_mode(output, size, refresh),
+        }
     }
 
     pub(crate) fn supports_output_power(&self) -> bool {
-        matches!(self, Self::Headless)
+        match self {
+            Self::Headless => true,
+            #[cfg(feature = "drm")]
+            Self::Drm(_) => true,
+            Self::Nested => false,
+        }
     }
 
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
     pub(crate) fn set_output_power(
         &mut self,
-        _output: OutputId,
-        _on: bool,
+        output: OutputId,
+        on: bool,
     ) -> Result<(), BackendError> {
         match self {
             Self::Headless => Ok(()),
             Self::Nested => Err(BackendError::Unsupported),
             #[cfg(feature = "drm")]
-            Self::Drm(_) => Err(BackendError::Unsupported),
+            Self::Drm(drm) => drm.set_output_power(output, on),
         }
     }
 
@@ -115,7 +153,7 @@ impl Driver {
         match self {
             Self::Headless | Self::Nested => Err(BackendError::Unsupported),
             #[cfg(feature = "drm")]
-            Self::Drm(session) => session.change_vt(vt),
+            Self::Drm(drm) => drm.session.change_vt(vt),
         }
     }
 }
@@ -134,7 +172,9 @@ impl Backend for State {
     }
 
     fn outputs(&self) -> Vec<OutputInfo> {
-        self.outputs.infos()
+        let mut infos = self.outputs.infos();
+        self.driver.apply_output_meta(&mut infos);
+        infos
     }
 
     fn apply(&mut self, effect: &Effect) -> Result<(), BackendError> {

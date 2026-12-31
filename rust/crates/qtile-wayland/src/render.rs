@@ -84,7 +84,7 @@ const fn argb_to_color(argb: u32) -> Color32F {
     )
 }
 
-const BACKGROUND: Color32F = argb_to_color(BACKGROUND_ARGB);
+pub(crate) const BACKGROUND: Color32F = argb_to_color(BACKGROUND_ARGB);
 
 #[cfg(feature = "xwayland")]
 pub(crate) struct X11SceneWindow<'a> {
@@ -103,7 +103,7 @@ const BORDER_FOCUS: Color32F = argb_to_color(BORDER_FOCUS_ARGB);
 const BORDER_NORMAL: Color32F = argb_to_color(BORDER_NORMAL_ARGB);
 
 render_elements! {
-    SceneElement<R> where R: ImportAll + ImportMem;
+    pub(crate) SceneElement<R> where R: ImportAll + ImportMem;
     Surface = CropRenderElement<WaylandSurfaceRenderElement<R>>,
     Border = SolidColorRenderElement,
     Cursor = MemoryRenderBufferRenderElement<R>,
@@ -268,6 +268,21 @@ impl Scene {
         &self.damage
     }
 
+    /// Build front-to-back render elements for the output scene without running a damage tracker.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn build_elements<R>(
+        &mut self,
+        renderer: &mut R,
+        windows: &Windows,
+        allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
+    ) -> Vec<SceneElement<R>>
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
+    {
+        self.build_elements_with_x11(renderer, windows, &[], None, None, allow)
+    }
+
     /// Render visible windows front-to-back; return damage flag and element states.
     #[cfg(test)]
     pub(crate) fn render<R>(
@@ -316,6 +331,33 @@ impl Scene {
         drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
         allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
     ) -> Result<(bool, RenderElementStates), damage::Error<R::Error>>
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
+    {
+        let elements =
+            self.build_elements_with_x11(renderer, windows, x11, cursor, drag_icon, allow);
+        self.damage.clear();
+        let result = self
+            .tracker
+            .render_output(renderer, target, age, &elements, BACKGROUND)?;
+        if let Some(damage) = result.damage {
+            self.damage.extend_from_slice(damage);
+            return Ok((true, result.states));
+        }
+        Ok((false, result.states))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_elements_with_x11<R>(
+        &mut self,
+        renderer: &mut R,
+        windows: &Windows,
+        x11: &[X11SceneWindow<'_>],
+        cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
+        drag_icon: Option<(&WlSurface, Point<f64, Logical>)>,
+        allow: fn(&CropRenderElement<WaylandSurfaceRenderElement<R>>, Scale<f64>) -> bool,
+    ) -> Vec<SceneElement<R>>
     where
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
@@ -495,15 +537,7 @@ impl Scene {
             }
         }
         elements.extend(layers.into_iter().rev().flat_map(IntoIterator::into_iter));
-        self.damage.clear();
-        let result = self
-            .tracker
-            .render_output(renderer, target, age, &elements, BACKGROUND)?;
-        if let Some(damage) = result.damage {
-            self.damage.extend_from_slice(damage);
-            return Ok((true, result.states));
-        }
-        Ok((false, result.states))
+        elements
     }
 
     #[allow(clippy::too_many_arguments)]
