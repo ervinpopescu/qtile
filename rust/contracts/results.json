@@ -7774,110 +7774,110 @@
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.accel_profile": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:56"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.click_method": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:57"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.drag": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:58"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.drag_lock": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:59"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.dwt": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:60"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.kb_layout": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:73"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.kb_options": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:74"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.kb_repeat_delay": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:77"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.kb_repeat_rate": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:76"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.kb_variant": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:75"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.left_handed": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:61"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.middle_emulation": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:62"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.natural_scroll": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:63"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.pointer_accel": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:64"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.scroll_button": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:65"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.scroll_method": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:66"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.tap": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:71"
     },
     "option:libqtile.backend.wayland.inputs.InputConfig.tap_button_map": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/wayland/inputs.py:72"
     },
     "option:libqtile.bar.Bar.background": {

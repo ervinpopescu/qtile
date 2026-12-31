@@ -3,25 +3,16 @@ use qtile_core::{
     Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
 };
-use std::{error::Error, io, mem, path::Path};
+use std::{error::Error, io, path::Path};
 
 const FALLBACK_WIDTH: i32 = 800;
 const FALLBACK_HEIGHT: i32 = 600;
 
 fn build_session(
-    mut config: Config,
+    config: Config,
     root: Option<&Path>,
 ) -> Result<(Vec<OutputSize>, Core, KeyMatcher<KeyAction>), String> {
-    // shortcut: qtile-config::validate_session still enforces one screen for check/reload until R06 follow-up lifts it.
-    let screens = if config.screens.is_empty() {
-        Vec::new()
-    } else {
-        let all = mem::take(&mut config.screens);
-        if let Some(&first) = all.first() {
-            config.screens.push(first);
-        }
-        all
-    };
+    let screens = config.screens.clone();
     let prepared = qtile_wayland::reload::prepare(config, root)?;
     let core = Core::with_groups(prepared.screen, prepared.groups).ok_or_else(|| match root {
         Some(path) => format!("{}: invalid groups", path.display()),

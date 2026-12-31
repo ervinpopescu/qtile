@@ -53,7 +53,7 @@ fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> 
         .get("items")
         .and_then(Value::as_object)
         .ok_or("missing defaults")?;
-    assert_eq!(defaults.len(), 57);
+    assert_eq!(defaults.len(), 75);
     for cmd in [
         "core.change_vt",
         "core.commands",
@@ -116,6 +116,19 @@ fn dump_reads_only_implemented_defaults_without_a_baseline_file() -> Result<()> 
     ] {
         assert_eq!(
             defaults.get(&format!("option:libqtile.layout.{key}")),
+            Some(&json!({"default":{"value":value}}))
+        );
+    }
+    for (key, value) in [
+        ("tap", Value::Null),
+        ("pointer_accel", Value::Null),
+        ("kb_repeat_rate", json!(25)),
+        ("kb_repeat_delay", json!(600)),
+    ] {
+        assert_eq!(
+            defaults.get(&format!(
+                "option:libqtile.backend.wayland.inputs.InputConfig.{key}"
+            )),
             Some(&json!({"default":{"value":value}}))
         );
     }

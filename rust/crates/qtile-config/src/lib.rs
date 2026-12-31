@@ -1,11 +1,21 @@
 #![forbid(unsafe_code)]
 
+mod input;
 mod keys;
+mod session;
+pub use input::{
+    AccelProfile, ClickMethod, InputConfig, ScrollButton, ScrollButtonName, ScrollMethod,
+    TapButtonMap, match_rule,
+};
 pub use keys::{KeyAction, KeyBinding, Modifier};
+pub use session::{
+    GeneralConfig, IdleTimerConfig, ReloadDiff, ScreenConfig, Transform, WaylandConfig,
+};
 
 use keys::{KeyInput, SourceLocation};
 use qtile_core::OutputSize;
 use serde::{Deserialize, Serialize};
+use session::{IdleTimerInput, ScreenInput};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -25,14 +35,19 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 const MAX_INCLUDE_FILES: usize = 64;
 /// Upper bound on `groups.len() * layouts.len()` to prevent quadratic allocation.
 pub const MAX_LAYOUT_INSTANCES: usize = 65_536;
-const FUTURE_FIELDS: [&str; 6] = ["chord", "rule", "idle_timer", "on", "widget", "general"];
+const FUTURE_FIELDS: [&str; 4] = ["chord", "rule", "on", "widget"];
 
 #[derive(Debug)]
 pub struct Config {
+    pub general: GeneralConfig,
+    pub wayland: WaylandConfig,
+    pub inputs: BTreeMap<String, InputConfig>,
     pub groups: Vec<Group>,
     pub layouts: Vec<Layout>,
     pub screens: Vec<OutputSize>,
+    pub screen_configs: Vec<ScreenConfig>,
     pub keys: Vec<KeyBinding>,
+    pub idle_timers: Vec<IdleTimerConfig>,
 }
 
 impl Config {
@@ -43,6 +58,7 @@ impl Config {
             .map(|name| Group {
                 name: name.into(),
                 layout_index: 0,
+                screen_affinity: None,
             })
             .collect();
         let layouts = vec![
@@ -62,11 +78,39 @@ impl Config {
             }],
             source: None,
         }];
+        let (width, height) = fallback_screen.dimensions();
         Self {
+            general: GeneralConfig::default(),
+            wayland: WaylandConfig::default(),
+            inputs: BTreeMap::new(),
             groups,
             layouts,
             screens: vec![fallback_screen],
+            screen_configs: vec![ScreenConfig {
+                output: None,
+                x: None,
+                y: None,
+                width: Some(width),
+                height: Some(height),
+                mode: None,
+                scale: None,
+                transform: None,
+            }],
             keys,
+            idle_timers: Vec::new(),
+        }
+    }
+
+    /// Return the most specific input rule for `identifier` (`vendor:product:name`),
+    /// falling back to `type_key` (`type:<kind>`) and then `*`.
+    pub fn input_for(&self, identifier: &str, type_key: &str) -> Option<&InputConfig> {
+        input::match_rule(&self.inputs, identifier, type_key)
+    }
+
+    /// Report config changes that require a session restart on reload.
+    pub fn reload_diff(&self, next: &Self) -> ReloadDiff {
+        ReloadDiff {
+            xwayland_changed: self.wayland.xwayland != next.wayland.xwayland,
         }
     }
 
@@ -76,9 +120,12 @@ impl Config {
     /// normalize its aliases without Smithay or `libxkbcommon`. Linux Wayland
     /// builds also verify keysyms against `libxkbcommon` in `qtile-wayland`.
     pub fn validate_session(&self) -> Result<OutputSize, String> {
-        let [screen] = self.screens.as_slice() else {
-            return Err("expected one configured screen".into());
+        let Some(&screen) = self.screens.first() else {
+            return Err("expected at least one configured screen".into());
         };
+        if self.screens.len() != self.screen_configs.len() {
+            return Err("every configured screen must set both width and height".into());
+        }
         if self.layouts.is_empty() {
             return Err("missing or empty layout".into());
         }
@@ -100,7 +147,7 @@ impl Config {
                 return Err(format!("group `{}` layout_index out of range", g.name));
             }
         }
-        Ok(*screen)
+        Ok(screen)
     }
 }
 
@@ -116,6 +163,7 @@ pub fn load_or_default(path: &Path, fallback_screen: OutputSize) -> (Config, Opt
 pub struct Group {
     pub name: String,
     pub layout_index: usize,
+    pub screen_affinity: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,13 +262,7 @@ impl Default for Columns {
 struct GroupInput {
     name: Spanned<String>,
     layout_index: Option<Spanned<usize>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Screen {
-    width: Spanned<i32>,
-    height: Spanned<i32>,
+    screen_affinity: Option<Spanned<usize>>,
 }
 
 struct Source {
@@ -463,11 +505,16 @@ pub fn parse(text: &str) -> Result<Config, String> {
 }
 
 fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> {
+    let mut general = None;
+    let mut wayland = None;
+    let mut inputs = BTreeMap::new();
     let mut vars = BTreeMap::new();
     let mut raw_layouts = Vec::new();
     let mut raw_groups = Vec::new();
     let mut screens = Vec::new();
+    let mut screen_configs = Vec::new();
     let mut raw_keys = Vec::new();
+    let mut raw_idle_timers = Vec::new();
 
     for src in sources {
         let label = src.label.as_deref();
@@ -536,6 +583,56 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
                 raw_groups.push((src, g));
             }
         }
+        if let Some(entry) = fields.remove("general") {
+            let span = entry.span();
+            if general.is_some() {
+                return Err(at(span.start, "duplicate general table"));
+            }
+            let DeValue::Table(gfields) = entry.into_inner() else {
+                return Err(at(span.start, "general must be a table"));
+            };
+            general = Some(
+                GeneralConfig::deserialize(Deserializer::from(Spanned::new(span, gfields)))
+                    .map_err(diagnostic)?,
+            );
+        }
+        if let Some(entry) = fields.remove("wayland") {
+            let span = entry.span();
+            if wayland.is_some() {
+                return Err(at(span.start, "duplicate wayland table"));
+            }
+            let DeValue::Table(wfields) = entry.into_inner() else {
+                return Err(at(span.start, "wayland must be a table"));
+            };
+            wayland = Some(
+                WaylandConfig::deserialize(Deserializer::from(Spanned::new(span, wfields)))
+                    .map_err(diagnostic)?,
+            );
+        }
+        if let Some(entry) = fields.remove("input") {
+            let span = entry.span();
+            let DeValue::Table(rules) = entry.into_inner() else {
+                return Err(at(span.start, "input must be a table"));
+            };
+            for (k, v) in rules {
+                let k_start = k.span().start;
+                let rule = k.into_inner().into_owned();
+                if !input::is_valid_rule(&rule) {
+                    return Err(at(k_start, &format!("invalid input rule `{rule}`")));
+                }
+                if inputs.contains_key(&rule) {
+                    return Err(at(k_start, &format!("duplicate input rule `{rule}`")));
+                }
+                let v_span = v.span();
+                let DeValue::Table(ifields) = v.into_inner() else {
+                    return Err(at(v_span.start, "expected an input rule table"));
+                };
+                let cfg =
+                    InputConfig::deserialize(Deserializer::from(Spanned::new(v_span, ifields)))
+                        .map_err(diagnostic)?;
+                inputs.insert(rule, cfg);
+            }
+        }
         if let Some(list) = fields.remove("screen") {
             let start = list.span().start;
             let DeValue::Array(entries) = list.into_inner() else {
@@ -546,17 +643,41 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
                 let DeValue::Table(sfields) = entry.into_inner() else {
                     return Err(at(span.start, "expected a screen table"));
                 };
-                let screen = Screen::deserialize(Deserializer::from(Spanned::new(span, sfields)))
-                    .map_err(diagnostic)?;
-                let (w, h) = (screen.width, screen.height);
-                let size = OutputSize::new(*w.get_ref(), *h.get_ref()).ok_or_else(|| {
-                    if *w.get_ref() <= 0 {
-                        at(w.span().start, "invalid screen.width")
-                    } else {
-                        at(h.span().start, "invalid screen.height or buffer size")
+                let screen =
+                    ScreenInput::deserialize(Deserializer::from(Spanned::new(span, sfields)))
+                        .map_err(diagnostic)?;
+                let (cfg, size) = screen.into_config(at)?;
+                if let Some(size) = size {
+                    screens.push(size);
+                }
+                screen_configs.push(cfg);
+            }
+        }
+        if let Some(list) = fields.remove("idle_timer") {
+            let start = list.span().start;
+            let DeValue::Array(entries) = list.into_inner() else {
+                return Err(at(start, "idle_timer must be an array"));
+            };
+            for entry in &entries {
+                let Some(table) = entry.get_ref().as_table() else {
+                    return Err(at(entry.span().start, "expected an idle_timer table"));
+                };
+                for field in ["run", "resume"] {
+                    if let Some(actions) = table.get(field).and_then(|v| v.get_ref().as_array()) {
+                        keys::check_action_shapes(actions, &format!("idle_timer.{field}"), &at)?;
                     }
-                })?;
-                screens.push(size);
+                }
+            }
+            for entry in entries {
+                let span = entry.span();
+                let start = span.start;
+                let DeValue::Table(tfields) = entry.into_inner() else {
+                    return Err(at(start, "expected an idle_timer table"));
+                };
+                let timer =
+                    IdleTimerInput::deserialize(Deserializer::from(Spanned::new(span, tfields)))
+                        .map_err(diagnostic)?;
+                raw_idle_timers.push((src, start, timer));
             }
         }
         if let Some(list) = fields.remove("key") {
@@ -632,7 +753,12 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
             return Err(at(i.span().start, "group.layout_index out of range"));
         }
         let layout_index = group.layout_index.as_ref().map_or(0, |i| *i.get_ref());
-        groups.push(Group { name, layout_index });
+        let screen_affinity = group.screen_affinity.map(Spanned::into_inner);
+        groups.push(Group {
+            name,
+            layout_index,
+            screen_affinity,
+        });
     }
     let mut configured_layouts: Vec<&str> = layouts
         .iter()
@@ -656,11 +782,48 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
             |offset| src.location(offset),
         )?);
     }
+    let mut idle_timers = Vec::with_capacity(raw_idle_timers.len());
+    for (src, start, timer) in raw_idle_timers {
+        let at = |offset, msg: &str| src.location(offset).format(msg, None);
+        if timer.run.is_none() && timer.resume.is_none() {
+            return Err(at(
+                start,
+                "idle_timer requires at least one of run or resume",
+            ));
+        }
+        let build_opt = |field: Option<Spanned<Vec<Spanned<keys::ActionInput>>>>,
+                         prefix: &str,
+                         budget: &mut usize|
+         -> Result<Vec<KeyAction>, String> {
+            let Some(list) = field else {
+                return Ok(Vec::new());
+            };
+            let offset = list.span().start;
+            let raw = list.into_inner();
+            if raw.is_empty() {
+                return Err(at(offset, &format!("{prefix} cannot be empty")));
+            }
+            keys::build_actions(raw, &vars, &configured_layouts, &names, budget, prefix, &at)
+        };
+        let run = build_opt(timer.run, "idle_timer.run", &mut expand_budget)?;
+        let resume = build_opt(timer.resume, "idle_timer.resume", &mut expand_budget)?;
+        idle_timers.push(IdleTimerConfig {
+            timeout: timer.timeout.into_inner(),
+            respect_inhibitors: timer.respect_inhibitors,
+            run,
+            resume,
+        });
+    }
     Ok(Config {
+        general: general.unwrap_or_default(),
+        wayland: wayland.unwrap_or_default(),
+        inputs,
         groups,
         layouts,
         screens,
+        screen_configs,
         keys,
+        idle_timers,
     })
 }
 
