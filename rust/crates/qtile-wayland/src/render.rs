@@ -16,7 +16,7 @@ use smithay::{
             utils::CropRenderElement,
         },
     },
-    desktop::utils::bbox_from_surface_tree,
+    desktop::{PopupManager, utils::bbox_from_surface_tree},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     render_elements,
     utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform},
@@ -305,8 +305,11 @@ impl Scene {
                 }
         });
         let mut layers: [Vec<SceneElement<R>>; Layer::COUNT] = array::from_fn(|_| Vec::new());
-        // Phase 2 layer-shell, popups, drag icon, and session-lock modules insert into their slots.
+        // Phase 2 layer-shell, drag icon, and session-lock modules insert into their slots.
+        let scale = self.scale;
+        let out_scale = Scale::from(scale);
         let origin = self.origin;
+        let out_phys = to_physical_rect(Rectangle::from_size(bounds.into()), scale);
         // shortcut: draws X11 before Wayland in Layer::Layout, unify with Core Z-order when Phase 3 floating windows land.
         for win in x11 {
             #[cfg(feature = "xwayland")]
@@ -340,10 +343,38 @@ impl Scene {
                 win.focused,
                 allow,
             );
+            for (popup, rel) in PopupManager::popups_for_surface(win.surface) {
+                let Some((px, py)) =
+                    crate::proto::popup::popup_origin(win.placement, rel, popup.geometry().loc)
+                else {
+                    continue;
+                };
+                let ptree: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+                    renderer,
+                    popup.wl_surface(),
+                    to_physical_point(
+                        (px.saturating_sub(origin.0), py.saturating_sub(origin.1)),
+                        scale,
+                    ),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                );
+                if let Some(pslot) = layers.get_mut(Layer::BringToFront as usize) {
+                    for elem in ptree {
+                        if let Some(cropped) =
+                            CropRenderElement::from_element(elem, scale, out_phys)
+                            && allow(&cropped, out_scale)
+                        {
+                            pslot.push(cropped.into());
+                        }
+                    }
+                }
+            }
         }
         let mut elements: Vec<SceneElement<R>> = Vec::new();
         if let Some((cursor, pointer_pos)) = cursor {
-            for elem in cursor.render_elements(renderer, pointer_pos, origin, self.scale, bounds) {
+            for elem in cursor.render_elements(renderer, pointer_pos, origin, scale, bounds) {
                 match elem {
                     CursorElement::Buffer(e) => elements.push(e.into()),
                     CursorElement::Surface(e) => elements.push(e.into()),
@@ -445,11 +476,13 @@ pub(crate) fn send_frames(
     elapsed: Duration,
 ) {
     let millis = elapsed.as_millis() as u32;
-    let surfaces = windows
-        .visible_top_down()
-        .map(|w| w.surface)
-        .chain(cursor_surface);
-    for root in surfaces {
+    for win in windows.visible_top_down() {
+        send_surface_frames(win.surface, shown, millis);
+        for (popup, _) in PopupManager::popups_for_surface(win.surface) {
+            send_surface_frames(popup.wl_surface(), shown, millis);
+        }
+    }
+    if let Some(root) = cursor_surface {
         send_surface_frames(root, shown, millis);
     }
 }
