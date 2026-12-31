@@ -49,7 +49,7 @@ use smithay::{
     utils::{Physical, Rectangle, Transform},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     env,
     error::Error,
     fs::{self, DirBuilder, File},
@@ -733,6 +733,7 @@ fn bind_failure_cleans_up_without_readiness_and_preserves_parent() -> Result<(),
                 core: Core::new(size),
                 keys: KeyMatcher::default(),
                 general: qtile_config::GeneralConfig::default(),
+                inputs: BTreeMap::new(),
                 child_env: ChildEnv {
                     wayland_display: "qtile-1".into(),
                     xdg_cache_home: None,
@@ -1092,6 +1093,7 @@ fn event_loop_handles_resize_redraw_and_orderly_close() -> Result<(), Box<dyn Er
             core,
             keys: KeyMatcher::default(),
             general: qtile_config::GeneralConfig::default(),
+            inputs: BTreeMap::new(),
             child_env: ChildEnv {
                 wayland_display: "qtile-1".into(),
                 xdg_cache_home: None,
@@ -1211,5 +1213,159 @@ fn winit_source_stops_on_exit_zero_and_errors_on_nonzero() -> Result<(), Box<dyn
         }
         assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
     }
+    Ok(())
+}
+
+#[test]
+fn run_loop_applies_startup_input_rules_and_arms_repeat_timer() -> Result<(), Box<dyn Error>> {
+    use qtile_config::InputConfig;
+    use qtile_core::{
+        command::Target,
+        keys::{KeyAction, KeyCombo, Modifiers},
+    };
+    use smithay::{backend::input::KeyState, input::keyboard::Keycode};
+    use std::num::NonZeroU32;
+
+    let dir = TempDir::new()?;
+    let cache = TempDir::new()?;
+    let rt = dir.path().to_path_buf();
+    let _parent = UnixListener::bind(rt.join("wayland-1"))?;
+    let size = OutputSize::new(12, 10).unwrap();
+    let listener = listen_locked(&rt, Some(Path::new("wayland-1")))?;
+    let (backend, _) = FakeBackend::new((12, 10), vec![]);
+    let events = EventLoop::<State>::try_new()?;
+    let (ipc, _, _) = bind_ipc_locked(listener.name(), cache.path(), &events.handle())?;
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (probe_tx, probe_rx) = mpsc::channel();
+    let (cmd_tx, cmd_rx) = channel::channel::<Option<(u32, bool)>>();
+    events
+        .handle()
+        .insert_source(cmd_rx, move |msg, _, state| {
+            let channel::Event::Msg(ev) = msg else {
+                return;
+            };
+            match ev {
+                Some((code, pressed)) => {
+                    let ks = if pressed {
+                        KeyState::Pressed
+                    } else {
+                        KeyState::Released
+                    };
+                    crate::seat::handle_key(state, Keycode::new(code + 8), ks, 1);
+                }
+                None => {
+                    let layouts = state
+                        .seat
+                        .seat
+                        .get_keyboard()
+                        .map(|kb| {
+                            kb.with_xkb_state(state, |ctx| {
+                                ctx.xkb().lock().unwrap().layouts().count()
+                            })
+                        })
+                        .unwrap_or(0);
+                    let _ = probe_tx.send((
+                        state.seat.keyboard.repeat_info(),
+                        layouts,
+                        state.core.layout_index(),
+                    ));
+                }
+            }
+        })
+        .map_err(|err| err.error)?;
+    let (stop_tx, stop_rx) = channel::channel::<()>();
+    events
+        .handle()
+        .insert_source(stop_rx, |_, _, state| state.loop_state.stop = true)
+        .map_err(|err| err.error)?;
+
+    let mut inputs = BTreeMap::new();
+    inputs.insert(
+        "type:keyboard".into(),
+        InputConfig {
+            kb_layout: Some("us,de".into()),
+            kb_repeat_rate: 50,
+            kb_repeat_delay: NonZeroU32::new(20).unwrap(),
+            ..InputConfig::default()
+        },
+    );
+    let cols = NonZeroU32::new(2).unwrap();
+    let core = Core::with_groups(
+        size,
+        [(
+            "a".into(),
+            vec![
+                Layout::max(true, 0, [0; 4]),
+                Layout::columns(cols, 2, 0, [0; 4], [0; 4]),
+            ],
+            0,
+        )],
+    )
+    .unwrap();
+    let keys = KeyMatcher::new([(
+        KeyCombo::new(Modifiers::CONTROL | Modifiers::MOD1, "space"),
+        vec![KeyAction::Command {
+            target: Target::Root,
+            name: "next_layout".into(),
+            args: Vec::new(),
+            when_layouts: Vec::new(),
+        }],
+    )]);
+
+    let driver = thread::spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
+        let timeout = Duration::from_secs(5);
+        ready_rx.recv_timeout(timeout)?;
+        cmd_tx.send(None)?;
+        let (repeat, layouts, initial_idx) = probe_rx.recv_timeout(timeout)?;
+        assert_eq!(repeat, (50, 20));
+        assert_eq!(layouts, 2);
+        for code in [29, 56, 57] {
+            cmd_tx.send(Some((code, true)))?;
+        }
+        let mut last = initial_idx;
+        let mut changes = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline && changes < 3 {
+            thread::sleep(Duration::from_millis(12));
+            cmd_tx.send(None)?;
+            let (_, _, idx) = probe_rx.recv_timeout(timeout)?;
+            if idx != last {
+                last = idx;
+                changes += 1;
+            }
+        }
+        assert!(changes >= 3, "expected repeat timer ticks, got {changes}");
+        cmd_tx.send(Some((57, false)))?;
+        stop_tx.send(())?;
+        Ok(())
+    });
+
+    let result = run_loop(
+        events,
+        Sockets { listener, ipc },
+        backend,
+        Session {
+            size,
+            core,
+            keys,
+            general: qtile_config::GeneralConfig::default(),
+            inputs,
+            child_env: ChildEnv {
+                wayland_display: "qtile-1".into(),
+                xdg_cache_home: None,
+                xdg_runtime_dir: Some(rt),
+            },
+            config_path: None,
+            log: None,
+        },
+        ReadyPipe {
+            buf: Vec::new(),
+            tx: ready_tx,
+        },
+    );
+    let joined = driver.join();
+    result?;
+    joined.expect("driver thread panicked").unwrap();
     Ok(())
 }

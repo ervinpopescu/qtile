@@ -651,9 +651,106 @@ fn error_reply(err: CommandError) -> Reply {
     Reply(status, Value::String(message))
 }
 
+fn opt_str_arg(
+    name: &str,
+    value: Option<Value>,
+    lifted: bool,
+) -> Result<Option<String>, CommandError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) if lifted && (n.is_u64() || n.is_i64()) => Ok(Some(n.to_string())),
+        Some(_) => Err(CommandError::exception(format!(
+            "expected str or null for {name}"
+        ))),
+    }
+}
+
+/// Handle `core.set_keymap` and `core.get_inputs` with lock-gate and arg checks.
+pub(crate) fn dispatch_core(
+    state: &mut State,
+    name: &str,
+    args: &[Value],
+    kwargs: &serde_json::Map<String, Value>,
+    lifted: bool,
+) -> Option<Result<Value, CommandError>> {
+    if !matches!(name, "set_keymap" | "get_inputs") {
+        return None;
+    }
+    if state.core.is_locked() {
+        return Some(Err(CommandError::command(format!(
+            "{name} cannot be called when session is locked."
+        ))));
+    }
+    Some(match name {
+        "get_inputs" => {
+            if !args.is_empty() || !kwargs.is_empty() {
+                Err(CommandError::exception(
+                    "get_inputs takes no arguments".to_owned(),
+                ))
+            } else {
+                Ok(crate::input::keyboard::inputs_json(state))
+            }
+        }
+        "set_keymap" => {
+            const NAMES: [&str; 3] = ["layout", "options", "variant"];
+            if args.len() > NAMES.len() {
+                return Some(Err(CommandError::exception(
+                    "set_keymap takes at most 3 positional arguments",
+                )));
+            }
+            let mut slots: [Option<Value>; 3] = [None, None, None];
+            for (val, slot) in args.iter().zip(&mut slots) {
+                *slot = Some(val.clone());
+            }
+            for (key, val) in kwargs {
+                let Some(slot) = NAMES
+                    .iter()
+                    .position(|&n| n == key.as_str())
+                    .and_then(|idx| slots.get_mut(idx))
+                else {
+                    return Some(Err(CommandError::exception(format!(
+                        "unexpected keyword argument: {key}"
+                    ))));
+                };
+                if slot.is_some() {
+                    return Some(Err(CommandError::exception(format!(
+                        "duplicate argument: {key}"
+                    ))));
+                }
+                *slot = Some(val.clone());
+            }
+            let [layout, options, variant] = slots;
+            (|| {
+                let layout = opt_str_arg("layout", layout, lifted)?;
+                let options = opt_str_arg("options", options, lifted)?;
+                let variant = opt_str_arg("variant", variant, lifted)?;
+                crate::input::keyboard::set_keymap(
+                    state,
+                    layout.as_deref(),
+                    options.as_deref(),
+                    variant.as_deref(),
+                )
+                .map_err(CommandError::command)?;
+                Ok(Value::Null)
+            })()
+        }
+        _ => return None,
+    })
+}
+
 /// Route one IPC request through `State::dispatch_command` outside the reducer.
 pub(crate) fn dispatch(state: &mut State, request: Request) -> RequestAction {
     let Request(selectors, name, args, kwargs, lifted) = request;
+    if let [(obj, None)] = selectors.as_slice()
+        && obj == "core"
+        && let Some(res) = dispatch_core(state, &name, &args, &kwargs, lifted)
+    {
+        return match res {
+            Ok(value) => RequestAction::Reply(Reply(Status::Success, value)),
+            Err(err) => RequestAction::Reply(error_reply(err)),
+        };
+    }
     let parsed = match parse_selectors(&selectors) {
         Ok(parsed) => parsed,
         Err(message) => return RequestAction::Reply(error_reply(CommandError::command(message))),
