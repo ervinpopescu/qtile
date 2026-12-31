@@ -1,7 +1,9 @@
 //! Off-event-loop asynchronous config reload worker.
 
 use calloop::ping::{self, Ping, PingSource};
-use qtile_config::{Config, GeneralConfig, KeyBinding, Layout as ConfigLayout, WaylandConfig};
+use qtile_config::{
+    Config, GeneralConfig, InputConfig, KeyBinding, Layout as ConfigLayout, WaylandConfig,
+};
 use qtile_core::{
     OutputSize,
     keys::{KeyAction, KeyCombo, KeyMatcher},
@@ -15,7 +17,7 @@ use smithay::input::keyboard::xkb;
 #[cfg(test)]
 use std::os::fd::OwnedFd;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     os::fd::{AsFd, BorrowedFd},
     panic,
@@ -144,6 +146,7 @@ pub struct PreparedConfig {
     pub keys: KeyMatcher<KeyAction>,
     pub general: GeneralConfig,
     pub wayland: WaylandConfig,
+    pub inputs: BTreeMap<String, InputConfig>,
 }
 
 pub type ReloadResult = Result<PreparedConfig, String>;
@@ -215,6 +218,7 @@ pub fn prepare(cfg: Config, root: Option<&Path>) -> ReloadResult {
         keys: KeyMatcher::new(bindings),
         general: cfg.general,
         wayland: cfg.wayland,
+        inputs: cfg.inputs,
     })
 }
 

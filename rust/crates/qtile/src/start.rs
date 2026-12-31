@@ -26,7 +26,6 @@ type SessionBundle = (
 
 fn build_session(config: Config, root: Option<&Path>) -> Result<SessionBundle, String> {
     let screens = config.screens.clone();
-    let inputs = config.inputs.clone();
     let prepared = qtile_wayland::reload::prepare(config, root)?;
     let core = Core::with_groups(prepared.screen, prepared.groups).ok_or_else(|| match root {
         Some(path) => format!("{}: invalid groups", path.display()),
@@ -37,7 +36,7 @@ fn build_session(config: Config, root: Option<&Path>) -> Result<SessionBundle, S
         core,
         prepared.keys,
         prepared.general,
-        inputs,
+        prepared.inputs,
         prepared.wayland,
     ))
 }
@@ -73,11 +72,18 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
         Backend::Nested => {
             let primary = *screens.first().ok_or("missing screen")?;
             let _ = wayland;
-            qtile_wayland::nested::run(primary, core, keys, general, config_path, ready)
+            qtile_wayland::nested::run(primary, core, keys, general, inputs, config_path, ready)
         }
-        Backend::Headless => {
-            qtile_wayland::display::run(&screens, core, keys, general, wayland, config_path, ready)
-        }
+        Backend::Headless => qtile_wayland::display::run(
+            &screens,
+            core,
+            keys,
+            general,
+            wayland,
+            inputs,
+            config_path,
+            ready,
+        ),
         Backend::Drm => {
             #[cfg(feature = "drm")]
             {

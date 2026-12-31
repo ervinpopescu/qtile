@@ -9,7 +9,7 @@ use crate::{
     windows::Windows,
 };
 use calloop::{EventLoop, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
-use qtile_config::GeneralConfig;
+use qtile_config::{GeneralConfig, InputConfig};
 use qtile_core::{
     Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
@@ -27,6 +27,7 @@ use smithay::{
     utils::{Physical, Rectangle, Transform},
 };
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
     fs,
@@ -327,6 +328,7 @@ struct Session {
     core: Core,
     keys: KeyMatcher<KeyAction>,
     general: GeneralConfig,
+    inputs: BTreeMap<String, InputConfig>,
     child_env: ChildEnv,
     config_path: Option<PathBuf>,
     log: Option<Box<dyn Write>>,
@@ -360,6 +362,10 @@ fn run_loop<B: Backend>(
     )?;
     state.configure_input(session.keys, session.child_env);
     state.seat.general = session.general;
+    input::keyboard::set_loop_handle(&mut state, handle.clone());
+    if let Err(err) = input::keyboard::apply_rules(&mut state, session.inputs) {
+        eprintln!("qtile: {err}");
+    }
     if let Some(path) = session.config_path {
         state.attach_reload(&handle, path, |state| state.loop_state.reload = true)?;
     }
@@ -430,6 +436,7 @@ pub fn run(
     core: Core,
     keys: KeyMatcher<KeyAction>,
     general: GeneralConfig,
+    inputs: BTreeMap<String, InputConfig>,
     config_path: PathBuf,
     ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -477,6 +484,7 @@ pub fn run(
             core,
             keys,
             general,
+            inputs,
             child_env,
             config_path: Some(config_path),
             log: display::debug_log(),

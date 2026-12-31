@@ -1,7 +1,8 @@
 //! Logical keyboard seat, keybinding dispatch, XKB keymap and data device manager.
 use crate::{
     display::{self, Peer, State},
-    input::FocusTarget,
+    input::{FocusTarget, keyboard},
+    proto::shortcuts_inhibit,
 };
 use qtile_core::{
     Core,
@@ -35,10 +36,8 @@ use smithay::{
 };
 use std::{collections::BTreeSet, error::Error, os::fd::AsFd, sync::Mutex};
 
-// Match baseline seat name and keyboard repeat defaults (qw/server.c, inputs.py).
+// Match baseline seat name (qw/server.c).
 const SEAT_NAME: &str = "seat0";
-const REPEAT_DELAY_MS: i32 = 600;
-const REPEAT_RATE_HZ: i32 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeatEvent {
@@ -56,6 +55,8 @@ pub(crate) struct SeatGlobals {
     pub(crate) seat: Seat<State>,
     pub(crate) keys: KeyMatcher<KeyAction>,
     pub(crate) general: qtile_config::GeneralConfig,
+    pub(crate) keyboard: keyboard::KeyboardState,
+    pub(crate) exclusive_layer: bool,
     pub(crate) last_time: u32,
     // Track devices directly: Smithay 0.7.1 keeps SeatData private and removes
     // wl_data_device only on release, leaking a device and seat ref on disconnect.
@@ -76,9 +77,12 @@ impl SeatGlobals {
     ) -> Result<Self, Box<dyn Error>> {
         let mut state = SeatState::new();
         let mut seat = state.new_wl_seat(display, SEAT_NAME);
-        // shortcut: default XKB keymap and repeat only (no keymap field in qtile-config yet), wire wl_input_rules in phase 2 input parity.
-        seat.add_keyboard(xkb, REPEAT_DELAY_MS, REPEAT_RATE_HZ)
-            .map_err(|err| format!("failed to load XKB keymap: {err}"))?;
+        seat.add_keyboard(
+            xkb,
+            keyboard::DEFAULT_REPEAT_DELAY_MS,
+            keyboard::DEFAULT_REPEAT_RATE_HZ,
+        )
+        .map_err(|err| format!("failed to load XKB keymap: {err}"))?;
         seat.add_pointer();
         display.create_global::<State, WlDataDeviceManager, _>(3, ());
         Ok(Self {
@@ -86,6 +90,8 @@ impl SeatGlobals {
             seat,
             keys: KeyMatcher::default(),
             general: qtile_config::GeneralConfig::default(),
+            keyboard: keyboard::KeyboardState::default(),
+            exclusive_layer: false,
             last_time: 0,
             data_devices: Vec::new(),
             touch_devices: BTreeSet::new(),
@@ -112,6 +118,9 @@ impl SeatGlobals {
     }
 
     pub(crate) fn set_clipboard_focus(&mut self, dh: &DisplayHandle, focus: Option<ClientId>) {
+        if focus.is_none() {
+            self.keyboard.cancel_repeat_if_idle();
+        }
         if self.clipboard_focus != focus {
             self.clipboard_focus = focus;
             self.send_selection(dh);
@@ -212,7 +221,7 @@ pub(crate) fn clear_dead_focus(state: &mut State) {
     }
 }
 
-fn to_modifiers(mods: &ModifiersState) -> Modifiers {
+pub(crate) fn to_modifiers(mods: &ModifiersState) -> Modifiers {
     [
         (mods.shift, Modifiers::SHIFT),
         (mods.caps_lock, Modifiers::LOCK),
@@ -274,8 +283,7 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
     let held = keyboard.pressed_keys().contains(&keycode);
     match key_state {
         KeyState::Pressed if held => {
-            // shortcut: suppress duplicate presses and bound-key repeat (clients repeat via repeat_info), add compositor repeat timer in phase 2 input parity.
-            // Skipping keyboard.input also keeps xkb_state's per-key refcount at 1.
+            // Skipping keyboard.input keeps xkb_state's per-key refcount at 1.
             return;
         }
         KeyState::Released if !held => {
@@ -286,8 +294,10 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
         _ => {}
     }
     let before = keyboard.modifier_state();
+    let keymap_gen = keyboard::keymap_gen(state);
+    let mut saw_non_mod_press = false;
     let serial = SERIAL_COUNTER.next_serial();
-    let actions = keyboard.input(
+    let intercepted = keyboard.input(
         state,
         keycode,
         key_state,
@@ -296,16 +306,21 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
         |state, mods, handle| match key_state {
             KeyState::Released => {
                 if state.seat.keys.on_release(raw) {
-                    FilterResult::Intercept(Vec::new())
+                    FilterResult::Intercept((Modifiers::EMPTY, Vec::new()))
                 } else {
                     FilterResult::Forward
                 }
             }
             KeyState::Pressed => {
-                let mods = to_modifiers(mods);
-                let layout = active_layout(&state.core);
                 // Match level-0 keysyms like baseline qw/keyboard.c so Shift+b stays "b".
                 let syms = handle.raw_syms();
+                saw_non_mod_press =
+                    syms.is_empty() || syms.iter().any(|s| !keyboard::is_modifier_keysym(s.raw()));
+                if state.seat.exclusive_layer || shortcuts_inhibit::is_inhibited(state) {
+                    return FilterResult::Forward;
+                }
+                let mods = to_modifiers(mods);
+                let layout = active_layout(&state.core);
                 if syms.is_empty() {
                     state.seat.keys.on_release(raw);
                 }
@@ -317,20 +332,32 @@ pub(crate) fn handle_key(state: &mut State, keycode: Keycode, key_state: KeyStat
                             .keys
                             .on_press_if(raw, mods, &name, false, |a| a.matches_layout(layout))
                     {
-                        return FilterResult::Intercept(actions.into_iter().cloned().collect());
+                        return FilterResult::Intercept((
+                            mods,
+                            actions.into_iter().cloned().collect(),
+                        ));
                     }
                 }
                 FilterResult::Forward
             }
         },
     );
-    if let Some(actions) = actions {
+    if key_state == KeyState::Released && keyboard::is_repeating_key(state, keycode) {
+        keyboard::cancel_repeat(state);
+    }
+    if let Some((mods, actions)) = intercepted {
         if keyboard.modifier_state() != before {
             sync_modifiers(state, &keyboard);
         }
-        if !actions.is_empty() {
-            run_actions(state, actions);
+        if key_state == KeyState::Pressed && !actions.is_empty() {
+            run_actions(state, actions.clone());
+            keyboard::arm_repeat(state, keycode, mods, actions, keymap_gen);
         }
+    } else if key_state == KeyState::Pressed
+        && !keyboard::is_repeating_key(state, keycode)
+        && saw_non_mod_press
+    {
+        keyboard::cancel_repeat(state);
     }
 }
 
@@ -386,7 +413,7 @@ pub(crate) fn focus_lost(state: &mut State) {
     }
 }
 
-fn run_actions(state: &mut State, actions: Vec<KeyAction>) {
+pub(crate) fn run_actions(state: &mut State, actions: Vec<KeyAction>) {
     let kwargs = Map::new();
     for action in actions {
         if !action.matches_layout(active_layout(&state.core)) {
@@ -404,6 +431,9 @@ fn run_actions(state: &mut State, actions: Vec<KeyAction>) {
                 Err(err) => eprintln!("qtile: key command {name}: {err}"),
             },
             KeyAction::Spawn { argv, .. } => {
+                if state.core.is_locked() {
+                    continue;
+                }
                 display::reap_children(state);
                 if let Err(err) = state.spawner.spawn(&argv) {
                     let program = argv.first().map_or("", String::as_str);
@@ -450,6 +480,9 @@ impl SeatHandler for State {
     }
 
     fn focus_changed(&mut self, _: &Seat<Self>, focused: Option<&FocusTarget>) {
+        if !self.seat.keyboard.is_repeating() {
+            keyboard::cancel_repeat(self);
+        }
         let focus = focused.and_then(|t| {
             self.display
                 .get_client(t.surface().id())

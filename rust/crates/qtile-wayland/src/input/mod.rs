@@ -1,5 +1,6 @@
 //! Shared input dispatcher, hit-testing, focus, and grab hooks across backends.
 
+pub(crate) mod keyboard;
 pub(crate) mod pointer;
 pub(crate) mod touch;
 
@@ -238,6 +239,7 @@ pub(crate) fn focus_window(state: &mut State, id: WindowId, raise: bool) {
 /// Cancel active pointer and touch grabs on host focus loss, lock, or popup teardown.
 pub(crate) fn cancel_grabs(state: &mut State) {
     crate::proto::pointer_constraints::deactivate_active(state, true);
+    keyboard::cancel_repeat(state);
     if let Some(pointer) = state.seat.seat.get_pointer()
         && pointer.is_grabbed()
     {
@@ -273,11 +275,13 @@ pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent
     use smithay::backend::input::Event as _;
     match event {
         InputEvent::DeviceAdded { device } => {
+            keyboard::record_device(state, &device);
             if device.has_capability(DeviceCapability::Touch) {
                 state.seat.add_touch_device(device.id());
             }
         }
         InputEvent::DeviceRemoved { device } => {
+            keyboard::remove_device(state, &device);
             if state.seat.remove_touch_device(&device.id()) {
                 if let Some(touch) = state.seat.seat.get_touch() {
                     touch.cancel(state);

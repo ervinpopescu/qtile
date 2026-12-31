@@ -16,7 +16,7 @@ use calloop::{
     generic::Generic,
     signals::{Signal, Signals},
 };
-use qtile_config::{GeneralConfig, WaylandConfig};
+use qtile_config::{GeneralConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core, Effect, Event, GroupId, OutputSize,
     command::{CommandError, Target},
@@ -333,6 +333,11 @@ impl State {
         kwargs: &Map<String, Value>,
         lifted: bool,
     ) -> Result<(Value, bool), CommandError> {
+        if target == &Target::Core
+            && let Some(res) = ipc::dispatch_core(self, name, args, kwargs, lifted)
+        {
+            return res.map(|v| (v, false));
+        }
         let read_only = matches!(
             name,
             "status" | "windows" | "get_groups" | "get_screens" | "info" | "commands" | "items"
@@ -464,10 +469,26 @@ impl State {
                 (g.name.clone(), (g.layout_index, name))
             })
             .collect();
+        // Validate XKB rules before mutating Core so invalid configs leave live state intact.
+        if let Err(err) =
+            input::keyboard::validate_rules(&prepared.inputs, &self.seat.keyboard.devices)
+        {
+            let msg = match self.reload.as_ref() {
+                Some(reload) => format!("{}: {err}", reload.path.display()),
+                None => err,
+            };
+            let bounded = reload::truncate_diagnostic(&msg);
+            self.log_reload_error(&bounded);
+            return Err(bounded);
+        }
         match self.core.reload_groups(prepared.groups) {
             Ok(effects) => {
                 self.seat.keys.replace_from(prepared.keys);
                 self.seat.general = prepared.general;
+                input::keyboard::cancel_repeat(self);
+                if let Err(err) = input::keyboard::apply_rules(self, prepared.inputs) {
+                    self.log_reload_error(&err);
+                }
                 xdg::apply(self, &effects);
                 self.sync_surface_outputs();
                 self.sync_workspaces();
@@ -1184,12 +1205,14 @@ fn attach_test_input(handle: &LoopHandle<'static, State>) -> Result<(), Box<dyn 
 }
 
 /// Announce the bound socket to the launcher on its dedicated pipe.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     sizes: &[OutputSize],
     core: Core,
     keys: KeyMatcher<KeyAction>,
     general: GeneralConfig,
     wayland: WaylandConfig,
+    inputs: BTreeMap<String, InputConfig>,
     config_path: PathBuf,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -1208,6 +1231,10 @@ pub fn run(
         State::new_with_outputs(&display.handle(), name.clone(), sizes, core, debug_log())?;
     state.configure_input(keys, child_env(&name, &runtime));
     state.seat.general = general;
+    input::keyboard::set_loop_handle(&mut state, handle.clone());
+    if let Err(err) = input::keyboard::apply_rules(&mut state, inputs) {
+        eprintln!("qtile: {err}");
+    }
     state.attach_reload(&handle, config_path, |state| {
         state.loop_state.reload = true;
     })?;

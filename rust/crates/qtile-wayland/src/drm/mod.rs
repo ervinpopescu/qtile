@@ -5,7 +5,7 @@ pub(crate) mod session;
 
 use crate::{
     display::{self, State},
-    ipc,
+    input, ipc,
 };
 use calloop::EventLoop;
 use qtile_config::{GeneralConfig, InputConfig};
@@ -41,7 +41,7 @@ pub fn run(
         .insert_source(udev, |_event, _, _state| {})
         .map_err(|err| err.error)?;
 
-    let mut li_ctl = libinput::attach(&handle, li_session, &seat_name, inputs)?;
+    let mut li_ctl = libinput::attach(&handle, li_session, &seat_name, inputs.clone())?;
     if !drm_session.is_active() {
         li_ctl.suspend();
     }
@@ -64,6 +64,10 @@ pub fn run(
     )?;
     state.configure_input(keys, display::child_env(&name, &runtime));
     state.seat.general = general;
+    input::keyboard::set_loop_handle(&mut state, handle.clone());
+    if let Err(err) = input::keyboard::apply_rules(&mut state, inputs) {
+        eprintln!("qtile: {err}");
+    }
     state.attach_reload(&handle, config_path, |state| {
         state.loop_state.reload = true;
     })?;
