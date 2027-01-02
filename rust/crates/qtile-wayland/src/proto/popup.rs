@@ -67,7 +67,7 @@ fn output_for_placement(state: &State, p: Placement) -> Option<Rect> {
             let (rx0, ry0) = (i64::from(r.x), i64::from(r.y));
             px0 < rx0 + i64::from(rw) && px1 > rx0 && py0 < ry0 + i64::from(rh) && py1 > ry0
         })
-        .or_else(|| entries.first().and_then(|e| e.logical_rect()))
+        .or_else(|| entries.iter().find_map(|e| e.logical_rect()))
 }
 
 fn root_bounds(state: &State, root: &WlSurface) -> Option<(Placement, Rect)> {
@@ -235,6 +235,21 @@ pub(crate) fn reposition(
     state.dirty = true;
 }
 
+/// Return the toplevel or layer surface that owns the tree or popup chain of `surface`.
+pub(crate) fn tree_root(state: &State, surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+        root = parent;
+    }
+    state
+        .proto
+        .popups
+        .manager
+        .find_popup(&root)
+        .and_then(|popup| find_popup_root_surface(&popup).ok())
+        .unwrap_or(root)
+}
+
 /// Advance popup tracking on commit and send the initial configure after unconstraining.
 pub(crate) fn on_commit(state: &mut State, surface: &WlSurface) {
     if !surface.is_alive() {
@@ -278,6 +293,7 @@ pub(crate) fn cleanup(state: &mut State) {
 
 /// Dismiss all popups owned by `parent` (e.g. on hide, unmap, or destroy).
 pub(crate) fn dismiss_for_parent(state: &mut State, parent: &WlSurface) {
+    crate::proto::surface_ext::on_surface_hidden(parent);
     if state
         .proto
         .popups
@@ -318,11 +334,32 @@ pub(crate) fn dismiss_all(state: &mut State) {
     state.proto.popups.manager.cleanup();
 }
 
+fn ungrab_popups(grab: &mut PopupGrab<State>) {
+    let root = grab
+        .keyboard_grab_start_data()
+        .focus
+        .as_ref()
+        .map(|f| f.surface().clone());
+    let popups = |r: &WlSurface| {
+        PopupManager::popups_for_surface(r)
+            .map(|(p, _)| p.wl_surface().clone())
+            .collect::<Vec<_>>()
+    };
+    let before = root.as_ref().map(popups).unwrap_or_default();
+    let _ = grab.ungrab(PopupUngrabStrategy::All);
+    let after = root.as_ref().map(popups).unwrap_or_default();
+    for surface in before {
+        if !after.contains(&surface) {
+            crate::proto::surface_ext::on_surface_hidden(&surface);
+        }
+    }
+}
+
 fn dismiss_active_grab(state: &mut State, restore_root: bool) {
     let Some((root, mut grab)) = state.proto.popups.active_grab.take() else {
         return;
     };
-    let _ = grab.ungrab(PopupUngrabStrategy::All);
+    ungrab_popups(&mut grab);
     let serial = SERIAL_COUNTER.next_serial();
     if let Some(kb) = state.seat.seat.get_keyboard()
         && kb.is_grabbed()
@@ -412,7 +449,7 @@ impl PointerGrab<State> for ShellPopupPointerGrab {
                 });
             self.restore_root = !focus_outside;
             data.proto.popups.active_grab = None;
-            let _ = self.grab.ungrab(PopupUngrabStrategy::All);
+            ungrab_popups(&mut self.grab);
             handle.unset_grab(self, data, event.serial, event.time, true);
             input::on_pointer_press(data, loc);
             handle.button(data, event);

@@ -48,14 +48,17 @@ use smithay::{
         },
     },
     wayland::{
+        alpha_modifier::AlphaModifierSurfaceCachedState,
         compositor::{
             BufferAssignment, Cacheable, CompositorClientState, CompositorHandler, CompositorState,
-            Damage, RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceUserData,
-            get_children, is_sync_subsurface, with_states,
+            Damage, RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceData,
+            SurfaceUserData, get_children, is_sync_subsurface, with_states,
         },
         output::OutputHandler,
+        presentation::{PresentationFeedbackCachedState, PresentationFeedbackCallback},
         shell::xdg::XdgShellState,
         shm::ShmState,
+        viewporter::ViewportCachedState,
     },
 };
 use std::{
@@ -313,6 +316,9 @@ impl State {
         crate::proto::pointer_constraints::sync_active(self);
         crate::proto::layer_shell::on_outputs_changed(self);
         crate::proto::output_management::sync(self);
+        if !self.outputs.entries().iter().any(|e| e.is_enabled()) {
+            crate::proto::surface_ext::discard_unpresented(self);
+        }
         self.dirty = true;
     }
 
@@ -355,6 +361,21 @@ impl State {
         #[cfg(feature = "xwayland")]
         for (surface, placement) in self.xwayland.windows.mapped_surfaces() {
             self.outputs.sync_surface_tree(surface, placement);
+        }
+        crate::proto::layer_shell::sync_preferred_state(self);
+        let pointer = self.seat.seat.get_pointer().zip(OutputSize::new(1, 1));
+        let pointer = pointer.map(|(p, size)| {
+            let pos = p.current_location().to_i32_floor::<i32>();
+            qtile_core::layout::Placement {
+                x: pos.x,
+                y: pos.y,
+                border: 0,
+                size,
+            }
+        });
+        let drag_icon = self.proto.selection.drag_icon(false);
+        for surface in self.cursor.live_surface().into_iter().chain(drag_icon) {
+            self.outputs.sync_surface_tree(surface, pointer);
         }
         crate::proto::foreign_toplevel::sync_outputs(self);
     }
@@ -735,6 +756,23 @@ struct SyncBuffers {
     parked: Option<BufferAssignment>,
     parked_damage: Vec<Damage>,
     parked_frames: Vec<WlCallback>,
+    committed_ext: Option<SurfaceExt>,
+    parked_ext: Option<SurfaceExt>,
+    parked_feedback: Vec<PresentationFeedbackCallback>,
+}
+
+/// Persistent extension state that a commit copies instead of taking.
+type SurfaceExt = (ViewportCachedState, AlphaModifierSurfaceCachedState);
+
+/// Replace the pending state with `ext`, or with the applied state if there is none.
+fn replace_pending_ext(states: &SurfaceData, ext: Option<SurfaceExt>) -> SurfaceExt {
+    let mut vp = states.cached_state.get::<ViewportCachedState>();
+    let mut alpha = states.cached_state.get::<AlphaModifierSurfaceCachedState>();
+    let (v, a) = ext.unwrap_or((*vp.current(), *alpha.current()));
+    (
+        mem::replace(vp.pending(), v),
+        mem::replace(alpha.pending(), a),
+    )
 }
 
 type CachedBuffers = Mutex<SyncBuffers>;
@@ -747,6 +785,13 @@ fn stash_pending_buffer(surface: &WlSurface, force: bool) {
         let Ok(mut cache) = cache.lock() else {
             return;
         };
+        cache.committed_ext = Some((
+            *states.cached_state.get::<ViewportCachedState>().pending(),
+            *states
+                .cached_state
+                .get::<AlphaModifierSurfaceCachedState>()
+                .pending(),
+        ));
         if !force && cache.committed.is_empty() {
             return;
         }
@@ -770,13 +815,14 @@ fn stash_pending_buffer(surface: &WlSurface, force: bool) {
 }
 
 // Smithay 0.7.1 commits each sync descendant's pending cache on parent commit.
-// shortcut: parks only pending buffer, damage and frame callbacks across parent commit, isolate remaining sync-child SurfaceAttributes in Phase 2 protocol parity.
+// Pending viewport and alpha persist, so the last committed values stand in for them.
+// shortcut: parks only buffer, damage, frame callbacks, viewport, alpha and feedback across parent commit, isolate remaining sync-child SurfaceAttributes in Phase 2 protocol parity.
 fn park_sync_children(surface: &WlSurface, parked: &mut Vec<WlSurface>) {
     for child in get_children(surface) {
         if !is_sync_subsurface(&child) {
             continue;
         }
-        let did_park = with_states(&child, |states| {
+        with_states(&child, |states| {
             if let Some(cache) = states.data_map.get::<CachedBuffers>()
                 && let Ok(mut cache) = cache.lock()
             {
@@ -785,15 +831,13 @@ fn park_sync_children(surface: &WlSurface, parked: &mut Vec<WlSurface>) {
                 cache.parked = p.buffer.take();
                 cache.parked_damage = mem::take(&mut p.damage);
                 cache.parked_frames = mem::take(&mut p.frame_callbacks);
-                let (d, f) = (&cache.parked_damage, &cache.parked_frames);
-                cache.parked.is_some() || !d.is_empty() || !f.is_empty()
-            } else {
-                false
+                drop(attrs);
+                cache.parked_ext = Some(replace_pending_ext(states, cache.committed_ext));
+                let mut fb = states.cached_state.get::<PresentationFeedbackCachedState>();
+                cache.parked_feedback = mem::take(&mut fb.pending().callbacks);
             }
         });
-        if did_park {
-            parked.push(child.clone());
-        }
+        parked.push(child.clone());
         park_sync_children(&child, parked);
     }
 }
@@ -810,6 +854,12 @@ fn restore_parked(surface: &WlSurface) {
             let frames = mem::take(&mut cache.parked_frames);
             p.damage.splice(0..0, mem::take(&mut cache.parked_damage));
             p.frame_callbacks.splice(0..0, frames);
+            drop(attrs);
+            if let Some(ext) = cache.parked_ext.take() {
+                replace_pending_ext(states, Some(ext));
+                let mut fb = states.cached_state.get::<PresentationFeedbackCachedState>();
+                fb.pending().callbacks = mem::take(&mut cache.parked_feedback);
+            }
         }
     });
 }
@@ -929,13 +979,20 @@ impl CompositorHandler for State {
         let x11_visible = crate::xwayland::is_visible_tree(self, surface);
         #[cfg(not(feature = "xwayland"))]
         let x11_visible = false;
-        if proto_dirty
+        let root = crate::proto::popup::tree_root(self, surface);
+        let visible_commit = proto_dirty
             || (!is_sync_subsurface(surface)
-                && (self.windows.is_visible_tree(surface)
+                && (self.windows.is_visible_tree(&root)
+                    || crate::proto::layer_shell::is_visible(self, &root)
                     || x11_visible
-                    || self.cursor.is_live_surface_tree(surface)))
-        {
+                    || self.cursor.is_live_surface_tree(surface)));
+        let blocked_by_lock = self.core.is_locked()
+            && !self.proto.session_lock.is_lock_surface(surface)
+            && !self.cursor.is_live_surface_tree(surface);
+        if visible_commit && !blocked_by_lock {
             self.dirty = true;
+        } else if !is_sync_subsurface(surface) {
+            crate::proto::surface_ext::discard_tree(surface);
         }
     }
 
@@ -967,6 +1024,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
             // Keep a desync commit ordered after any still-cached sync entries.
             stash_pending_buffer(resource, sync);
             if !sync {
+                crate::proto::surface_ext::discard_superseded(resource);
                 park_sync_children(resource, &mut parked);
             }
         }

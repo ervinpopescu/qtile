@@ -283,11 +283,13 @@ impl Presenter {
         force: bool,
     ) -> Result<bool, Box<dyn Error>> {
         if self.paused {
+            proto::surface_ext::discard_unpresented(state);
             return Ok(false);
         }
         // Align scene bounds with the size bind() will latch before querying buffer age.
         self.resize(backend.window_size(), state);
         if self.paused {
+            proto::surface_ext::discard_unpresented(state);
             return Ok(false);
         }
         let pointer_pos = state.seat.seat.get_pointer().map(|p| p.current_location());
@@ -330,10 +332,25 @@ impl Presenter {
             drag_icon,
             lock,
         )?;
+        // shortcut: a commit without damage gets `discarded`, send `presented` when a client needs feedback for an unchanged frame.
         if damaged {
             // Submit only after render() ran so the EGL window surface is current.
             backend.submit(self.scene.damage())?;
             self.seq = self.seq.saturating_add(1);
+            if let Some(e) =
+                primary_id.and_then(|id| state.outputs.entries().iter().find(|e| e.id == id))
+            {
+                let fb = proto::surface_ext::collect_feedback(
+                    &e.output,
+                    &state.windows,
+                    self.scene.layers(),
+                    state.cursor.live_surface(),
+                    is_locked,
+                    lock_surface.as_ref(),
+                    &shown,
+                );
+                proto::surface_ext::finish_feedback(fb, self.seq);
+            }
             if let Some(log) = state.log.as_mut() {
                 let (w, h) = self.size.dimensions();
                 let line = format!("qtile: present {} {w}x{h}\n", self.seq);
@@ -356,6 +373,7 @@ impl Presenter {
             render::send_frames(&state.windows, state.cursor.live_surface(), &shown, elapsed);
             render::send_layer_frames(self.scene.layers(), &shown, elapsed);
         }
+        proto::surface_ext::discard_unpresented(state);
         Ok(damaged)
     }
 }
