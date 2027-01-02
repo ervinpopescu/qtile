@@ -10,7 +10,7 @@ use crate::{
     input, ipc,
 };
 use calloop::EventLoop;
-use qtile_config::{GeneralConfig, InputConfig, WaylandConfig};
+use qtile_config::{GeneralConfig, IdleTimerConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
@@ -27,6 +27,7 @@ pub fn run(
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
     wayland: WaylandConfig,
+    idle_timers: Vec<IdleTimerConfig>,
     config_path: PathBuf,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -85,6 +86,7 @@ pub fn run(
     state.seat.gestures.replace_bindings(gestures);
     state.seat.general = general;
     input::keyboard::set_loop_handle(&mut state, handle.clone());
+    crate::proto::idle::init(&mut state, &handle, idle_timers);
     if let Err(err) = input::keyboard::apply_rules(&mut state, inputs) {
         eprintln!("qtile: {err}");
     }

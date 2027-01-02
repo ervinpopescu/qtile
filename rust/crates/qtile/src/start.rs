@@ -1,4 +1,4 @@
-use qtile_config::{Config, GeneralConfig, InputConfig, WaylandConfig};
+use qtile_config::{Config, GeneralConfig, IdleTimerConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
@@ -23,6 +23,7 @@ type SessionBundle = (
     GeneralConfig,
     BTreeMap<String, InputConfig>,
     WaylandConfig,
+    Vec<IdleTimerConfig>,
 );
 
 fn build_session(config: Config, root: Option<&Path>) -> Result<SessionBundle, String> {
@@ -40,6 +41,7 @@ fn build_session(config: Config, root: Option<&Path>) -> Result<SessionBundle, S
         prepared.general,
         prepared.inputs,
         prepared.wayland,
+        prepared.idle_timers,
     ))
 }
 
@@ -63,7 +65,7 @@ fn load_session(
 pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
     let fallback =
         OutputSize::new(FALLBACK_WIDTH, FALLBACK_HEIGHT).ok_or("invalid fallback screen")?;
-    let ((screens, core, keys, gestures, general, inputs, wayland), startup_err) =
+    let ((screens, core, keys, gestures, general, inputs, wayland, idle_timers), startup_err) =
         load_session(path, fallback)?;
     if let Some(err) = startup_err {
         qtile_wayland::reload::log_startup_error(&err);
@@ -81,6 +83,7 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
                 general,
                 inputs,
                 wayland,
+                idle_timers,
                 config_path,
                 ready,
             )
@@ -93,6 +96,7 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
             general,
             wayland,
             inputs,
+            idle_timers,
             config_path,
             ready,
         ),
@@ -106,6 +110,7 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
                     general,
                     inputs,
                     wayland,
+                    idle_timers,
                     config_path,
                     ready,
                 )
@@ -119,6 +124,7 @@ pub fn run(backend: Backend, path: &Path) -> Result<(), Box<dyn Error>> {
                     general,
                     inputs,
                     wayland,
+                    idle_timers,
                     config_path,
                     ready,
                 );
@@ -148,7 +154,7 @@ mod tests {
         )?;
         let fallback =
             OutputSize::new(FALLBACK_WIDTH, FALLBACK_HEIGHT).ok_or("invalid fallback screen")?;
-        let ((_, _, _, _, _, _, wayland), err) = load_session(&path, fallback)?;
+        let ((_, _, _, _, _, _, wayland, _), err) = load_session(&path, fallback)?;
         assert!(err.is_some());
         assert!(wayland.xwayland);
         Ok(())

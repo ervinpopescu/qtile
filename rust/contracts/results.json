@@ -88,8 +88,8 @@
     },
     "command:core.get_idle_inhibitors": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/base/core.py:226"
     },
     "command:core.get_inputs": {
@@ -130,8 +130,8 @@
     },
     "command:core.remove_idle_inhibitor": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/base/core.py:221"
     },
     "command:core.session_lock_status": {
@@ -142,8 +142,8 @@
     },
     "command:core.set_idle_inhibitor": {
       "suite": "surface",
-      "status": "open",
-      "reason": "not registered",
+      "status": "passed",
+      "reason": "matches",
       "source": "libqtile/backend/base/core.py:216"
     },
     "command:core.set_keymap": {

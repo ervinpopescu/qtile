@@ -1,5 +1,5 @@
 use crate::layout::Layout;
-use crate::{Core, Effect, Event, Group, GroupId, ScreenId, WindowId};
+use crate::{Core, Effect, Event, Group, GroupId, InhibitorId, InhibitorKind, ScreenId, WindowId};
 use serde::Deserialize;
 use serde_json::json;
 pub use serde_json::{Map, Value};
@@ -205,11 +205,15 @@ const ITEMS_RET: Option<&str> = Some("tuple[bool, list[str | int] | None]");
 const CMDS_RET: Option<&str> = Some("list[str]");
 const DICT_RET: Option<&str> = Some("dict[str, Any]");
 
+const IDLE_INHIBITORS: &[ArgSpec] = &[arg("active_only", Bool, DBool(false), Some("bool"))];
 const COMMANDS: &[CommandSpec] = &[
     cmd_locked(C, None, "flush", &[], Some("None")),
     cmd_locked(C, None, "change_vt", VT_ARGS, Some("bool")),
     cmd_locked(C, None, "session_lock_status", &[], Some("bool")),
     cmd_locked(C, None, "commands", &[], CMDS_RET),
+    cmd(C, None, "set_idle_inhibitor", &[], Some("None")),
+    cmd(C, None, "remove_idle_inhibitor", &[], Some("None")),
+    cmd(C, None, "get_idle_inhibitors", IDLE_INHIBITORS, CMDS_RET),
     cmd(R, None, "status", &[], Some("Literal['OK']")),
     cmd(R, None, "windows", &[], Some("list[dict[str, Any]]")),
     cmd(
@@ -580,6 +584,38 @@ impl Core {
             _ => {}
         }
         match (kind, name) {
+            (C, "set_idle_inhibitor") => out(
+                Value::Null,
+                self.handle(Event::AddInhibitor {
+                    id: InhibitorId(0),
+                    kind: InhibitorKind::Manual,
+                }),
+            ),
+            (C, "remove_idle_inhibitor") => out(
+                Value::Null,
+                self.handle(Event::RemoveInhibitor(InhibitorId(0))),
+            ),
+            (C, "get_idle_inhibitors") => {
+                let active_only = bound.first().and_then(Value::as_bool).unwrap_or_default();
+                let inhibitors = self.idle_state().inhibitors().values().filter_map(|&kind| {
+                    let active = kind.is_active(self.lock_state(), |id| {
+                        self.window_info_data(id)
+                            .is_some_and(|(_, _, visible, _)| visible)
+                    });
+                    let (window, mode) = match kind {
+                        InhibitorKind::Manual => ("no window", "global"),
+                        InhibitorKind::Application(id) => {
+                            (self.window_info_data(id)?.0, "application")
+                        }
+                        _ => ("no window", "application"),
+                    };
+                    let status = if active { "ACTIVE" } else { "inactive" };
+                    (active || !active_only).then(|| {
+                        Value::String(format!("<window={window} type={mode} status={status}>"))
+                    })
+                });
+                out(Value::Array(inhibitors.collect()), vec![])
+            }
             (C, "flush") => out(Value::Null, vec![]),
             (C, "session_lock_status") => out(Value::Bool(self.is_locked()), vec![]),
             (C, "change_vt") => {

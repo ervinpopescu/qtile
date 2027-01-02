@@ -314,6 +314,15 @@ fn restore_keyboard_focus(state: &mut State) {
     }
 }
 
+pub(crate) fn is_visible(state: &State, root: &WlSurface) -> bool {
+    state.proto.layer_shell.entries.iter().any(|entry| {
+        entry.mapped
+            && entry.is_alive()
+            && entry.layer.wl_surface() == root
+            && state.outputs.is_powered(entry.output_id)
+    })
+}
+
 /// Return global logical placement and output rect for a popup owned by a mapped layer surface.
 pub(crate) fn popup_bounds(state: &State, root: &WlSurface) -> Option<(Placement, Rect)> {
     let entry = state

@@ -8,6 +8,7 @@ pub(crate) mod activation;
 pub(crate) mod bell;
 pub(crate) mod decoration;
 pub(crate) mod foreign_toplevel;
+pub(crate) mod idle;
 pub(crate) mod layer_shell;
 pub(crate) mod output_power;
 pub(crate) mod pointer_constraints;

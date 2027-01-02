@@ -17,7 +17,7 @@ use calloop::{
     generic::Generic,
     signals::{Signal, Signals},
 };
-use qtile_config::{GeneralConfig, InputConfig, WaylandConfig};
+use qtile_config::{GeneralConfig, IdleTimerConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core, Effect, Event, GroupId, OutputSize,
     command::{CommandError, ObjectKind, Target},
@@ -122,6 +122,7 @@ pub(crate) struct State {
     pub(crate) xwayland: crate::xwayland::XwaylandState,
     pub(crate) cursor: CursorState,
     pub(crate) core: Core,
+    pub(crate) idle: crate::proto::idle::Idle,
     pub(crate) windows: Windows,
     pub(crate) events: Vec<ipc::LiveEvent>,
     pub(crate) spawner: Spawner,
@@ -223,6 +224,7 @@ impl State {
             xwayland: crate::xwayland::XwaylandState::new(display),
             cursor: CursorState::from_config(&WaylandConfig::default()),
             core,
+            idle: Default::default(),
             windows: Windows::default(),
             events: Vec::new(),
             spawner: Spawner::new(ChildEnv {
@@ -614,6 +616,7 @@ impl State {
                     self.log_reload_error(&err);
                 }
                 self.cursor.configure(&prepared.wayland);
+                crate::proto::idle::configure(self, prepared.idle_timers);
                 self.dirty = true;
                 xdg::apply(self, &effects);
                 self.sync_surface_outputs();
@@ -1201,6 +1204,7 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
     loop {
         xdg::reap_dead(state);
         crate::proto::layer_shell::cleanup(state);
+        crate::proto::idle::sync(state);
         state.sync_surface_outputs();
         crate::proto::pointer_constraints::sync_active(state);
         seat::clear_dead_focus(state);
@@ -1356,6 +1360,7 @@ pub fn run(
     general: GeneralConfig,
     wayland: WaylandConfig,
     inputs: BTreeMap<String, InputConfig>,
+    idle_timers: Vec<IdleTimerConfig>,
     config_path: PathBuf,
     mut ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -1376,6 +1381,7 @@ pub fn run(
     state.seat.gestures.replace_bindings(gestures);
     state.seat.general = general;
     input::keyboard::set_loop_handle(&mut state, handle.clone());
+    crate::proto::idle::init(&mut state, &handle, idle_timers);
     if let Err(err) = input::keyboard::apply_rules(&mut state, inputs) {
         eprintln!("qtile: {err}");
     }

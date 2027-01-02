@@ -844,7 +844,7 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
         let build_opt = |field: Option<Spanned<Vec<Spanned<keys::ActionInput>>>>,
                          prefix: &str,
                          budget: &mut usize|
-         -> Result<Vec<KeyAction>, String> {
+         -> Result<Vec<qtile_core::keys::KeyAction>, String> {
             let Some(list) = field else {
                 return Ok(Vec::new());
             };
@@ -853,7 +853,9 @@ fn parse_sources(sources: &[Source], from_file: bool) -> Result<Config, String> 
             if raw.is_empty() {
                 return Err(at(offset, &format!("{prefix} cannot be empty")));
             }
-            keys::build_actions(raw, &vars, &configured_layouts, &names, budget, prefix, &at)
+            let actions =
+                keys::build_actions(raw, &vars, &configured_layouts, &names, budget, prefix, &at)?;
+            KeyBinding::build_actions(&actions).map_err(|err| at(offset, &err))
         };
         let run = build_opt(timer.run, "idle_timer.run", &mut expand_budget)?;
         let resume = build_opt(timer.resume, "idle_timer.resume", &mut expand_budget)?;

@@ -13,7 +13,7 @@ use calloop::{
     EventLoop, EventSource, Poll, PostAction, Readiness, RegistrationToken, Token, TokenFactory,
     timer::{TimeoutAction, Timer},
 };
-use qtile_config::{GeneralConfig, InputConfig, WaylandConfig};
+use qtile_config::{GeneralConfig, IdleTimerConfig, InputConfig, WaylandConfig};
 use qtile_core::{
     Core, OutputSize,
     keys::{KeyAction, KeyMatcher},
@@ -398,6 +398,7 @@ struct Session {
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
     wayland: WaylandConfig,
+    idle_timers: Vec<IdleTimerConfig>,
     child_env: ChildEnv,
     config_path: Option<PathBuf>,
     log: Option<Box<dyn Write>>,
@@ -433,6 +434,7 @@ fn run_loop<B: Backend>(
     state.seat.gestures.replace_bindings(session.gestures);
     state.seat.general = session.general;
     input::keyboard::set_loop_handle(&mut state, handle.clone());
+    crate::proto::idle::init(&mut state, &handle, session.idle_timers);
     if let Err(err) = input::keyboard::apply_rules(&mut state, session.inputs) {
         eprintln!("qtile: {err}");
     }
@@ -542,6 +544,7 @@ pub fn run(
     general: GeneralConfig,
     inputs: BTreeMap<String, InputConfig>,
     wayland: WaylandConfig,
+    idle_timers: Vec<IdleTimerConfig>,
     config_path: PathBuf,
     ready: impl Write,
 ) -> Result<(), Box<dyn Error>> {
@@ -592,6 +595,7 @@ pub fn run(
             general,
             inputs,
             wayland,
+            idle_timers,
             child_env,
             config_path: Some(config_path),
             log: display::debug_log(),

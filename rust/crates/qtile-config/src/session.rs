@@ -1,7 +1,7 @@
-use crate::keys::{ActionInput, KeyAction};
-use qtile_core::OutputSize;
+use crate::keys::ActionInput;
+use qtile_core::{OutputSize, keys::KeyAction};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use toml::Spanned;
 
 const DEFAULT_XCURSOR_SIZE: NonZeroU32 = const { NonZeroU32::new(24).unwrap() };
@@ -188,7 +188,7 @@ impl ScreenInput {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IdleTimerConfig {
-    pub timeout: NonZeroU64,
+    pub timeout: NonZeroU32,
     pub respect_inhibitors: bool,
     pub run: Vec<KeyAction>,
     pub resume: Vec<KeyAction>,
@@ -197,7 +197,7 @@ pub struct IdleTimerConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IdleTimerInput {
-    pub(crate) timeout: Spanned<NonZeroU64>,
+    pub(crate) timeout: Spanned<NonZeroU32>,
     #[serde(default = "default_true")]
     pub(crate) respect_inhibitors: bool,
     pub(crate) run: Option<Spanned<Vec<Spanned<ActionInput>>>>,
