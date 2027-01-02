@@ -379,6 +379,67 @@ delegate_noop!(Probe: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Probe: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(Probe: ignore ZxdgOutputMgr);
 
+pub(crate) struct TestClient<D> {
+    sock: UnixStream,
+    pub(crate) conn: Connection,
+    pub(crate) queue: EventQueue<D>,
+    pub(crate) qh: QueueHandle<D>,
+    pub(crate) data: D,
+}
+
+impl<
+    D: 'static
+        + wayland_client::Dispatch<wl_registry::WlRegistry, ()>
+        + wayland_client::Dispatch<wl_callback::WlCallback, ()>,
+> TestClient<D>
+{
+    pub(crate) fn connect_with(
+        display: &mut Display<State>,
+        state: &mut State,
+        data: D,
+    ) -> Result<Self, Box<dyn Error>> {
+        let (srv, cli) = UnixStream::pair()?;
+        let sock = cli.try_clone()?;
+        state.insert_peer(&mut display.handle(), srv)?;
+        let conn = Connection::from_socket(cli)?;
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut c = Self {
+            sock,
+            conn,
+            queue,
+            qh,
+            data,
+        };
+        c.try_sync(display, state)?;
+        c.try_sync(display, state)?;
+        Ok(c)
+    }
+
+    pub(crate) fn try_sync(
+        &mut self,
+        display: &mut Display<State>,
+        state: &mut State,
+    ) -> Result<(), WaylandError> {
+        self.conn.display().sync(&self.qh, ());
+        self.queue.flush()?;
+        let _ = step(display, state);
+        let _ = self.queue.dispatch_pending(&mut self.data);
+        if let Some(guard) = self.queue.prepare_read() {
+            guard.read()?;
+        }
+        let _ = self.queue.dispatch_pending(&mut self.data);
+        Ok(())
+    }
+}
+
+impl<D> Drop for TestClient<D> {
+    fn drop(&mut self) {
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 pub(crate) struct Harness {
     client: Client,
     pub(crate) peer: Weak<Peer>,
