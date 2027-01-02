@@ -989,6 +989,14 @@ def test_proc_children_and_wait_pids_gone():
     assert child.pid not in SESSION["proc_children"](os.getpid())
 
 
+def test_copy_slice_config_disables_xwayland(tmp_path):
+    cfg_path, keys_path, orig_keys = SESSION["copy_slice_config"](tmp_path)
+    cfg = cfg_path.read_text()
+    assert "[wayland]\nxwayland = false\n" in cfg
+    assert keys_path.read_text() == orig_keys
+    assert "xwayland" not in (SESSION["ROOT"] / "fixtures" / "slice.toml").read_text()
+
+
 def test_checked_foot_and_failing_foot_exit_codes(tmp_path, monkeypatch):
     import signal
     import subprocess

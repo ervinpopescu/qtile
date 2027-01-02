@@ -21,8 +21,8 @@ from contextlib import contextmanager
 from itertools import pairwise
 from pathlib import Path
 
-from build_cli import build_cli
 import session_cases
+from build_cli import build_cli
 
 ROOT = Path(__file__).resolve().parent.parent
 # Minimum global versions required by foot (xdg_wm_base >= 2 for tiled states).
@@ -3148,7 +3148,10 @@ def copy_slice_config(ctrl):
     cfg_path = ctrl / "slice.toml"
     keys_path = ctrl / "keys.toml"
     orig_keys = (ROOT / "fixtures" / "keys.toml").read_text()
-    cfg_path.write_text((ROOT / "fixtures" / "slice.toml").read_text())
+    # Acceptance cases are Wayland-only; disable Xwayland so strict child checks stay exact.
+    cfg_path.write_text(
+        (ROOT / "fixtures" / "slice.toml").read_text() + "\n[wayland]\nxwayland = false\n"
+    )
     keys_path.write_text(orig_keys)
     return cfg_path, keys_path, orig_keys
 
