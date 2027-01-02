@@ -255,13 +255,46 @@ impl Driver {
         }
     }
 
-    #[allow(dead_code)] // Hook for gamma-control and DRM tracks.
-    pub(crate) fn set_gamma(
-        &mut self,
-        _output: OutputId,
-        _lut: &[u16],
-    ) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported)
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
+    pub(crate) fn gamma_size(&self, output: OutputId) -> Option<u32> {
+        match self {
+            Self::Headless(_) | Self::Nested => None,
+            #[cfg(feature = "drm")]
+            Self::Drm(drm) => drm.gamma_size(output),
+        }
+    }
+
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
+    pub(crate) fn set_gamma(&mut self, output: OutputId, lut: &[u16]) -> Result<(), BackendError> {
+        match self {
+            Self::Headless(_) | Self::Nested => Err(BackendError::Unsupported),
+            #[cfg(feature = "drm")]
+            Self::Drm(drm) => drm.set_gamma(output, lut),
+        }
+    }
+
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
+    pub(crate) fn restore_gamma(&mut self, output: OutputId) {
+        #[cfg(feature = "drm")]
+        if let Self::Drm(drm) = self {
+            drm.restore_gamma(output);
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
+    pub(crate) fn on_output_removed(&mut self, output: OutputId) {
+        #[cfg(feature = "drm")]
+        if let Self::Drm(drm) = self {
+            drm.on_output_removed(output);
+        }
+    }
+
+    #[cfg(feature = "drm")]
+    pub(crate) fn shutdown_gamma(&mut self) {
+        if let Self::Drm(drm) = self {
+            drm.shutdown_gamma();
+        }
     }
 
     pub(crate) fn request_render(&mut self, dirty: &mut bool) -> Result<(), BackendError> {
@@ -274,7 +307,7 @@ impl Driver {
         match self {
             Self::Headless(_) | Self::Nested => Err(BackendError::Unsupported),
             #[cfg(feature = "drm")]
-            Self::Drm(drm) => drm.session.change_vt(vt),
+            Self::Drm(drm) => drm.change_vt(vt),
         }
     }
 }
@@ -423,6 +456,7 @@ mod tests {
         assert!(headless.supports_output_power());
         assert_eq!(headless.set_output_power(id, false), Ok(()));
         assert_eq!(headless.set_output_power(id, true), Ok(()));
+        assert_eq!(headless.gamma_size(id), None);
         assert_eq!(headless.set_gamma(id, &[]), Err(BackendError::Unsupported));
         assert_eq!(headless.change_vt(2), Err(BackendError::Unsupported));
 
@@ -436,6 +470,8 @@ mod tests {
             nested.test_mode(id, size, 60_000),
             Err(BackendError::Unsupported)
         );
+        assert_eq!(nested.gamma_size(id), None);
+        assert_eq!(nested.set_gamma(id, &[]), Err(BackendError::Unsupported));
         assert_eq!(
             nested.apply_mode(id, size, 60_000),
             Err(BackendError::Unsupported)

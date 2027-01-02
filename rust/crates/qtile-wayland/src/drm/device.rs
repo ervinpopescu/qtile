@@ -4,6 +4,7 @@ use crate::{
     display::State,
     drm::{
         connector::{self, ConnectorMeta, HotplugDebounce, ModeInfo},
+        gamma::{self, CrtcKey, DrmGammaOps, OutputGamma},
         session::DrmSession,
     },
     outputs::{OutputSpec, Outputs},
@@ -40,7 +41,10 @@ use smithay::{
     },
     output::{Output, Scale},
     reexports::{
-        drm::control::{Device as ControlDevice, Mode, ModeTypeFlags, connector as drm_conn, crtc},
+        drm::control::{
+            Device as ControlDevice, Event as DrmControlEvent, Mode, ModeTypeFlags,
+            connector as drm_conn, crtc,
+        },
         wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
     },
     utils::{DeviceFd, Transform},
@@ -49,7 +53,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type GbmBackend = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
@@ -99,12 +103,17 @@ struct DrmDevices {
     gpus: BTreeMap<dev_t, GpuDevice>,
 }
 
-const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
+const FLIP_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Combined `libseat` session, output control state, and optional live DRM/GBM/GLES devices.
 pub(crate) struct DrmDriver {
     pub(crate) session: DrmSession,
     controls: BTreeMap<OutputId, OutputControlState>,
+    gamma: BTreeMap<CrtcKey, OutputGamma>,
+    output_crtc: BTreeMap<OutputId, CrtcKey>,
+    #[cfg(test)]
+    gamma_stubs: BTreeMap<CrtcKey, gamma::TestGammaStub>,
     live: Option<DrmDevices>,
     screen_configs: Vec<ScreenConfig>,
     debounce: HotplugDebounce,
@@ -128,6 +137,10 @@ impl DrmDriver {
         Self {
             session,
             controls: BTreeMap::new(),
+            gamma: BTreeMap::new(),
+            output_crtc: BTreeMap::new(),
+            #[cfg(test)]
+            gamma_stubs: BTreeMap::new(),
             live: None,
             screen_configs: Vec::new(),
             debounce: HotplugDebounce::default(),
@@ -182,9 +195,241 @@ impl DrmDriver {
         self.controls.get(&id)
     }
 
+    #[cfg(test)]
+    fn test_crtc_key(id: OutputId) -> CrtcKey {
+        let raw = u32::try_from(id.0).unwrap_or(1).max(1);
+        let handle =
+            crtc::Handle::from(std::num::NonZeroU32::new(raw).unwrap_or(std::num::NonZeroU32::MIN));
+        CrtcKey(0, handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_gamma_for_test(
+        &mut self,
+        id: OutputId,
+        mode: gamma::GammaMode,
+        stub: gamma::TestGammaStub,
+    ) {
+        let key = Self::test_crtc_key(id);
+        self.gamma.insert(key, OutputGamma::new(mode));
+        self.output_crtc.insert(id, key);
+        self.gamma_stubs.insert(key, stub);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gamma_stub_mut(&mut self, id: OutputId) -> Option<&mut gamma::TestGammaStub> {
+        self.gamma_stubs.get_mut(&Self::test_crtc_key(id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_gamma_after_vblank_for_test(&mut self, id: OutputId) -> bool {
+        let key = Self::test_crtc_key(id);
+        self.flush_gamma_crtc(key, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_mode_frame_queued_for_test(&mut self, id: OutputId) {
+        if let Some(entry) = self.gamma.get_mut(&Self::test_crtc_key(id)) {
+            entry.on_mode_frame_queued();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_crtcs(&self, dev_id: dev_t) -> Vec<crtc::Handle> {
+        let active = self
+            .output_crtc
+            .values()
+            .filter(|k| k.0 == dev_id)
+            .map(|k| k.1);
+        reserved_crtcs_for(active, &self.gamma, dev_id)
+    }
+
+    fn with_gamma_crtc<R>(
+        &mut self,
+        key: CrtcKey,
+        f: impl FnOnce(&mut OutputGamma, bool, &mut dyn gamma::GammaOps) -> R,
+    ) -> Option<R> {
+        let active = self.session.is_active();
+        let entry = self.gamma.get_mut(&key)?;
+        if let Some(live) = self.live.as_ref()
+            && let Some((dev, crtc, pending_flip)) = live_crtc_ref(live, key)
+        {
+            return Some(f(
+                entry,
+                active && !pending_flip,
+                &mut DrmGammaOps(dev, crtc),
+            ));
+        }
+        #[cfg(test)]
+        if let Some(stub) = self.gamma_stubs.get_mut(&key) {
+            return Some(f(entry, active && !stub.pending_flip, stub));
+        }
+        None
+    }
+
+    fn output_for_crtc(&self, key: CrtcKey) -> Option<OutputId> {
+        self.output_crtc
+            .iter()
+            .find(|(_, k)| **k == key)
+            .map(|(&id, _)| id)
+    }
+
+    fn prune_detached_gamma(&mut self, key: CrtcKey) {
+        if self.output_for_crtc(key).is_none()
+            && self.gamma.get(&key).is_some_and(OutputGamma::is_idle)
+        {
+            self.gamma.remove(&key);
+            self.needs_rescan = true;
+        }
+    }
+
+    fn flush_gamma_crtc(&mut self, key: CrtcKey, after_vblank: bool) -> bool {
+        let ok = self
+            .with_gamma_crtc(key, |g, can_apply, ops| {
+                if !can_apply {
+                    true
+                } else if after_vblank {
+                    g.flush_after_vblank(ops)
+                } else {
+                    g.flush_ready(ops)
+                }
+            })
+            .unwrap_or(true);
+        self.prune_detached_gamma(key);
+        ok
+    }
+
+    fn drain_flips_for_shutdown(&mut self) {
+        if !self.gamma.values().any(OutputGamma::needs_hardware_restore) {
+            return;
+        }
+        let deadline = Instant::now() + FLIP_DRAIN_TIMEOUT;
+        if let Some(live) = self.live.as_mut() {
+            for gpu in live.gpus.values_mut() {
+                drain_pending_flips_until(gpu, deadline);
+            }
+        }
+        #[cfg(test)]
+        for stub in self.gamma_stubs.values_mut() {
+            stub.drain_flip();
+        }
+    }
+
+    pub(crate) fn gamma_size(&self, output: OutputId) -> Option<u32> {
+        let key = self.output_crtc.get(&output)?;
+        self.gamma.get(key).map(OutputGamma::size)
+    }
+
+    pub(crate) fn set_gamma(&mut self, output: OutputId, lut: &[u16]) -> Result<(), BackendError> {
+        let Some(&key) = self.output_crtc.get(&output) else {
+            return Err(BackendError::Unsupported);
+        };
+        self.with_gamma_crtc(key, |g, ok, ops| g.set(lut, ok, ops))
+            .unwrap_or(Err(BackendError::Unsupported))
+    }
+
+    pub(crate) fn restore_gamma(&mut self, output: OutputId) {
+        if let Some(&key) = self.output_crtc.get(&output) {
+            self.with_gamma_crtc(key, |g, ok, ops| {
+                let _ = g.restore(ok, !ok, ops);
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_output_removed(&mut self, output: OutputId) {
+        if let Some(key) = self.output_crtc.remove(&output) {
+            self.with_gamma_crtc(key, |g, ok, ops| {
+                let _ = g.restore(ok, !ok, ops);
+            });
+            self.prune_detached_gamma(key);
+        }
+    }
+
+    pub(crate) fn flush_gamma_for_crtc(
+        &mut self,
+        dev_id: dev_t,
+        crtc: crtc::Handle,
+    ) -> Option<OutputId> {
+        let key = CrtcKey(dev_id, crtc);
+        let out_id = self.output_for_crtc(key);
+        (!self.flush_gamma_crtc(key, true))
+            .then_some(out_id)
+            .flatten()
+    }
+
+    pub(crate) fn flush_all_pending_gamma(&mut self) -> Vec<OutputId> {
+        let mut failed = Vec::new();
+        for key in self.gamma.keys().copied().collect::<Vec<_>>() {
+            let out_id = self.output_for_crtc(key);
+            if !self.flush_gamma_crtc(key, false)
+                && let Some(id) = out_id
+            {
+                failed.push(id);
+            }
+        }
+        failed
+    }
+
+    fn on_vt_leave(&mut self, can_write: bool) {
+        for key in self.gamma.keys().copied().collect::<Vec<_>>() {
+            self.with_gamma_crtc(key, |g, ok, ops| g.on_vt_leave(can_write && ok, ops));
+        }
+    }
+
+    fn on_vt_resume(&mut self) {
+        for entry in self.gamma.values_mut() {
+            entry.on_vt_resume();
+        }
+    }
+
+    pub(crate) fn change_vt(&mut self, vt: u32) -> Result<(), BackendError> {
+        crate::drm::session::validate_vt(vt)?;
+        let was_active = self.session.is_active();
+        if was_active {
+            // Do not drain flips out-of-band here: idle CRTCs restore now and busy CRTCs
+            // stay Suspended so normal VBlank completion can restore without hurting other outputs.
+            self.on_vt_leave(true);
+        }
+        let res = self.session.change_vt(vt);
+        if res.is_err() && was_active {
+            self.on_vt_resume();
+            let _ = self.flush_all_pending_gamma();
+        }
+        res
+    }
+
+    /// Drain pending flips with one shared timeout and restore all modified CRTC gamma tables.
+    pub(crate) fn shutdown_gamma(&mut self) {
+        if !self.session.is_active() {
+            return;
+        }
+        self.drain_flips_for_shutdown();
+        for key in self.gamma.keys().copied().collect::<Vec<_>>() {
+            // Always attempt a final restore before closing DRM even if flip draining timed out.
+            if let Some(Err(err)) =
+                self.with_gamma_crtc(key, |g, _, ops| g.restore(true, false, ops))
+            {
+                eprintln!(
+                    "qtile: failed to restore DRM gamma on shutdown for {:?}: {err}",
+                    key.1
+                );
+            }
+            self.prune_detached_gamma(key);
+        }
+    }
+
     pub(crate) fn set_session_active(&mut self, active: bool) {
         let was_active = self.session.is_active();
+        if !active {
+            // Smithay 0.7.1 acknowledges seat disable before invoking PauseSession, so a
+            // seat-initiated pause while a flip is pending cannot restore gamma until activation.
+            self.on_vt_leave(was_active);
+        }
         self.session.set_active(active);
+        if active && !was_active {
+            self.on_vt_resume();
+        }
         let Some(live) = self.live.as_mut() else {
             return;
         };
@@ -380,6 +625,11 @@ impl DrmDriver {
         if let Some(ctrl) = self.controls.get_mut(&output) {
             ctrl.current_mode = next_info;
         }
+        if let Some(&key) = self.output_crtc.get(&output)
+            && let Some(entry) = self.gamma.get_mut(&key)
+        {
+            entry.on_mode_changed();
+        }
         Ok(())
     }
 
@@ -557,10 +807,12 @@ impl DrmDriver {
         let mut removed = Vec::new();
         for &id in gpu.outputs.keys() {
             self.controls.remove(&id);
+            self.output_crtc.remove(&id);
             if let Some(out) = state_outputs.remove(display, id) {
                 removed.push((id, out));
             }
         }
+        self.gamma.retain(|key, _| key.0 != dev_id);
         live.gpu_manager.as_mut().remove_node(&gpu.node);
         removed
     }
@@ -602,6 +854,18 @@ impl DrmDriver {
             .collect();
         for id in stale {
             if let Some(old) = gpu.outputs.remove(&id) {
+                self.output_crtc.remove(&id);
+                let key = CrtcKey(dev_id, old.crtc);
+                if let Some(entry) = self.gamma.get_mut(&key) {
+                    let _ = entry.restore(
+                        self.session.is_active() && !old.pending_flip,
+                        old.pending_flip,
+                        &mut DrmGammaOps(gpu.output_mgr.device(), old.crtc),
+                    );
+                    if entry.is_idle() {
+                        self.gamma.remove(&key);
+                    }
+                }
                 gpu.crtc_to_output.remove(&old.crtc);
                 self.controls.remove(&id);
                 if let Some(out) = state_outputs.remove(display, id) {
@@ -610,7 +874,8 @@ impl DrmDriver {
                 changed = true;
             }
         }
-        let mut used: Vec<crtc::Handle> = gpu.crtc_to_output.keys().copied().collect();
+        // Keep detached CRTCs with pending flips or gamma restores reserved until they finish.
+        let mut used = reserved_crtcs_for(gpu.crtc_to_output.keys().copied(), &self.gamma, dev_id);
         let mut next_x = state_outputs
             .infos()
             .iter()
@@ -740,6 +1005,11 @@ impl DrmDriver {
                 .dimensions()
                 .0;
             next_x = next_x.max(location.0.saturating_add(log_w));
+            let gamma_key = CrtcKey(dev_id, crtc);
+            if let Some(mode) = gamma::probe_mode(gpu.output_mgr.device(), crtc) {
+                self.gamma.insert(gamma_key, OutputGamma::new(mode));
+                self.output_crtc.insert(out_id, gamma_key);
+            }
             gpu.crtc_to_output.insert(crtc, out_id);
             gpu.outputs.insert(
                 out_id,
@@ -827,7 +1097,7 @@ impl DrmDriver {
         let global_dirty = std::mem::take(dirty);
         let elapsed = self.start.elapsed();
         let mut retry_lock = false;
-        for gpu in live.gpus.values_mut() {
+        for (&dev_id, gpu) in &mut live.gpus {
             for (&out_id, out) in &mut gpu.outputs {
                 if global_dirty {
                     out.needs_render = true;
@@ -896,6 +1166,9 @@ impl DrmDriver {
                     }
                     Err(RenderFrameError::PrepareFrame(FrameError::EmptyFrame)) => {
                         out.needs_render = false;
+                        if let Some(entry) = self.gamma.get_mut(&CrtcKey(dev_id, out.crtc)) {
+                            entry.on_mode_frame_empty();
+                        }
                         if is_locked {
                             presented.push(out_id);
                         }
@@ -916,6 +1189,9 @@ impl DrmDriver {
                 };
                 if is_empty {
                     out.needs_render = false;
+                    if let Some(entry) = self.gamma.get_mut(&CrtcKey(dev_id, out.crtc)) {
+                        entry.on_mode_frame_empty();
+                    }
                     if is_locked {
                         presented.push(out_id);
                         if let Some(surf) = lock_surface {
@@ -932,9 +1208,15 @@ impl DrmDriver {
                         out.needs_render = false;
                         out.last_states = Some(states);
                         out.last_locked = is_locked.then_some(lock_surface);
+                        if let Some(entry) = self.gamma.get_mut(&CrtcKey(dev_id, out.crtc)) {
+                            entry.on_mode_frame_queued();
+                        }
                     }
                     Err(FrameError::EmptyFrame) => {
                         out.needs_render = false;
+                        if let Some(entry) = self.gamma.get_mut(&CrtcKey(dev_id, out.crtc)) {
+                            entry.on_mode_frame_empty();
+                        }
                         if is_locked {
                             presented.push(out_id);
                             if let Some(surf) = lock_surface {
@@ -964,15 +1246,82 @@ impl DrmDriver {
     }
 }
 
+fn reserved_crtcs_for(
+    active: impl IntoIterator<Item = crtc::Handle>,
+    gamma: &BTreeMap<CrtcKey, OutputGamma>,
+    dev_id: dev_t,
+) -> Vec<crtc::Handle> {
+    let mut used: Vec<crtc::Handle> = active.into_iter().collect();
+    for key in gamma.keys() {
+        if key.0 == dev_id && !used.contains(&key.1) {
+            used.push(key.1);
+        }
+    }
+    used
+}
+
+fn live_crtc_ref(live: &DrmDevices, key: CrtcKey) -> Option<(&DrmDevice, crtc::Handle, bool)> {
+    let gpu = live.gpus.get(&key.0)?;
+    let pending_flip = gpu
+        .crtc_to_output
+        .get(&key.1)
+        .and_then(|id| gpu.outputs.get(id))
+        .is_some_and(|o| o.pending_flip);
+    Some((gpu.output_mgr.device(), key.1, pending_flip))
+}
+
+fn drain_pending_flips_until(gpu: &mut GpuDevice, deadline: Instant) {
+    while gpu.outputs.values().any(|o| o.pending_flip) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let ts = rustix::event::Timespec {
+            tv_sec: i64::try_from(rem.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(rem.subsec_nanos()),
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            gpu.output_mgr.device(),
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&ts)) {
+            Ok(0) => break,
+            Ok(_) => {
+                let Ok(events) = gpu.output_mgr.device().receive_events() else {
+                    break;
+                };
+                for ev in events {
+                    if let DrmControlEvent::PageFlip(pf) = ev
+                        && let Some(&out_id) = gpu.crtc_to_output.get(&pf.crtc)
+                        && let Some(out) = gpu.outputs.get_mut(&out_id)
+                    {
+                        let _ = out.drm_output.frame_submitted();
+                        out.pending_flip = false;
+                        out.last_locked = None;
+                        out.last_states = None;
+                    }
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 fn handle_drm_event(state: &mut State, dev_id: dev_t, event: DrmEvent) {
     match event {
         DrmEvent::VBlank(crtc) => {
             let currently_locked = state.core.is_locked();
-            let locked_out = if let crate::driver::Driver::Drm(drm) = &mut state.driver {
-                drm.on_vblank(dev_id, crtc, &state.windows, currently_locked)
-            } else {
-                None
-            };
+            let (locked_out, gamma_failed) =
+                if let crate::driver::Driver::Drm(drm) = &mut state.driver {
+                    let locked = drm.on_vblank(dev_id, crtc, &state.windows, currently_locked);
+                    (locked, drm.flush_gamma_for_crtc(dev_id, crtc))
+                } else {
+                    (None, None)
+                };
+            if let Some(out_id) = gamma_failed {
+                state.proto.gamma_control.fail_output(out_id);
+            }
             if let Some(out_id) = locked_out {
                 session_lock::mark_presented(state, out_id);
             }
@@ -1044,6 +1393,14 @@ pub(crate) fn post_dispatch(state: &mut State, handle: &LoopHandle<'static, Stat
     }
     if sync {
         state.sync_outputs();
+    }
+    let gamma_failed = if let crate::driver::Driver::Drm(drm) = &mut state.driver {
+        drm.flush_all_pending_gamma()
+    } else {
+        Vec::new()
+    };
+    for out_id in gamma_failed {
+        state.proto.gamma_control.fail_output(out_id);
     }
     let presented = if let crate::driver::Driver::Drm(drm) = &mut state.driver {
         drm.render_dirty(
@@ -1187,5 +1544,70 @@ mod tests {
         assert_eq!(drm.hotplug_timeout(), None);
         drm.set_session_active(true);
         assert!(drm.hotplug_timeout().is_some_and(|d| d <= LOCK_RETRY_DELAY));
+    }
+
+    #[test]
+    fn unplug_and_vt_switch_preserve_other_monitor_flips_reserve_crtc_and_retry_shutdown_restore()
+    -> Result<(), Box<dyn Error>> {
+        let mut drm = DrmDriver::new(DrmSession::stub_for_test(true));
+        let out_a = OutputId(1);
+        let out_b = OutputId(2);
+        let crtc_a = DrmDriver::test_crtc_key(out_a).1;
+        let crtc_b = DrmDriver::test_crtc_key(out_b).1;
+        drm.insert_gamma_for_test(
+            out_a,
+            gamma::GammaMode::Legacy { size: 4 },
+            gamma::TestGammaStub::new(4),
+        );
+        drm.insert_gamma_for_test(
+            out_b,
+            gamma::GammaMode::Legacy { size: 4 },
+            gamma::TestGammaStub::new(4),
+        );
+        let orig = gamma::identity_lut(4);
+        let warm = vec![10u16; 12];
+        let warm_b = vec![22u16; 12];
+        drm.set_gamma(out_a, &warm)?;
+        drm.gamma_stub_mut(out_a).ok_or("a")?.pending_flip = true;
+        drm.gamma_stub_mut(out_b).ok_or("b")?.pending_flip = true;
+        drm.set_gamma(out_b, &warm_b)?;
+
+        // Point 1: VT switch does not steal output B's pending flip out-of-band.
+        drm.change_vt(2)?;
+        assert!(drm.gamma_stub_mut(out_b).ok_or("b")?.pending_flip);
+        drm.set_session_active(false);
+        drm.set_session_active(true);
+
+        // Point 3: unplugging output A while its flip is pending keeps its CRTC reserved.
+        drm.on_output_removed(out_a);
+        let reserved = drm.reserved_crtcs(0);
+        assert!(reserved.contains(&crtc_a) && reserved.contains(&crtc_b));
+        assert_eq!(
+            connector::select_crtc(&[crtc_a, crtc_b], &reserved, &[vec![crtc_a, crtc_b]], None),
+            None
+        );
+        // flush_ready must not restore A while wait_flip is still true.
+        assert!(drm.flush_all_pending_gamma().is_empty());
+        assert!(drm.reserved_crtcs(0).contains(&crtc_a));
+        // Normal VBlank completion restores A and releases its CRTC reservation.
+        drm.gamma_stub_mut(out_a).ok_or("a")?.pending_flip = false;
+        assert!(drm.flush_gamma_after_vblank_for_test(out_a));
+        assert_eq!(drm.gamma_stub_mut(out_a).ok_or("a")?.current, orig);
+        assert!(!drm.reserved_crtcs(0).contains(&crtc_a));
+
+        // Output B still completes its own flip normally and applies warm_b.
+        drm.gamma_stub_mut(out_b).ok_or("b")?.pending_flip = false;
+        assert!(drm.flush_gamma_after_vblank_for_test(out_b));
+        assert_eq!(drm.gamma_stub_mut(out_b).ok_or("b")?.current, warm_b);
+
+        // Point 4: shutdown retries restore once even if flip draining times out.
+        {
+            let stub_b = drm.gamma_stub_mut(out_b).ok_or("b")?;
+            stub_b.pending_flip = true;
+            stub_b.block_drain_flip = true;
+        }
+        drm.shutdown_gamma();
+        assert_eq!(drm.gamma_stub_mut(out_b).ok_or("b")?.current, orig);
+        Ok(())
     }
 }

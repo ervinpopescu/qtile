@@ -811,6 +811,10 @@ fn apply_or_test(state: &mut State, cfg_res: &Config, data: &ConfigData, apply: 
                     if r.powered != p.powered {
                         state.proto.output_power.notify_mode(p.id, r.powered);
                     }
+                    if !enabled && p.enabled {
+                        state.driver.restore_gamma(p.id);
+                        state.proto.gamma_control.on_output_removed(p.id);
+                    }
                 }
             }
             cfg_res.failed();
@@ -851,6 +855,8 @@ fn apply_or_test(state: &mut State, cfg_res: &Config, data: &ConfigData, apply: 
             HeadPlan::Disable(id) => {
                 let out = state.outputs.entry(id).map(|e| e.output.clone());
                 state.outputs.set_enabled(&dh, id, false);
+                state.driver.restore_gamma(id);
+                state.proto.gamma_control.on_output_removed(id);
                 if let Some(out) = out {
                     crate::proto::layer_shell::on_output_removed(state, id, &out);
                 }

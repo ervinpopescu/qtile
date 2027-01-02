@@ -2,6 +2,7 @@
 
 pub(crate) mod connector;
 pub(crate) mod device;
+pub(crate) mod gamma;
 mod libinput;
 pub(crate) mod session;
 
@@ -122,5 +123,6 @@ pub fn run(
             ipc.publish(state.events.drain(..))?;
         }
     }
+    state.driver.shutdown_gamma();
     Ok(())
 }

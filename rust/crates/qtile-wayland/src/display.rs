@@ -381,6 +381,7 @@ impl State {
                 |_, _, &()| true,
             );
         }
+        self.driver.on_output_removed(id);
         self.proto.on_output_removed(id);
         crate::proto::layer_shell::on_output_removed(self, id, &removed);
         self.sync_outputs();
