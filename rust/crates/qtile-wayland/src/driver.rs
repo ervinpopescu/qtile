@@ -198,9 +198,11 @@ impl Backend for State {
                 Ok(())
             }
             Effect::ChangeVt(vt) => self.driver.change_vt(*vt),
-            Effect::SetIdleInhibited(_) | Effect::SetIdleTimers(_) | Effect::Shutdown => {
-                Err(BackendError::Unsupported)
+            Effect::SetIdleInhibited(_) | Effect::SetIdleTimers(_) => {
+                crate::proto::idle::apply(self, effect);
+                Ok(())
             }
+            Effect::Shutdown => Err(BackendError::Unsupported),
             Effect::Close(id) => crate::proto::foreign_toplevel::send_close(self, *id),
             Effect::SyncToplevel(id) => {
                 crate::proto::foreign_toplevel::sync_toplevel(self, *id);

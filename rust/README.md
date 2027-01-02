@@ -98,7 +98,7 @@ user names, and hostnames redacted. Never commit files from `rust/tmp/`.
 
 - Config and commands: no Python `config.py`, no Python marshal IPC, no `eval`
   (including `qticc` bulk help), no Wayland `restart`, no IPC `spawn`, and no
-  `chord`, `rule`, `idle_timer`, `on`, `widget`, or `general` TOML fields.
+  `chord`, `rule`, `on`, `widget`, or `general` TOML fields.
   Reload rejects removal of an occupied group until a migration rule exists,
   and keeps the live output size.
 - Layouts, bars, and widgets: only `max` and `columns` exist. The other 16

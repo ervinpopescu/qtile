@@ -79,8 +79,11 @@ impl KeyBinding {
             Modifiers::from_modifiers(self.modifiers.iter().copied()),
             self.key.clone(),
         );
-        let actions = self
-            .actions
+        Ok((combo, Self::build_actions(&self.actions)?))
+    }
+
+    pub(crate) fn build_actions(actions: &[KeyAction]) -> Result<Vec<RuntimeAction>, String> {
+        actions
             .iter()
             .map(|action| match action {
                 KeyAction::Command {
@@ -99,8 +102,7 @@ impl KeyBinding {
                     when_layouts: when_layouts.clone(),
                 }),
             })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok((combo, actions))
+            .collect()
     }
 }
 

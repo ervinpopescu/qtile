@@ -86,6 +86,7 @@ pub(crate) fn apply(state: &mut State, effects: &[Effect]) {
     let mut focus_changed = false;
     let mut sync_ws = false;
     for effect in effects {
+        crate::proto::idle::apply(state, effect);
         match *effect {
             Effect::SyncToplevel(id) => crate::proto::foreign_toplevel::sync_toplevel(state, id),
             Effect::Close(id) => {

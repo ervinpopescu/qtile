@@ -416,8 +416,7 @@ pub(crate) fn cancel_grabs(state: &mut State) {
     }
 }
 
-/// Hook notified on user input activity (wired to idle tracking in R20).
-pub(crate) fn on_activity(_state: &mut State) {}
+pub(crate) use crate::proto::idle::activity as on_activity;
 
 /// Apply pointer-related `Core` effects after window placements update.
 ///
@@ -440,6 +439,23 @@ pub(crate) fn apply_effects(state: &mut State, effects: &[Effect]) {
 pub(crate) fn handle_event<B: InputBackend>(state: &mut State, event: InputEvent<B>) {
     use smithay::backend::input::Event as _;
     let drop_non_release = state.core.is_locked() && !state.proto.session_lock.has_surfaces();
+    if drop_non_release
+        && (matches!(
+            event,
+            InputEvent::PointerMotion { .. }
+                | InputEvent::PointerMotionAbsolute { .. }
+                | InputEvent::PointerAxis { .. }
+                | InputEvent::GestureSwipeBegin { .. }
+                | InputEvent::GestureSwipeUpdate { .. }
+                | InputEvent::GesturePinchBegin { .. }
+                | InputEvent::GesturePinchUpdate { .. }
+                | InputEvent::GestureHoldBegin { .. }
+                | InputEvent::TouchDown { .. }
+                | InputEvent::TouchMotion { .. }
+        ) || matches!(&event, InputEvent::PointerButton { event } if event.state() == ButtonState::Pressed))
+    {
+        on_activity(state);
+    }
     match event {
         InputEvent::DeviceAdded { device } => {
             keyboard::record_device(state, &device);

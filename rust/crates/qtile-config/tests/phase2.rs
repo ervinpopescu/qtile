@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use qtile_config::{
-    AccelProfile, ClickMethod, KeyAction, ScrollButton, ScrollButtonName, ScrollMethod,
-    TapButtonMap, Transform, parse, parse_file,
+    AccelProfile, ClickMethod, ScrollButton, ScrollButtonName, ScrollMethod, TapButtonMap,
+    Transform, parse, parse_file,
 };
+use qtile_core::keys::KeyAction;
 use std::{fs, path::Path, time::SystemTime};
 
 const BASE: &str = "group = [{ name = 'a' }]\nlayout = [{ type = 'max' }]\n";

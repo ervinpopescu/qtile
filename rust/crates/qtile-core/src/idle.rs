@@ -12,10 +12,11 @@ pub enum InhibitorKind {
     Layer { visible: bool },
     SessionLock { visible: bool },
     Manual,
+    UnassignedSurface,
 }
 
 impl InhibitorKind {
-    fn is_active(
+    pub(crate) fn is_active(
         self,
         lock_state: LockState,
         is_window_visible: impl Fn(WindowId) -> bool,
@@ -26,7 +27,7 @@ impl InhibitorKind {
         match self {
             Self::Application(id) => is_window_visible(id),
             Self::Layer { visible } | Self::SessionLock { visible } => visible,
-            Self::Manual => true,
+            Self::Manual | Self::UnassignedSurface => true,
         }
     }
 }
@@ -47,6 +48,10 @@ pub struct IdleState {
 }
 
 impl IdleState {
+    pub fn inhibitors(&self) -> &BTreeMap<InhibitorId, InhibitorKind> {
+        &self.inhibitors
+    }
+
     pub(crate) fn insert(&mut self, id: InhibitorId, kind: InhibitorKind) {
         self.inhibitors.insert(id, kind);
     }

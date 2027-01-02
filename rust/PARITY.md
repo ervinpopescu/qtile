@@ -8,7 +8,7 @@ baseline globals from `contracts/protocols.json`. Other collected tests are beha
 
 | Suite | Total | Passed | Open | Deviation | Not covered |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Surface | 2104 | 75 | 2029 | 0 | 0 |
+| Surface | 2104 | 78 | 2026 | 0 | 0 |
 | Behavior | 927 | 6 | 0 | 0 | 921 |
 | Widget | 516 | 0 | 0 | 0 | 516 |
 | Protocol | 136 | 0 | 36 | 2 | 98 |
@@ -35,7 +35,7 @@ Count, reason and one example source:
 - 1: later_phase: Deprecated protocol deferred to Phase 5 (`libqtile/backend/wayland/qw/server.c:923`)
 - 1: later_phase: Smithay 0.7.1 advertises v6 while baseline B advertises v7 (`libqtile/backend/wayland/qw/server.c:1057`)
 - 905: no manager fixture (`test/backend/test_backend.py:12`)
-- 2016: not registered (`libqtile/command/base.py:237`)
+- 2013: not registered (`libqtile/command/base.py:237`)
 - 504: outside pilot (`test/backend/test_idle_inhibit.py:120`)
 - 1: renderer-gated by wlr_renderer_init_wl_display (absent on headless Pixman; DRM syncobj timeline support required) (`libqtile/backend/wayland/qw/server.c:896`)
 - 1: renderer-gated by wlr_renderer_init_wl_display (absent on headless Pixman; GPU renderer required) (`libqtile/backend/wayland/qw/server.c:896`)
