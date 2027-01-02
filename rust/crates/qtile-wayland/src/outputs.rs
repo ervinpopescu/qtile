@@ -13,7 +13,22 @@ use smithay::{
     wayland::compositor::{self, TraversalAction},
 };
 
+use std::collections::VecDeque;
+
 pub(crate) const DEFAULT_REFRESH_MHZ: i32 = 60_000;
+const MAX_CUSTOM_MODES: usize = 8;
+
+pub(crate) fn scale_from_f64(scale: f64) -> Option<Scale> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let rounded = scale.round();
+    if (scale - rounded).abs() < 1e-6 && rounded >= 1.0 && rounded <= f64::from(i32::MAX) {
+        Some(Scale::Integer(rounded as i32))
+    } else {
+        Some(Scale::Fractional(scale))
+    }
+}
 
 /// Compute the logical output size matching `zxdg_output_v1` (divide by scale, round, transform).
 pub(crate) fn logical_size(
@@ -26,8 +41,11 @@ pub(crate) fn logical_size(
     }
     let phys: Size<i32, smithay::utils::Physical> = physical.dimensions().into();
     let scaled = phys.to_f64().to_logical(scale).to_i32_round::<i32>();
+    if scaled.w <= 0 || scaled.h <= 0 {
+        return None;
+    }
     let transformed = transform.transform_size(scaled);
-    OutputSize::new(transformed.w.max(1), transformed.h.max(1))
+    OutputSize::new(transformed.w, transformed.h)
 }
 
 #[derive(Debug, Clone)]
@@ -82,16 +100,37 @@ pub(crate) fn layout_headless_specs(base_name: &str, sizes: &[OutputSize]) -> Ve
 pub(crate) struct ManagedOutput {
     pub(crate) id: OutputId,
     pub(crate) output: Output,
-    global: GlobalId,
+    global: Option<GlobalId>,
+    custom_modes: VecDeque<Mode>,
     make: &'static str,
     model: &'static str,
     serial: Option<String>,
+    enabled: bool,
     powered: bool,
     disabled_by_opm: bool,
 }
 
 impl ManagedOutput {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn is_powered(&self) -> bool {
+        self.powered
+    }
+
+    pub(crate) fn is_disabled_by_opm(&self) -> bool {
+        self.disabled_by_opm
+    }
+
+    pub(crate) fn meta(&self) -> (&'static str, &'static str, Option<&str>) {
+        (self.make, self.model, self.serial.as_deref())
+    }
+
     pub(crate) fn logical_rect(&self) -> Option<Rect> {
+        if !self.enabled {
+            return None;
+        }
         let mode = self.output.current_mode()?;
         let phys = OutputSize::new(mode.size.w, mode.size.h)?;
         let scale = self.output.current_scale().fractional_scale();
@@ -158,10 +197,12 @@ impl Outputs {
         self.entries.push(ManagedOutput {
             id,
             output,
-            global,
+            global: Some(global),
+            custom_modes: VecDeque::new(),
             make: spec.make,
             model: spec.model,
             serial: spec.serial,
+            enabled: true,
             powered: true,
             disabled_by_opm: false,
         });
@@ -172,7 +213,9 @@ impl Outputs {
     pub(crate) fn remove(&mut self, display: &DisplayHandle, id: OutputId) -> Option<Output> {
         let idx = self.entries.iter().position(|e| e.id == id)?;
         let entry = self.entries.remove(idx);
-        display.remove_global::<State>(entry.global);
+        if let Some(global) = entry.global {
+            display.remove_global::<State>(global);
+        }
         Some(entry.output)
     }
 
@@ -182,6 +225,14 @@ impl Outputs {
 
     pub(crate) fn entries(&self) -> &[ManagedOutput] {
         &self.entries
+    }
+
+    pub(crate) fn entry(&self, id: OutputId) -> Option<&ManagedOutput> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub(crate) fn is_enabled(&self, id: OutputId) -> bool {
+        self.entry(id).is_some_and(ManagedOutput::is_enabled)
     }
 
     pub(crate) fn id_for_output(&self, output: &Output) -> Option<OutputId> {
@@ -210,6 +261,74 @@ impl Outputs {
             entry.powered = on;
             entry.disabled_by_opm = !on && by_opm;
         }
+    }
+
+    pub(crate) fn set_enabled(&mut self, display: &DisplayHandle, id: OutputId, enabled: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.enabled = enabled;
+            if !enabled {
+                entry.powered = false;
+                entry.disabled_by_opm = false;
+                if let Some(global) = entry.global.take() {
+                    display.remove_global::<State>(global);
+                }
+            } else {
+                if !entry.disabled_by_opm {
+                    entry.powered = true;
+                }
+                if entry.global.is_none() {
+                    entry.global = Some(entry.output.create_global::<State>(display));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore_power_flags(
+        &mut self,
+        display: &DisplayHandle,
+        id: OutputId,
+        enabled: bool,
+        powered: bool,
+        disabled_by_opm: bool,
+    ) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.enabled = enabled;
+            entry.powered = powered;
+            entry.disabled_by_opm = disabled_by_opm;
+            if enabled && entry.global.is_none() {
+                entry.global = Some(entry.output.create_global::<State>(display));
+            } else if !enabled && let Some(global) = entry.global.take() {
+                display.remove_global::<State>(global);
+            }
+        }
+    }
+
+    pub(crate) fn apply_state(
+        &mut self,
+        id: OutputId,
+        mode: Option<Mode>,
+        scale: Option<Scale>,
+        transform: Option<Transform>,
+        location: Option<(i32, i32)>,
+    ) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        if let Some(m) = mode
+            && !entry.output.modes().contains(&m)
+        {
+            while entry.custom_modes.len() >= MAX_CUSTOM_MODES {
+                if let Some(old) = entry.custom_modes.pop_front() {
+                    entry.output.delete_mode(old);
+                }
+            }
+            entry.output.add_mode(m);
+            entry.custom_modes.push_back(m);
+        }
+        entry
+            .output
+            .change_current_state(mode, transform, scale, location.map(Into::into));
+        true
     }
 
     pub(crate) fn screen_id_for(&self, id: OutputId) -> Option<ScreenId> {

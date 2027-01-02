@@ -191,6 +191,7 @@ impl Headless {
         let mut any_damaged = false;
         for (idx, out) in self.targets.iter_mut().enumerate() {
             if !state.outputs.is_powered(out.id) {
+                out.has_frame = false;
                 continue;
             }
             let age = usize::from(out.has_frame);

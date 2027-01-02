@@ -221,6 +221,29 @@ impl DrmDriver {
         }
     }
 
+    pub(crate) fn output_meta(&self, output: OutputId) -> Option<crate::driver::OutputMeta> {
+        let c = self.controls.get(&output)?;
+        Some(crate::driver::OutputMeta {
+            make: c.meta.make.clone(),
+            model: c.meta.model.clone(),
+            serial: c.meta.serial.clone(),
+            physical_mm: c.meta.physical_mm,
+            modes: Some(
+                c.modes
+                    .iter()
+                    .map(|m| {
+                        (
+                            i32::from(m.width),
+                            i32::from(m.height),
+                            m.refresh_mhz,
+                            m.preferred,
+                        )
+                    })
+                    .collect(),
+            ),
+            adaptive_sync: c.vrr,
+        })
+    }
 
     /// Primary render node hook for DMA-BUF feedback (R15).
     #[allow(dead_code)]

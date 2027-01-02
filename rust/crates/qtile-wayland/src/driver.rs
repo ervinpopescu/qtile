@@ -1,20 +1,59 @@
 //! Internal display driver seam and `qtile_core::Backend` impl for `State`.
 
-use crate::{display::State, input, xdg};
+use crate::{display::State, input, outputs::ManagedOutput, xdg};
 use qtile_core::{Backend, BackendError, Capabilities, Effect, OutputId, OutputInfo, OutputSize};
 use smithay::utils::Point;
 use std::slice;
 
+pub(crate) const MIN_HEADLESS_REFRESH_MHZ: i32 = 1_000;
+pub(crate) const MAX_HEADLESS_REFRESH_MHZ: i32 = 1_000_000;
+
+/// Single metadata and mode query snapshot exposed to output protocols.
+#[derive(Debug, Clone)]
+pub(crate) struct OutputMeta {
+    pub(crate) make: String,
+    pub(crate) model: String,
+    pub(crate) serial: Option<String>,
+    pub(crate) physical_mm: (u32, u32),
+    pub(crate) modes: Option<Vec<(i32, i32, i32, bool)>>,
+    pub(crate) adaptive_sync: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct HeadlessDriver {
+    #[cfg(test)]
+    fail_mode_for: Option<OutputId>,
+    #[cfg(test)]
+    fail_power_for: Option<(OutputId, bool)>,
+}
+
 /// Internal mode driver so protocol handlers never branch on backend mode.
 #[derive(Debug)]
 pub(crate) enum Driver {
-    Headless,
+    Headless(HeadlessDriver),
     Nested,
     #[cfg(feature = "drm")]
     Drm(Box<crate::drm::device::DrmDriver>),
 }
 
 impl Driver {
+    pub(crate) fn headless() -> Self {
+        Self::Headless(HeadlessDriver::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_headless_fail_mode(&mut self, id: Option<OutputId>) {
+        if let Self::Headless(h) = self {
+            h.fail_mode_for = id;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_headless_fail_power(&mut self, target: Option<(OutputId, bool)>) {
+        if let Self::Headless(h) = self {
+            h.fail_power_for = target;
+        }
+    }
     pub(crate) fn name(&self) -> &'static str {
         "wayland"
     }
@@ -40,7 +79,7 @@ impl Driver {
 
     pub(crate) fn session_active(&self) -> bool {
         match self {
-            Self::Headless | Self::Nested => true,
+            Self::Headless(_) | Self::Nested => true,
             #[cfg(feature = "drm")]
             Self::Drm(drm) => drm.session.is_active(),
         }
@@ -70,18 +109,70 @@ impl Driver {
         }
     }
 
+    pub(crate) fn output_meta(&self, entry: &ManagedOutput) -> OutputMeta {
+        #[cfg(feature = "drm")]
+        if let Self::Drm(drm) = self
+            && let Some(meta) = drm.output_meta(entry.id)
+        {
+            return meta;
+        }
+        let (make, model, serial) = entry.meta();
+        OutputMeta {
+            make: make.to_owned(),
+            model: model.to_owned(),
+            serial: serial.map(str::to_owned),
+            physical_mm: (0, 0),
+            modes: None,
+            adaptive_sync: false,
+        }
+    }
+
+    pub(crate) fn supports_output_management(&self) -> bool {
+        // shortcut: DRM changes need an atomic test and a check on real hardware, see card R22b
+        matches!(self, Self::Headless(_))
+    }
+
+    pub(crate) fn resolve_mode(
+        &self,
+        _output: OutputId,
+        _size: OutputSize,
+        refresh: i32,
+        fallback_refresh: i32,
+    ) -> Result<i32, BackendError> {
+        match self {
+            Self::Headless(_) if refresh == 0 => Ok(if fallback_refresh > 0 {
+                fallback_refresh
+            } else {
+                crate::outputs::DEFAULT_REFRESH_MHZ
+            }),
+            Self::Headless(_)
+                if (MIN_HEADLESS_REFRESH_MHZ..=MAX_HEADLESS_REFRESH_MHZ).contains(&refresh) =>
+            {
+                Ok(refresh)
+            }
+            Self::Headless(_) => Err(BackendError::Failed("unsupported refresh rate".into())),
+            _ => Err(BackendError::Unsupported),
+        }
+    }
+
+    pub(crate) fn test_vrr(&self, _output: OutputId, vrr: bool) -> Result<(), BackendError> {
+        match self {
+            Self::Headless(_) if !vrr => Ok(()),
+            _ => Err(BackendError::Unsupported),
+        }
+    }
+
     #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
-    #[allow(dead_code)] // Hook for output-management and DRM tracks.
     pub(crate) fn use_vrr(&mut self, output: OutputId, vrr: bool) -> Result<(), BackendError> {
         match self {
-            Self::Headless | Self::Nested => Err(BackendError::Unsupported),
+            Self::Headless(_) if !vrr => Ok(()),
+            Self::Headless(_) | Self::Nested => Err(BackendError::Unsupported),
             #[cfg(feature = "drm")]
             Self::Drm(drm) => drm.use_vrr(output, vrr),
         }
     }
 
     #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
-    #[allow(dead_code)] // Hook for output-management and DRM tracks.
     pub(crate) fn test_mode(
         &self,
         output: OutputId,
@@ -89,15 +180,18 @@ impl Driver {
         refresh: i32,
     ) -> Result<(), BackendError> {
         match self {
-            Self::Headless if refresh > 0 => Ok(()),
-            Self::Headless => Err(BackendError::Failed("refresh rate must be positive".into())),
+            Self::Headless(_)
+                if (MIN_HEADLESS_REFRESH_MHZ..=MAX_HEADLESS_REFRESH_MHZ).contains(&refresh) =>
+            {
+                Ok(())
+            }
+            Self::Headless(_) => Err(BackendError::Failed("unsupported refresh rate".into())),
             Self::Nested => Err(BackendError::Unsupported),
             #[cfg(feature = "drm")]
             Self::Drm(drm) => drm.test_mode(output, size, refresh),
         }
     }
 
-    #[allow(dead_code)] // Hook for output-management and DRM tracks.
     pub(crate) fn apply_mode(
         &mut self,
         output: OutputId,
@@ -105,6 +199,10 @@ impl Driver {
         refresh: i32,
     ) -> Result<(), BackendError> {
         match self {
+            #[cfg(test)]
+            Self::Headless(h) if h.fail_mode_for == Some(output) => Err(BackendError::Failed(
+                "injected headless mode failure".into(),
+            )),
             #[cfg(feature = "drm")]
             Self::Drm(drm) => drm.apply_mode(output, size, refresh, None),
             _ => self.test_mode(output, size, refresh),
@@ -113,7 +211,7 @@ impl Driver {
 
     pub(crate) fn supports_output_power(&self) -> bool {
         match self {
-            Self::Headless => true,
+            Self::Headless(_) => true,
             #[cfg(feature = "drm")]
             Self::Drm(_) => true,
             Self::Nested => false,
@@ -127,7 +225,11 @@ impl Driver {
         on: bool,
     ) -> Result<(), BackendError> {
         match self {
-            Self::Headless => Ok(()),
+            #[cfg(test)]
+            Self::Headless(h) if h.fail_power_for == Some((output, on)) => Err(
+                BackendError::Failed("injected headless power failure".into()),
+            ),
+            Self::Headless(_) => Ok(()),
             Self::Nested => Err(BackendError::Unsupported),
             #[cfg(feature = "drm")]
             Self::Drm(drm) => drm.set_output_power(output, on),
@@ -151,7 +253,7 @@ impl Driver {
     #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
     pub(crate) fn change_vt(&mut self, vt: u32) -> Result<(), BackendError> {
         match self {
-            Self::Headless | Self::Nested => Err(BackendError::Unsupported),
+            Self::Headless(_) | Self::Nested => Err(BackendError::Unsupported),
             #[cfg(feature = "drm")]
             Self::Drm(drm) => drm.session.change_vt(vt),
         }
@@ -290,7 +392,7 @@ mod tests {
         assert!(h.probe.surface_events.contains(&format!("enter:{out_id}")));
 
         let id = OutputId(1);
-        let mut headless = Driver::Headless;
+        let mut headless = Driver::headless();
         assert!(headless.test_mode(id, size, 60_000).is_ok());
         assert!(headless.apply_mode(id, size, 60_000).is_ok());
         assert!(matches!(

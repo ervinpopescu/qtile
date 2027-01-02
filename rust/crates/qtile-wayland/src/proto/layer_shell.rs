@@ -166,7 +166,10 @@ fn has_buffer(surface: &WlSurface) -> bool {
 
 fn resolve_output(state: &State, requested: Option<&WlOutput>) -> Option<(OutputId, Output)> {
     match requested {
-        Some(wl) => state.outputs.output_by_resource(wl),
+        Some(wl) => state
+            .outputs
+            .output_by_resource(wl)
+            .filter(|(id, _)| state.outputs.is_enabled(*id)),
         None => state
             .outputs
             .output_for_screen(state.core.current_screen())
@@ -174,7 +177,8 @@ fn resolve_output(state: &State, requested: Option<&WlOutput>) -> Option<(Output
                 state
                     .outputs
                     .entries()
-                    .first()
+                    .iter()
+                    .find(|e| e.is_enabled())
                     .map(|e| (e.id, e.output.clone()))
             }),
     }
@@ -231,6 +235,7 @@ pub(crate) fn exclusive_focus_surface(state: &State) -> Option<WlSurface> {
         if let Some(entry) = state.proto.layer_shell.entries.iter().rev().find(|e| {
             e.mapped
                 && e.is_alive()
+                && state.outputs.is_enabled(e.output_id)
                 && e.layer_kind() == wanted
                 && e.interactive == KeyboardInteractivity::Exclusive
         }) {
@@ -257,6 +262,7 @@ pub(crate) fn is_on_demand_surface(state: &State, surface: &WlSurface) -> bool {
     state.proto.layer_shell.entries.iter().any(|e| {
         e.mapped
             && e.is_alive()
+            && state.outputs.is_enabled(e.output_id)
             && e.interactive == KeyboardInteractivity::OnDemand
             && (e.layer.wl_surface() == &root
                 || PopupManager::popups_for_surface(e.layer.wl_surface())
@@ -351,7 +357,12 @@ struct LayerPos {
 }
 
 fn layer_items_for_slot(state: &State, output_id: OutputId, wanted: WlrLayer) -> Vec<LayerPos> {
-    let Some(entry) = state.outputs.entries().iter().find(|e| e.id == output_id) else {
+    let Some(entry) = state
+        .outputs
+        .entries()
+        .iter()
+        .find(|e| e.id == output_id && e.is_enabled())
+    else {
         return Vec::new();
     };
     let out_loc = entry.output.current_location();
@@ -437,7 +448,7 @@ pub(crate) fn on_commit(state: &mut State, surface: &WlSurface) {
             entry.mapped,
         )
     };
-    if !state.outputs.entries().iter().any(|e| e.id == output_id) {
+    if !state.outputs.is_enabled(output_id) {
         return;
     }
     send_preferred_state(&output, surface);
@@ -489,10 +500,27 @@ pub(crate) fn on_commit(state: &mut State, surface: &WlSurface) {
 
 /// Rearrange all mapped layer surfaces and resync reserves after output geometry/count changes.
 pub(crate) fn on_outputs_changed(state: &mut State) {
+    let disabled_surfaces: Vec<WlSurface> = state
+        .proto
+        .layer_shell
+        .entries
+        .iter()
+        .filter(|e| !state.outputs.is_enabled(e.output_id))
+        .map(|e| e.layer.wl_surface().clone())
+        .collect();
+    for surface in disabled_surfaces {
+        crate::proto::popup::dismiss_for_parent(state, &surface);
+    }
+    state
+        .proto
+        .layer_shell
+        .reserves
+        .retain(|id, _| state.outputs.is_enabled(*id));
     let entries: Vec<_> = state
         .outputs
         .entries()
         .iter()
+        .filter(|e| e.is_enabled())
         .map(|e| (e.id, e.output.clone()))
         .collect();
     if entries.is_empty() {
@@ -508,12 +536,14 @@ pub(crate) fn on_outputs_changed(state: &mut State) {
             input::apply_effects(state, &effects);
             state.dirty = true;
         }
+        restore_keyboard_focus(state);
         return;
     }
     for (id, output) in entries {
         layer_map_for_output(&output).arrange();
         sync_reserve(state, id, &output);
     }
+    restore_keyboard_focus(state);
 }
 
 /// Close and detach every layer surface belonging to a removed output.

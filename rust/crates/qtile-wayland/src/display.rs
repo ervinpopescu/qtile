@@ -158,7 +158,7 @@ impl State {
         Self::with_outputs(
             display,
             name,
-            Driver::Headless,
+            Driver::headless(),
             specs,
             core,
             shm::init(display)?,
@@ -310,6 +310,7 @@ impl State {
         input::apply_effects(self, &effects);
         crate::proto::pointer_constraints::sync_active(self);
         crate::proto::layer_shell::on_outputs_changed(self);
+        crate::proto::output_management::sync(self);
         self.dirty = true;
     }
 
