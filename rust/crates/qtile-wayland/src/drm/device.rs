@@ -221,6 +221,7 @@ impl DrmDriver {
         }
     }
 
+
     /// Primary render node hook for DMA-BUF feedback (R15).
     #[allow(dead_code)]
     pub(crate) fn primary_render_node(&self) -> Option<DrmNode> {
@@ -522,7 +523,7 @@ impl DrmDriver {
         handle: &LoopHandle<'static, State>,
         state_outputs: &mut Outputs,
         display: &DisplayHandle,
-    ) -> Vec<Output> {
+    ) -> Vec<(OutputId, Output)> {
         let Some(live) = self.live.as_mut() else {
             return Vec::new();
         };
@@ -531,10 +532,10 @@ impl DrmDriver {
         };
         handle.remove(gpu.token);
         let mut removed = Vec::new();
-        for id in gpu.outputs.keys() {
-            self.controls.remove(id);
-            if let Some(out) = state_outputs.remove(display, *id) {
-                removed.push(out);
+        for &id in gpu.outputs.keys() {
+            self.controls.remove(&id);
+            if let Some(out) = state_outputs.remove(display, id) {
+                removed.push((id, out));
             }
         }
         live.gpu_manager.as_mut().remove_node(&gpu.node);
@@ -546,7 +547,7 @@ impl DrmDriver {
         dev_id: dev_t,
         state_outputs: &mut Outputs,
         display: &DisplayHandle,
-    ) -> (bool, Vec<Output>) {
+    ) -> (bool, Vec<(OutputId, Output)>) {
         if !self.session.is_active() {
             return (false, Vec::new());
         }
@@ -581,7 +582,7 @@ impl DrmDriver {
                 gpu.crtc_to_output.remove(&old.crtc);
                 self.controls.remove(&id);
                 if let Some(out) = state_outputs.remove(display, id) {
-                    removed.push(out);
+                    removed.push((id, out));
                 }
                 changed = true;
             }
@@ -1000,13 +1001,17 @@ pub(crate) fn post_dispatch(state: &mut State, handle: &LoopHandle<'static, Stat
         }
     }
     if !removed.is_empty() {
+        for (id, out) in &removed {
+            state.proto.on_output_removed(*id);
+            crate::proto::layer_shell::on_output_removed(state, *id, out);
+        }
         for toplevel in state.xdg.toplevel_surfaces() {
             smithay::wayland::compositor::with_surface_tree_downward(
                 toplevel.wl_surface(),
                 (),
                 |_, _, &()| smithay::wayland::compositor::TraversalAction::DoChildren(()),
                 |surface, _, &()| {
-                    for out in &removed {
+                    for (_, out) in &removed {
                         out.leave(surface);
                     }
                 },

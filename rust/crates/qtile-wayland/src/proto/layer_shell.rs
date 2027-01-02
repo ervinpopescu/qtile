@@ -525,8 +525,7 @@ pub(crate) fn on_outputs_changed(state: &mut State) {
     }
 }
 
-/// Close and detach every layer surface belonging to a removed output.
-#[cfg(test)]
+/// Close and detach every layer surface belonging to a removed or disabled output.
 pub(crate) fn on_output_removed(state: &mut State, output_id: OutputId, removed: &Output) {
     let mut detached = Vec::new();
     let mut i = 0;
