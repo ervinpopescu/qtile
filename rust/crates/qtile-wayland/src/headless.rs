@@ -329,6 +329,25 @@ impl Headless {
                 }
             }
             drop(target);
+            // shortcut: a commit without damage gets `discarded`, send `presented` when a client needs feedback for an unchanged frame.
+            if damaged && let Some(e) = state.outputs.entries().iter().find(|e| e.id == out.id) {
+                #[cfg_attr(not(feature = "xwayland"), allow(unused_mut))]
+                let mut extra: Vec<_> = state.cursor.live_surface().into_iter().collect();
+                #[cfg(feature = "xwayland")]
+                if !is_locked {
+                    extra.extend(x11.iter().map(|w| w.surface));
+                }
+                let fb = proto::surface_ext::collect_feedback(
+                    &e.output,
+                    &state.windows,
+                    out.scene.layers(),
+                    extra,
+                    is_locked,
+                    lock_surface.as_ref(),
+                    &shown,
+                );
+                proto::surface_ext::finish_feedback(fb, self.seq);
+            }
             if is_locked {
                 proto::session_lock::mark_presented(state, out.id);
                 if let Some(surface) = lock_surface {
@@ -344,6 +363,7 @@ impl Headless {
                 render::send_x11_frames(&x11, &shown, elapsed);
             }
         }
+        proto::surface_ext::discard_unpresented(state);
         Ok(any_damaged)
     }
 }

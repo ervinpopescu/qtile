@@ -18,6 +18,7 @@ pub(crate) mod popup;
 pub(crate) mod selection;
 pub(crate) mod session_lock;
 pub(crate) mod shortcuts_inhibit;
+pub(crate) mod surface_ext;
 mod virtual_input;
 pub(crate) mod workspace;
 
@@ -60,6 +61,8 @@ pub(crate) struct Protocols {
     pub(crate) selection: selection::SelectionState,
     #[allow(dead_code)] // Keeps the registered zwp_pointer_gestures_v1 global handle.
     pub(crate) pointer_gestures: pointer_gestures::PointerGestures,
+    #[allow(dead_code)] // Keeps registered surface extension globals alive.
+    pub(crate) surface_ext: surface_ext::SurfaceExtState,
 }
 
 impl Protocols {
@@ -89,6 +92,7 @@ impl Protocols {
             bell: bell::BellState::new(display),
             selection: selection::SelectionState::new(display),
             pointer_gestures: pointer_gestures::PointerGestures::new(display),
+            surface_ext: surface_ext::SurfaceExtState::new(display),
         }
     }
 

@@ -54,6 +54,12 @@ struct LockSurfaceEntry {
     output: WeakOutput,
 }
 
+impl Drop for LockSurfaceEntry {
+    fn drop(&mut self) {
+        crate::proto::surface_ext::on_surface_hidden(self.surface.wl_surface());
+    }
+}
+
 pub(crate) struct SessionLock {
     manager: SessionLockManagerState,
     active: Option<ActiveLock>,

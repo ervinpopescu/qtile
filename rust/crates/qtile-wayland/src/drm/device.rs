@@ -24,7 +24,8 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, NodeType, VrrSupport,
+            DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmEventMetadata, DrmNode, NodeType,
+            VrrSupport,
             compositor::{FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameError},
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
@@ -38,6 +39,7 @@ use smithay::{
         session::Session,
         udev::{UdevBackend, UdevEvent},
     },
+    desktop::utils::OutputPresentationFeedback,
     output::{Output, Scale},
     reexports::{
         drm::control::{Device as ControlDevice, Mode, ModeTypeFlags, connector as drm_conn, crtc},
@@ -83,6 +85,7 @@ struct LiveOutput {
     needs_render: bool,
     last_states: Option<RenderElementStates>,
     last_locked: Option<Option<WlSurface>>,
+    pending_feedback: Option<OutputPresentationFeedback>,
 }
 
 struct GpuDevice {
@@ -193,6 +196,7 @@ impl DrmDriver {
                 gpu.output_mgr.pause();
                 for out in gpu.outputs.values_mut() {
                     out.pending_flip = false;
+                    out.pending_feedback = None;
                     out.needs_render = true;
                 }
             }
@@ -203,6 +207,7 @@ impl DrmDriver {
                 }
                 for out in gpu.outputs.values_mut() {
                     out.pending_flip = false;
+                    out.pending_feedback = None;
                     out.needs_render = true;
                 }
             }
@@ -423,6 +428,7 @@ impl DrmDriver {
                     }
                 }
                 out.pending_flip = false;
+                out.pending_feedback = None;
             } else {
                 out.needs_render = true;
             }
@@ -511,8 +517,8 @@ impl DrmDriver {
                 formats,
             );
             let token = handle
-                .insert_source(notifier, move |event, _, state| {
-                    handle_drm_event(state, dev_id, event);
+                .insert_source(notifier, move |event, metadata, state| {
+                    handle_drm_event(state, dev_id, event, *metadata);
                 })
                 .map_err(|err| err.error)?;
             Ok(GpuDevice {
@@ -753,6 +759,7 @@ impl DrmDriver {
                     needs_render: true,
                     last_states: None,
                     last_locked: None,
+                    pending_feedback: None,
                 },
             );
             changed = true;
@@ -764,6 +771,7 @@ impl DrmDriver {
         &mut self,
         dev_id: dev_t,
         crtc: crtc::Handle,
+        metadata: Option<DrmEventMetadata>,
         windows: &Windows,
         currently_locked: bool,
     ) -> Option<OutputId> {
@@ -774,6 +782,8 @@ impl DrmDriver {
         match out.drm_output.frame_submitted() {
             Ok(_) => {
                 out.pending_flip = false;
+                let vrr = self.controls.get(&out_id).is_some_and(|c| c.vrr);
+                crate::proto::surface_ext::finish_drm(out.pending_feedback.take(), metadata, vrr);
                 let locked = out.last_locked.take();
                 if let Some(shown) = out.last_states.take() {
                     if let Some(lock_surface) = locked {
@@ -790,6 +800,7 @@ impl DrmDriver {
             }
             Err(FrameError::DrmError(DrmError::DeviceInactive)) => {
                 out.pending_flip = false;
+                out.pending_feedback = None;
                 out.last_locked = None;
                 out.needs_render = true;
                 None
@@ -797,6 +808,7 @@ impl DrmDriver {
             Err(err) => {
                 eprintln!("qtile: DRM vblank error on {crtc:?}: {err}");
                 out.pending_flip = false;
+                out.pending_feedback = None;
                 out.last_locked = None;
                 out.drm_output.reset_buffers();
                 out.needs_render = true;
@@ -928,10 +940,20 @@ impl DrmDriver {
                 }
                 match out.drm_output.queue_frame(()) {
                     Ok(()) => {
+                        let fb = crate::proto::surface_ext::collect_feedback(
+                            &entry.output,
+                            windows,
+                            out.scene.layers(),
+                            None,
+                            is_locked,
+                            lock_surface.as_ref(),
+                            &states,
+                        );
                         out.pending_flip = true;
                         out.needs_render = false;
                         out.last_states = Some(states);
                         out.last_locked = is_locked.then_some(lock_surface);
+                        out.pending_feedback = Some(fb);
                     }
                     Err(FrameError::EmptyFrame) => {
                         out.needs_render = false;
@@ -964,12 +986,17 @@ impl DrmDriver {
     }
 }
 
-fn handle_drm_event(state: &mut State, dev_id: dev_t, event: DrmEvent) {
+fn handle_drm_event(
+    state: &mut State,
+    dev_id: dev_t,
+    event: DrmEvent,
+    metadata: Option<DrmEventMetadata>,
+) {
     match event {
         DrmEvent::VBlank(crtc) => {
             let currently_locked = state.core.is_locked();
             let locked_out = if let crate::driver::Driver::Drm(drm) = &mut state.driver {
-                drm.on_vblank(dev_id, crtc, &state.windows, currently_locked)
+                drm.on_vblank(dev_id, crtc, metadata, &state.windows, currently_locked)
             } else {
                 None
             };
@@ -1056,6 +1083,11 @@ pub(crate) fn post_dispatch(state: &mut State, handle: &LoopHandle<'static, Stat
     } else {
         Vec::new()
     };
+    // shortcut: a pending flip on one output delays discards on all, and drag icon feedback waits for its next commit, track both per output when a client stalls on it.
+    let pending = matches!(&state.driver, crate::driver::Driver::Drm(d) if d.live.as_ref().is_some_and(|l| l.gpus.values().any(|g| g.outputs.values().any(|o| o.pending_flip))));
+    if !pending {
+        crate::proto::surface_ext::discard_unpresented(state);
+    }
     for out_id in presented {
         session_lock::mark_presented(state, out_id);
     }

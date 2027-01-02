@@ -237,7 +237,11 @@ impl Outputs {
     }
 
     pub(crate) fn primary_id(&self) -> Option<OutputId> {
-        self.entries.first().map(|e| e.id)
+        self.entries
+            .iter()
+            .find(|e| e.is_enabled())
+            .or_else(|| self.entries.first())
+            .map(|e| e.id)
     }
 
     pub(crate) fn entries(&self) -> &[ManagedOutput] {
@@ -435,6 +439,7 @@ impl Outputs {
         let bounds = placement.map(placement_bounds);
         let mut entered = Vec::new();
         let mut scale = 1i32;
+        let mut frac_scale = 0.0_f64;
         let mut transform = Transform::Normal;
         for entry in &self.entries {
             let inside = bounds
@@ -442,13 +447,16 @@ impl Outputs {
                 .is_some_and(|(b, r)| rects_intersect(b, r));
             if inside {
                 entered.push(&entry.output);
-                let out_scale = entry.output.current_scale().integer_scale().max(1);
+                let cur = entry.output.current_scale();
+                let out_scale = cur.integer_scale().max(1);
                 if entered.len() == 1 {
                     transform = entry.output.current_transform();
                 }
                 scale = scale.max(out_scale);
+                frac_scale = frac_scale.max(cur.fractional_scale());
             }
         }
+        let pref_frac = (frac_scale > 0.0).then_some(frac_scale);
         compositor::with_surface_tree_downward(
             root,
             (),
@@ -462,6 +470,9 @@ impl Outputs {
                     }
                 }
                 compositor::send_surface_state(surface, states, scale, transform);
+                if let Some(f) = pref_frac {
+                    crate::proto::surface_ext::set_preferred_scale(states, f);
+                }
             },
             |_, _, &()| true,
         );

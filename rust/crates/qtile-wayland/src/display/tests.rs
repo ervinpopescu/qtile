@@ -12,8 +12,35 @@ use smithay::{
         },
     },
     reexports::{
-        wayland_protocols::xdg::shell::client::{
-            xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+        wayland_protocols::{
+            ext::session_lock::v1::client::{
+                ext_session_lock_manager_v1 as lock_mgr, ext_session_lock_surface_v1 as lock_surf,
+                ext_session_lock_v1 as lock,
+            },
+            wp::{
+                alpha_modifier::v1::client::{
+                    wp_alpha_modifier_surface_v1 as alpha_surf, wp_alpha_modifier_v1 as alpha_mgr,
+                },
+                fractional_scale::v1::client::{
+                    wp_fractional_scale_manager_v1 as fs_mgr, wp_fractional_scale_v1 as fs,
+                },
+                presentation_time::client::{
+                    wp_presentation as pres, wp_presentation_feedback as fb,
+                },
+                single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1 as spb_mgr,
+                viewporter::client::{wp_viewport, wp_viewporter},
+            },
+            xdg::shell::client::{
+                xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+            },
+        },
+        wayland_protocols_wlr::{
+            layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1},
+            output_management::v1::client::{
+                zwlr_output_configuration_head_v1 as om_cfg_head,
+                zwlr_output_configuration_v1 as om_cfg, zwlr_output_head_v1 as om_head,
+                zwlr_output_manager_v1 as om_mgr, zwlr_output_mode_v1 as om_mode,
+            },
         },
         wayland_server::{
             Client, Display, Resource,
@@ -75,7 +102,6 @@ type ZxdgOutput =
     smithay::reexports::wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1;
 
 impl Probe {
-    #[cfg(feature = "xwayland")]
     pub(crate) fn global_version(&self, name: &str) -> Option<u32> {
         self.globals.get(name).copied()
     }
@@ -92,6 +118,21 @@ pub(crate) struct Probe {
     pub(crate) seat: Option<wl_seat::WlSeat>,
     pub(crate) ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub(crate) wm_base: Option<xdg_wm_base::XdgWmBase>,
+    pub(crate) pres: Option<pres::WpPresentation>,
+    pub(crate) vp: Option<wp_viewporter::WpViewporter>,
+    pub(crate) frac: Option<fs_mgr::WpFractionalScaleManagerV1>,
+    pub(crate) spb: Option<spb_mgr::WpSinglePixelBufferManagerV1>,
+    pub(crate) alpha: Option<alpha_mgr::WpAlphaModifierV1>,
+    pub(crate) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    pub(crate) layer_serials: Vec<u32>,
+    pub(crate) lock_mgr: Option<lock_mgr::ExtSessionLockManagerV1>,
+    pub(crate) lock_serials: Vec<u32>,
+    pub(crate) out_mgr: Option<om_mgr::ZwlrOutputManagerV1>,
+    pub(crate) out_heads: Vec<om_head::ZwlrOutputHeadV1>,
+    pub(crate) out_serial: Option<u32>,
+    pub(crate) clock_id: Option<u32>,
+    pub(crate) frac_scales: Vec<u32>,
+    pub(crate) fb_events: Vec<&'static str>,
     xdg_out_mgr: Option<ZxdgOutputMgr>,
     pub(crate) wl_outputs: Vec<(u32, wayland_client::protocol::wl_output::WlOutput)>,
     xdg_outputs: HashMap<u32, XdgOutInfo>,
@@ -141,6 +182,24 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
                     "wl_seat" => state.seat = Some(reg.bind(name, 5, qh, ())),
                     "wl_data_device_manager" => state.ddm = Some(reg.bind(name, 3, qh, ())),
                     "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(6), qh, ())),
+                    "wp_presentation" => state.pres = Some(reg.bind(name, version.min(2), qh, ())),
+                    "wp_viewporter" => state.vp = Some(reg.bind(name, 1, qh, ())),
+                    "wp_fractional_scale_manager_v1" => {
+                        state.frac = Some(reg.bind(name, 1, qh, ()));
+                    }
+                    "wp_single_pixel_buffer_manager_v1" => {
+                        state.spb = Some(reg.bind(name, 1, qh, ()));
+                    }
+                    "wp_alpha_modifier_v1" => state.alpha = Some(reg.bind(name, 1, qh, ())),
+                    "zwlr_layer_shell_v1" => {
+                        state.layer_shell = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                    "ext_session_lock_manager_v1" => {
+                        state.lock_mgr = Some(reg.bind(name, 1, qh, ()));
+                    }
+                    "zwlr_output_manager_v1" => {
+                        state.out_mgr = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
                     "zxdg_output_manager_v1" => {
                         state.xdg_out_mgr = Some(reg.bind(name, version.min(3), qh, ()));
                     }
@@ -368,7 +427,65 @@ impl Dispatch<wl_surface::WlSurface, ()> for Probe {
     }
 }
 
+on_event!(pres::WpPresentation, (), |s, ev, _d| {
+    if let pres::Event::ClockId { clk_id } = ev {
+        s.clock_id = Some(clk_id);
+    }
+});
+on_event!(fb::WpPresentationFeedback, (), |s, ev, _d| {
+    s.fb_events.push(match ev {
+        fb::Event::SyncOutput { .. } => "sync",
+        fb::Event::Presented { .. } => "presented",
+        fb::Event::Discarded => "discarded",
+        _ => "other",
+    });
+});
+on_event!(
+    zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    (),
+    |s, ev, _d| {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = ev {
+            s.layer_serials.push(serial);
+        }
+    }
+);
+on_event!(fs::WpFractionalScaleV1, (), |s, ev, _d| {
+    if let fs::Event::PreferredScale { scale } = ev {
+        s.frac_scales.push(scale);
+    }
+});
+on_event!(lock_surf::ExtSessionLockSurfaceV1, (), |s, ev, _d| {
+    if let lock_surf::Event::Configure { serial, .. } = ev {
+        s.lock_serials.push(serial);
+    }
+});
+on_event!(om_mgr::ZwlrOutputManagerV1, (), |s, ev, _d| {
+    match ev {
+        om_mgr::Event::Head { head } => s.out_heads.push(head),
+        om_mgr::Event::Done { serial } => s.out_serial = Some(serial),
+        _ => {}
+    }
+}; event_created_child!(Self, om_mgr::ZwlrOutputManagerV1, [
+    om_mgr::EVT_HEAD_OPCODE => (om_head::ZwlrOutputHeadV1, ()),
+]););
+on_event!(om_head::ZwlrOutputHeadV1, (), |_s, _ev, _d| {};
+    event_created_child!(Self, om_head::ZwlrOutputHeadV1, [
+        om_head::EVT_MODE_OPCODE => (om_mode::ZwlrOutputModeV1, ()),
+    ]);
+);
 delegate_noop!(Probe: ignore wl_compositor::WlCompositor);
+delegate_noop!(Probe: ignore lock_mgr::ExtSessionLockManagerV1);
+delegate_noop!(Probe: ignore lock::ExtSessionLockV1);
+delegate_noop!(Probe: ignore om_mode::ZwlrOutputModeV1);
+delegate_noop!(Probe: ignore om_cfg::ZwlrOutputConfigurationV1);
+delegate_noop!(Probe: ignore om_cfg_head::ZwlrOutputConfigurationHeadV1);
+delegate_noop!(Probe: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Probe: ignore wp_viewport::WpViewport);
+delegate_noop!(Probe: ignore fs_mgr::WpFractionalScaleManagerV1);
+delegate_noop!(Probe: ignore spb_mgr::WpSinglePixelBufferManagerV1);
+delegate_noop!(Probe: ignore alpha_mgr::WpAlphaModifierV1);
+delegate_noop!(Probe: ignore alpha_surf::WpAlphaModifierSurfaceV1);
+delegate_noop!(Probe: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(Probe: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(Probe: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(Probe: ignore wl_shm_pool::WlShmPool);

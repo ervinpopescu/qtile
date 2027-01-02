@@ -185,15 +185,35 @@ fn resolve_output(state: &State, requested: Option<&WlOutput>) -> Option<(Output
 }
 
 fn send_preferred_state(output: &Output, root: &WlSurface) {
-    let scale = output.current_scale().integer_scale().max(1);
+    let cur = output.current_scale();
+    let scale = cur.integer_scale().max(1);
+    let frac = cur.fractional_scale();
     let transform = output.current_transform();
     compositor::with_surface_tree_downward(
         root,
         (),
         |_, _, &()| TraversalAction::DoChildren(()),
-        |surface, states, &()| compositor::send_surface_state(surface, states, scale, transform),
+        |surface, states, &()| {
+            compositor::send_surface_state(surface, states, scale, transform);
+            crate::proto::surface_ext::set_preferred_scale(states, frac);
+        },
         |_, _, &()| true,
     );
+}
+
+/// Send the scale and transform of each layer surface's output to its tree and popups.
+pub(crate) fn sync_preferred_state(state: &State) {
+    for entry in state
+        .proto
+        .layer_shell
+        .entries
+        .iter()
+        .filter(|e| e.is_alive())
+    {
+        crate::proto::surface_ext::with_popups(entry.layer.wl_surface(), &mut |surface| {
+            send_preferred_state(&entry.output, surface);
+        });
+    }
 }
 
 fn sync_reserve(state: &mut State, output_id: OutputId, output: &Output) {
