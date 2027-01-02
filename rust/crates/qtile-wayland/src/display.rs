@@ -159,7 +159,7 @@ impl State {
         Self::with_outputs(
             display,
             name,
-            Driver::Headless,
+            Driver::headless(),
             specs,
             core,
             shm::init(display)?,
@@ -312,6 +312,7 @@ impl State {
         input::apply_effects(self, &effects);
         crate::proto::pointer_constraints::sync_active(self);
         crate::proto::layer_shell::on_outputs_changed(self);
+        crate::proto::output_management::sync(self);
         self.dirty = true;
     }
 
@@ -1212,7 +1213,7 @@ pub(crate) fn step(display: &mut Display<State>, state: &mut State) -> io::Resul
             state.dirty = true;
         }
         reap_children(state);
-        state.outputs.cleanup();
+        state.outputs.cleanup(&display.handle());
         crate::proto::selection::flush_pending_focus(state);
         crate::proto::selection::evict_dead_devices(display, state);
         display.flush_clients()?;

@@ -40,6 +40,14 @@ impl OutputPowerState {
         }
     }
 
+    pub(crate) fn notify_mode(&self, id: OutputId, on: bool) {
+        if let Some(ctrl) = self.controllers.get(&id)
+            && is_ctrl_alive(ctrl)
+        {
+            ctrl.mode(power_mode(on));
+        }
+    }
+
     fn is_active(&self, id: OutputId, resource: &ZwlrOutputPowerV1) -> bool {
         self.controllers
             .get(&id)
@@ -152,6 +160,11 @@ impl Dispatch<ZwlrOutputPowerV1, OutputPowerData> for State {
             return;
         }
         state.outputs.set_power(out_id, on, !on);
+        if on {
+            crate::proto::session_lock::on_output_woke(state, out_id);
+        } else {
+            crate::proto::session_lock::try_confirm_lock(state);
+        }
         state.dirty = true;
         resource.mode(power_mode(on));
     }

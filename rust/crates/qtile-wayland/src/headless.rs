@@ -40,6 +40,11 @@ struct OutputTarget {
     last_sample: Option<[u32; 2]>,
 }
 
+pub(crate) struct PreparedBuffers {
+    keep: Vec<OutputId>,
+    allocs: Vec<(OutputId, OutputSize, Image<'static, 'static>)>,
+}
+
 pub(crate) struct Headless {
     renderer: PixmanRenderer,
     targets: Vec<OutputTarget>,
@@ -47,6 +52,8 @@ pub(crate) struct Headless {
     armed: bool,
     anim_timer: Option<RegistrationToken>,
     seq: u64,
+    #[cfg(test)]
+    fail_alloc_for: Option<OutputId>,
 }
 
 impl Headless {
@@ -68,6 +75,7 @@ impl Headless {
             armed: false,
             anim_timer: None,
             seq: 0,
+            fail_alloc_for: None,
         })
     }
 
@@ -79,15 +87,73 @@ impl Headless {
             armed: false,
             anim_timer: None,
             seq: 0,
+            #[cfg(test)]
+            fail_alloc_for: None,
         };
         headless.sync_targets(outputs)?;
         Ok(headless)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_alloc_for(&mut self, id: Option<OutputId>) {
+        self.fail_alloc_for = id;
+    }
+
+    /// Pre-allocate any new/resized headless framebuffers before committing an output config.
+    pub(crate) fn prepare_buffers(
+        &mut self,
+        desired: &[(OutputId, Option<OutputSize>)],
+    ) -> Result<PreparedBuffers, Box<dyn Error>> {
+        let mut keep = Vec::with_capacity(desired.len());
+        let mut allocs = Vec::new();
+        for &(id, size) in desired {
+            let Some(size) = size else { continue };
+            keep.push(id);
+            let needs_alloc = self
+                .targets
+                .iter()
+                .find(|t| t.id == id)
+                .is_none_or(|t| t.size != size);
+            if needs_alloc {
+                #[cfg(test)]
+                if self.fail_alloc_for == Some(id) {
+                    return Err("injected headless buffer allocation failure".into());
+                }
+                let buffer = self
+                    .renderer
+                    .create_buffer(FORMAT, size.dimensions().into())?;
+                allocs.push((id, size, buffer));
+            }
+        }
+        Ok(PreparedBuffers { keep, allocs })
+    }
+
+    /// Install pre-allocated framebuffers and free buffers of disabled heads.
+    pub(crate) fn commit_buffers(&mut self, prepared: PreparedBuffers) {
+        self.targets.retain(|t| prepared.keep.contains(&t.id));
+        for (id, size, buffer) in prepared.allocs {
+            if let Some(target) = self.targets.iter_mut().find(|t| t.id == id) {
+                target.buffer = buffer;
+                target.size = size;
+                target.has_frame = false;
+            } else {
+                self.targets.push(OutputTarget {
+                    id,
+                    buffer,
+                    size,
+                    scene: Scene::with_output(size, (0, 0), 1.0, Transform::Normal),
+                    has_frame: false,
+                    last_sample: None,
+                });
+            }
+        }
     }
 
     fn sync_targets(&mut self, outputs: &Outputs) -> Result<(), Box<dyn Error>> {
         let desired: Vec<_> = outputs
             .entries()
             .iter()
+            .filter(|entry| entry.is_enabled())
             .filter_map(|entry| {
                 let mode = entry.output.current_mode()?;
                 let size = OutputSize::new(mode.size.w, mode.size.h)?;
@@ -191,6 +257,7 @@ impl Headless {
         let mut any_damaged = false;
         for (idx, out) in self.targets.iter_mut().enumerate() {
             if !state.outputs.is_powered(out.id) {
+                out.has_frame = false;
                 continue;
             }
             let age = usize::from(out.has_frame);
@@ -348,6 +415,10 @@ fn read_pixel(
 
 #[cfg(test)]
 impl Headless {
+    pub(crate) fn has_buffer(&self, id: OutputId) -> bool {
+        self.targets.iter().any(|t| t.id == id)
+    }
+
     pub(crate) fn pixel(&mut self, x: i32, y: i32) -> Result<u32, Box<dyn Error>> {
         self.output_pixel(0, x, y)
     }

@@ -10,6 +10,7 @@ pub(crate) mod decoration;
 pub(crate) mod foreign_toplevel;
 pub(crate) mod idle;
 pub(crate) mod layer_shell;
+pub(crate) mod output_management;
 pub(crate) mod output_power;
 pub(crate) mod pointer_constraints;
 mod pointer_gestures;
@@ -37,6 +38,7 @@ pub(crate) struct Protocols {
     #[allow(dead_code)] // Keeps the registered zxdg_output_manager_v1 global handle.
     pub(crate) output_manager: OutputManagerState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
+    pub(crate) output_management: output_management::OutputManagementState,
     pub(crate) output_power: output_power::OutputPowerState,
     pub(crate) workspace: workspace::WorkspaceManagerState,
     #[allow(dead_code)] // Keeps the registered zwp_relative_pointer_manager_v1 global handle.
@@ -67,6 +69,7 @@ impl Protocols {
         Self {
             output_manager: OutputManagerState::new_with_xdg_output::<State>(display),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::new(display),
+            output_management: output_management::OutputManagementState::new(display),
             output_power: output_power::OutputPowerState::new(display),
             workspace: workspace::WorkspaceManagerState::new(display),
             relative_pointer,
@@ -92,6 +95,7 @@ impl Protocols {
     /// Hook called when an output is removed from the compositor.
     #[allow(dead_code)] // Called by output hotplug removal in DRM track and unit tests.
     pub(crate) fn on_output_removed(&mut self, id: OutputId) {
+        self.output_management.on_output_removed(id);
         self.output_power.on_output_removed(id);
     }
 

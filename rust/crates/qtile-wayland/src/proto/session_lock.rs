@@ -126,8 +126,8 @@ pub(crate) fn lock_view<'a>(
     }
 }
 
-/// Confirm `SessionLocker::lock()` once every current output presented a blanking frame.
-fn try_confirm_lock(state: &mut State) {
+/// Confirm `SessionLocker::lock()` once every powered output presented a blanking frame.
+pub(crate) fn try_confirm_lock(state: &mut State) {
     if state.core.lock_state() != LockState::Locked {
         return;
     }
@@ -139,7 +139,7 @@ fn try_confirm_lock(state: &mut State) {
             .outputs
             .entries()
             .iter()
-            .all(|e| active.presented.contains(&e.id))
+            .all(|e| !e.is_powered() || active.presented.contains(&e.id))
     {
         return;
     }
@@ -148,6 +148,16 @@ fn try_confirm_lock(state: &mut State) {
     if let Some(locker) = locker {
         locker.lock();
         state.emit(EventKind::Locked, None, None, None);
+    }
+}
+
+/// Require a fresh blanking frame when a powered-off output wakes while locked.
+pub(crate) fn on_output_woke(state: &mut State, output_id: OutputId) {
+    if state.core.lock_state() == LockState::Locked
+        && let Some(active) = state.proto.session_lock.active.as_mut()
+    {
+        active.presented.remove(&output_id);
+        state.dirty = true;
     }
 }
 
@@ -243,7 +253,7 @@ pub(crate) fn on_outputs_changed(state: &mut State) {
                 .outputs
                 .entries()
                 .iter()
-                .any(|o| o.id == entry.output_id);
+                .any(|o| o.id == entry.output_id && o.is_enabled());
         changed |= !keep;
         keep
     });
@@ -275,9 +285,13 @@ pub(crate) fn on_outputs_changed(state: &mut State) {
             .sync_surface_tree(surface.wl_surface(), Some(placement));
     }
     if let Some(active) = state.proto.session_lock.active.as_mut() {
-        active
-            .presented
-            .retain(|id| state.outputs.entries().iter().any(|o| o.id == *id));
+        active.presented.retain(|id| {
+            state
+                .outputs
+                .entries()
+                .iter()
+                .any(|o| o.id == *id && o.is_powered())
+        });
     }
     if changed {
         guard_keyboard_focus(state);
