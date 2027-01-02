@@ -245,6 +245,55 @@ impl DrmDriver {
         })
     }
 
+    pub(crate) fn resolve_mode(
+        &self,
+        output: OutputId,
+        size: OutputSize,
+        refresh: i32,
+    ) -> Result<i32, BackendError> {
+        if refresh < 0 {
+            return Err(BackendError::Failed(
+                "refresh rate must be non-negative".into(),
+            ));
+        }
+        let ctrl = self
+            .controls
+            .get(&output)
+            .ok_or_else(|| BackendError::Failed("unknown output".into()))?;
+        if refresh == 0 {
+            ctrl.modes
+                .iter()
+                .filter(|m| m.output_size() == Some(size))
+                .max_by_key(|m| (m.preferred, m.refresh_mhz))
+                .map(|m| m.refresh_mhz)
+                .ok_or_else(|| BackendError::Failed("unsupported mode".into()))
+        } else {
+            ctrl.modes
+                .iter()
+                .find(|m| m.matches(size, refresh))
+                .map(|m| m.refresh_mhz)
+                .ok_or_else(|| BackendError::Failed("unsupported mode".into()))
+        }
+    }
+
+    pub(crate) fn test_vrr(&self, output: OutputId, vrr: bool) -> Result<(), BackendError> {
+        let ctrl = self
+            .controls
+            .get(&output)
+            .ok_or_else(|| BackendError::Failed("unknown output".into()))?;
+        if vrr && matches!(ctrl.vrr_support, VrrSupport::NotSupported) {
+            return Err(BackendError::Failed("VRR not supported".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn test_output_power(&self, output: OutputId) -> Result<(), BackendError> {
+        if !self.controls.contains_key(&output) {
+            return Err(BackendError::Failed("unknown output".into()));
+        }
+        Ok(())
+    }
+
     /// Primary render node hook for DMA-BUF feedback (R15).
     #[allow(dead_code)]
     pub(crate) fn primary_render_node(&self) -> Option<DrmNode> {

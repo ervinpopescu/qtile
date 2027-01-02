@@ -128,14 +128,19 @@ impl Driver {
     }
 
     pub(crate) fn supports_output_management(&self) -> bool {
-        // shortcut: DRM changes need an atomic test and a check on real hardware, see card R22b
-        matches!(self, Self::Headless(_))
+        match self {
+            Self::Headless(_) => true,
+            #[cfg(feature = "drm")]
+            Self::Drm(_) => true,
+            Self::Nested => false,
+        }
     }
 
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
     pub(crate) fn resolve_mode(
         &self,
-        _output: OutputId,
-        _size: OutputSize,
+        output: OutputId,
+        size: OutputSize,
         refresh: i32,
         fallback_refresh: i32,
     ) -> Result<i32, BackendError> {
@@ -151,14 +156,19 @@ impl Driver {
                 Ok(refresh)
             }
             Self::Headless(_) => Err(BackendError::Failed("unsupported refresh rate".into())),
-            _ => Err(BackendError::Unsupported),
+            Self::Nested => Err(BackendError::Unsupported),
+            #[cfg(feature = "drm")]
+            Self::Drm(drm) => drm.resolve_mode(output, size, refresh),
         }
     }
 
-    pub(crate) fn test_vrr(&self, _output: OutputId, vrr: bool) -> Result<(), BackendError> {
+    #[cfg_attr(not(feature = "drm"), allow(unused_variables))]
+    pub(crate) fn test_vrr(&self, output: OutputId, vrr: bool) -> Result<(), BackendError> {
         match self {
             Self::Headless(_) if !vrr => Ok(()),
-            _ => Err(BackendError::Unsupported),
+            Self::Headless(_) | Self::Nested => Err(BackendError::Unsupported),
+            #[cfg(feature = "drm")]
+            Self::Drm(drm) => drm.test_vrr(output, vrr),
         }
     }
 
